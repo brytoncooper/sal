@@ -1,0 +1,325 @@
+use sal_codegen::{EmitError, EmitTarget, emit_module};
+use sal_core::ast::{
+    CallArg, Expr, FnDecl, FnSig, Item, Module, Param, ParamMode, Span, Stmt, TypeExpr,
+};
+use sal_core::{check_module, parse_module};
+
+fn assert_wgsl_unsupported(module: &Module, substr: &str) {
+    match emit_module(module, EmitTarget::Wgsl) {
+        Ok(out) => panic!("expected wgsl emitter to reject `{substr}`, got:\n{out}"),
+        Err(EmitError::Unsupported { target, construct }) => {
+            assert_eq!(target, "wgsl");
+            assert!(
+                construct.contains(substr),
+                "expected `{substr}` in construct `{construct}`"
+            );
+        }
+    }
+}
+
+fn check_and_emit(src: &str) -> String {
+    let module = parse_module(src).expect("parse SAL GPU kernel");
+    check_module(&module).expect("check SAL GPU kernel");
+    emit_module(&module, EmitTarget::Wgsl).expect("emit WGSL")
+}
+
+#[test]
+fn emits_vec3_dot_product_nested_structs_units_and_arrays() {
+    assert_eq!(EmitTarget::parse("wgsl"), Some(EmitTarget::Wgsl));
+    let src = "\
+unit Meters: Float32\n\
+record Vec3\n  x: Float32\n  y: Float32\n  z: Float32\nend\n\
+record Transform\n  pos: Vec3\n  scale: Meters\nend\n\
+function dotProduct(a: Vec3, b: Vec3) returns Float32\n  effects none\ndo\n\
+  return a.x * b.x + a.y * b.y + a.z * b.z\n\
+end\n\
+function sumVec4(v: Array<Float32, 4>) returns Float32\n  effects none\ndo\n\
+  let a: Float32 = arrayGet(v, 0)\n\
+  let b: Float32 = arrayGet(v, 1)\n\
+  let c: Float32 = arrayGet(v, 2)\n\
+  let d: Float32 = arrayGet(v, 3)\n\
+  let n: UInt32 = arrayLength(v) as UInt32\n\
+  return (a + b + c + d) / (n as Float32)\n\
+end\n\
+function scaledOrigin(t: Transform) returns Vec3\n  effects none\ndo\n\
+  let s: Float32 = t.scale as Float32\n\
+  return Vec3(x: t.pos.x * s, y: t.pos.y * s, z: t.pos.z * s)\n\
+end\n";
+    let wgsl = check_and_emit(src);
+    assert!(wgsl.contains("alias Meters = f32;"), "{wgsl}");
+    assert!(wgsl.contains("struct Vec3 {\n    x: f32,\n    y: f32,\n    z: f32,\n}"), "{wgsl}");
+    assert!(wgsl.contains("struct Transform {\n    pos: Vec3,\n    scale: Meters,\n}"), "{wgsl}");
+    assert!(wgsl.contains("fn dotProduct(a: Vec3, b: Vec3) -> f32 {"), "{wgsl}");
+    assert!(wgsl.contains("fn sumVec4(v: array<f32, 4>) -> f32 {"), "{wgsl}");
+    assert!(wgsl.contains("u32(4)"), "{wgsl}");
+    assert!(wgsl.contains("f32(n)"), "{wgsl}");
+    assert!(wgsl.contains("Vec3("), "{wgsl}");
+    assert!(!wgsl.contains("sal_fault"), "pure f32 module should not emit checked-int helpers:\n{wgsl}");
+}
+
+#[test]
+fn emits_int32_uint32_float32_math_edit_ptr_and_while_loop() {
+    let src = "\
+record Vec3\n  x: Float32\n  y: Float32\n  z: Float32\nend\n\
+function scaleInPlace(edit v: Vec3, k: Float32) returns Unit\n  effects none\ndo\n\
+  v.x = v.x * k\n\
+  v.y = v.y * k\n\
+  v.z = v.z * k\n\
+end\n\
+function doubleScale(edit v: Vec3, k: Float32) returns Unit\n  effects none\ndo\n\
+  scaleInPlace(edit v, k)\n\
+  scaleInPlace(edit v, k)\n\
+end\n\
+function stepKernel(n: UInt32, offset: Int32, flag: Bool) returns Float32\n  effects none\ndo\n\
+  let mut p: Vec3 = Vec3(x: 1.0, y: 2.0, z: 3.0)\n\
+  let mut i: UInt32 = 0\n\
+  let active: Bool = flag and not (offset < 0)\n\
+  while i < n\n\
+    if active or (i == 0)\n\
+      doubleScale(edit p, 2.0)\n\
+    else\n\
+      p.x = p.x + (offset as Float32)\n\
+    end\n\
+    i = i + 1\n\
+  end\n\
+  let idx: Int32 = i as Int32\n\
+  return p.x + (idx as Float32)\n\
+end\n";
+    let wgsl = check_and_emit(src);
+    assert!(wgsl.contains("var<private> sal_fault: u32 = 0u;"), "{wgsl}");
+    assert!(wgsl.contains("fn sal_add_u32(a: u32, b: u32) -> u32"), "{wgsl}");
+    assert!(wgsl.contains("fn sal_u32_to_i32(a: u32) -> i32"), "{wgsl}");
+    assert!(wgsl.contains("fn scaleInPlace(v: ptr<function, Vec3>, k: f32) {"), "{wgsl}");
+    assert!(wgsl.contains("(*v).x = ((*v).x * k);"), "{wgsl}");
+    assert!(wgsl.contains("scaleInPlace(v, k);"), "edit ptr forwarded directly:\n{wgsl}");
+    assert!(wgsl.contains("var p: Vec3 = Vec3(1.0, 2.0, 3.0);"), "{wgsl}");
+    assert!(wgsl.contains("let active: bool = (flag && !((offset < 0)));"), "{wgsl}");
+    assert!(wgsl.contains("while ((i < n)) {"), "{wgsl}");
+    assert!(wgsl.contains("if ((active || (i == 0))) {"), "{wgsl}");
+    assert!(wgsl.contains("doubleScale(&p, 2.0);"), "{wgsl}");
+    assert!(wgsl.contains("i = sal_add_u32(i, 1);"), "{wgsl}");
+    assert!(wgsl.contains("sal_u32_to_i32(i)"), "{wgsl}");
+    assert!(wgsl.contains("f32(idx)"), "{wgsl}");
+}
+
+#[test]
+fn emits_checked_integer_arithmetic_and_casts_with_sal_fault() {
+    let src = "\
+unit Pixels: Int32\n\
+function i32Ops(a: Int32, b: Int32) returns Int32\n  effects none\ndo\n\
+  let s: Int32 = a + b\n\
+  let d: Int32 = s - b\n\
+  let p: Int32 = d * b\n\
+  let q: Int32 = p / b\n\
+  let r: Int32 = q % b\n\
+  let ov: Int32 = 1000 + 2000\n\
+  let mn: Int32 = -2147483648\n\
+  return -r + ov + mn\n\
+end\n\
+function u32Ops(a: UInt32, b: UInt32) returns UInt32\n  effects none\ndo\n\
+  let s: UInt32 = a + b\n\
+  let d: UInt32 = s - b\n\
+  let p: UInt32 = d * b\n\
+  let q: UInt32 = p / b\n\
+  return q % b\n\
+end\n\
+function checkedCasts(a: Int32, u: UInt32, f: Float32, px: Pixels) returns Int32\n  effects none\ndo\n\
+  let u1: UInt32 = a as UInt32\n\
+  let i1: Int32 = u as Int32\n\
+  let i2: Int32 = f as Int32\n\
+  let u2: UInt32 = f as UInt32\n\
+  let px2: Pixels = (px as Int32 + 1) as Pixels\n\
+  return i1 + i2 + (u1 as Int32) + (u2 as Int32) + (px2 as Int32)\n\
+end\n";
+    let wgsl = check_and_emit(src);
+    for needle in [
+        "var<private> sal_fault: u32 = 0u;",
+        "fn sal_add_i32(a: i32, b: i32) -> i32",
+        "fn sal_sub_i32(a: i32, b: i32) -> i32",
+        "fn sal_mul_i32(a: i32, b: i32) -> i32",
+        "fn sal_div_i32(a: i32, b: i32) -> i32",
+        "fn sal_rem_i32(a: i32, b: i32) -> i32",
+        "fn sal_neg_i32(a: i32) -> i32",
+        "fn sal_add_u32(a: u32, b: u32) -> u32",
+        "fn sal_sub_u32(a: u32, b: u32) -> u32",
+        "fn sal_mul_u32(a: u32, b: u32) -> u32",
+        "fn sal_div_u32(a: u32, b: u32) -> u32",
+        "fn sal_rem_u32(a: u32, b: u32) -> u32",
+        "fn sal_i32_to_u32(a: i32) -> u32",
+        "fn sal_u32_to_i32(a: u32) -> i32",
+        "fn sal_f32_to_i32(x: f32) -> i32",
+        "fn sal_f32_to_u32(x: f32) -> u32",
+        "sal_add_i32(a, b)",
+        "sal_sub_i32(s, b)",
+        "sal_mul_i32(d, b)",
+        "sal_div_i32(p, b)",
+        "sal_rem_i32(q, b)",
+        "sal_add_i32(1000, 2000)",
+        "let mn: i32 = -2147483648;",
+        "sal_neg_i32(r)",
+        "sal_add_u32(a, b)",
+        "sal_sub_u32(s, b)",
+        "sal_mul_u32(d, b)",
+        "sal_div_u32(p, b)",
+        "sal_rem_u32(q, b)",
+        "sal_i32_to_u32(a)",
+        "sal_u32_to_i32(u)",
+        "sal_f32_to_i32(f)",
+        "sal_f32_to_u32(f)",
+    ] {
+        assert!(wgsl.contains(needle), "missing `{needle}` in:\n{wgsl}");
+    }
+}
+
+#[test]
+fn rejects_effectful_functions() {
+    for eff in ["alloc", "io", "log", "net", "hw", "ffi"] {
+        let src = format!(
+            "function impure(x: Float32) returns Float32\n  effects [{eff}]\ndo\n  return x\nend\n"
+        );
+        let module = parse_module(&src).expect("parse effectful fn");
+        check_module(&module).expect("check effectful fn");
+        assert_wgsl_unsupported(&module, "effectful");
+    }
+}
+
+#[test]
+fn rejects_gpu_illegal_types_and_items() {
+    let cases = [
+        ("function f(x: Decimal) returns Decimal\n  effects none\ndo\n  return x\nend\n", "Decimal"),
+        ("function f(s: String) returns String\n  effects none\ndo\n  return s\nend\n", "String"),
+        ("function f(x: Int64) returns Int64\n  effects none\ndo\n  return x\nend\n", "Int64"),
+        ("function f(x: Int) returns Int\n  effects none\ndo\n  return x\nend\n", "Int"),
+        ("function f(x: UInt64) returns UInt64\n  effects none\ndo\n  return x\nend\n", "UInt64"),
+        ("function f(x: Int8) returns Int8\n  effects none\ndo\n  return x\nend\n", "Int8"),
+        ("function f(x: Int16) returns Int16\n  effects none\ndo\n  return x\nend\n", "Int16"),
+        ("function f(x: UInt8) returns UInt8\n  effects none\ndo\n  return x\nend\n", "UInt8"),
+        ("function f(x: UInt16) returns UInt16\n  effects none\ndo\n  return x\nend\n", "UInt16"),
+        ("function f(x: Float64) returns Float64\n  effects none\ndo\n  return x\nend\n", "Float64"),
+        ("function f(x: Bytes) returns Bytes\n  effects none\ndo\n  return x\nend\n", "Bytes"),
+        ("record Node\n  v: Float32\nend\nfunction f(p: Pool<Node>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "Pool"),
+        ("record Node\n  v: Float32\nend\nfunction f(id: Id<Node>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "Id"),
+        ("function f(xs: List<Float32>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "List"),
+        ("function f(m: Map<UInt32, Float32>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "Map"),
+        ("function f(s: Secret<UInt32>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "Secret"),
+        ("function f(o: Option<Float32>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "Option"),
+        ("function f(r: Result<Float32, UInt32>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "Result"),
+        ("must record Handle\n  id: UInt32\nend\n", "must record"),
+        ("choice Mode\n  Fast\n  Safe\nend\n", "choice"),
+        ("interface Kernel\n  function run(x: Float32) returns Float32\n    effects none\nend\n", "interface"),
+        ("extern function hostSin(x: Float32) returns Float32\n  effects none\n", "extern function"),
+    ];
+    for (src, expected) in cases {
+        let module = parse_module(src)
+            .unwrap_or_else(|e| panic!("parse `{expected}` case failed: {e}"));
+        assert_wgsl_unsupported(&module, expected);
+    }
+    let zero_arr = Module {
+        items: vec![Item::Fn(FnDecl {
+            sig: FnSig {
+                name: "z".to_string(),
+                params: vec![Param {
+                    mode: ParamMode::Read,
+                    name: "a".to_string(),
+                    ty: TypeExpr::Array { elem: Box::new(TypeExpr::named("Float32")), size: 0 },
+                    span: Span::default(),
+                }],
+                ret: TypeExpr::named("Unit"),
+                effects: Default::default(),
+                span: Span::default(),
+            },
+            contracts: Vec::new(),
+            body: Vec::new(),
+        })],
+    };
+    assert_wgsl_unsupported(&zero_arr, "zero-length Array");
+}
+
+#[test]
+fn rejects_direct_and_mutual_recursion() {
+    let direct_src = "\
+function fact(n: Int32) returns Int32\n  effects none\ndo\n\
+  if n <= 1\n    return 1\n  end\n\
+  return n * fact(n - 1)\n\
+end\n";
+    let direct = parse_module(direct_src).expect("parse direct recursion");
+    check_module(&direct).expect("check direct recursion");
+    assert_wgsl_unsupported(&direct, "recursive call");
+
+    let mutual_src = "\
+function ping(n: Int32) returns Int32\n  effects none\ndo\n\
+  if n <= 0\n    return 0\n  end\n\
+  return pong(n - 1)\n\
+end\n\
+function pong(n: Int32) returns Int32\n  effects none\ndo\n\
+  if n <= 0\n    return 1\n  end\n\
+  return ping(n - 1)\n\
+end\n";
+    let mutual = parse_module(mutual_src).expect("parse mutual recursion");
+    check_module(&mutual).expect("check mutual recursion");
+    assert_wgsl_unsupported(&mutual, "recursive call");
+}
+
+#[test]
+fn rejects_aliased_edit_arguments() {
+    let span = Span::default();
+    let edit_param = |name: &str| Param {
+        mode: ParamMode::Edit,
+        name: name.to_string(),
+        ty: TypeExpr::named("Float32"),
+        span,
+    };
+    let edit_x = || CallArg {
+        mode: ParamMode::Edit,
+        name: None,
+        expr: Expr::Var("x".to_string(), span),
+        span,
+    };
+    let module = Module {
+        items: vec![
+            Item::Fn(FnDecl {
+                sig: FnSig {
+                    name: "swapF32".to_string(),
+                    params: vec![edit_param("a"), edit_param("b")],
+                    ret: TypeExpr::named("Unit"),
+                    effects: Default::default(),
+                    span,
+                },
+                contracts: Vec::new(),
+                body: vec![Stmt::Return { value: None, span }],
+            }),
+            Item::Fn(FnDecl {
+                sig: FnSig {
+                    name: "caller".to_string(),
+                    params: Vec::new(),
+                    ret: TypeExpr::named("Float32"),
+                    effects: Default::default(),
+                    span,
+                },
+                contracts: Vec::new(),
+                body: vec![
+                    Stmt::Let {
+                        mutable: true,
+                        name: "x".to_string(),
+                        ty: Some(TypeExpr::named("Float32")),
+                        value: Expr::FloatLit(1.0, "1.0".to_string(), span),
+                        span,
+                    },
+                    Stmt::Expr {
+                        expr: Expr::Call {
+                            callee: "swapF32".to_string(),
+                            args: vec![edit_x(), edit_x()],
+                            span,
+                        },
+                        span,
+                    },
+                    Stmt::Return {
+                        value: Some(Expr::Var("x".to_string(), span)),
+                        span,
+                    },
+                ],
+            }),
+        ],
+    };
+    assert_wgsl_unsupported(&module, "aliased");
+}

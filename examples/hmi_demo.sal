@@ -1,0 +1,18 @@
+unit Psi: Float
+
+record GaugeState
+  pressure: Psi
+  alarmActive: Bool
+end
+
+function updateGauge(edit state: GaugeState, reading: Psi, limit: Psi) returns Bool
+  effects none
+do
+  state.pressure = reading
+  if reading > limit
+    state.alarmActive = true
+    return true
+  end
+  state.alarmActive = false
+  return false
+end

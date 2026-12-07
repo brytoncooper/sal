@@ -1,0 +1,189 @@
+//! Importing `.sal` sources/repositories into SACE snapshots and projecting containers back to text.
+
+use crate::validate::resolve_ref_edges;
+use crate::{LANGUAGE, SalAdapter};
+use sace_model::{
+    Container, ContainerId, Contract, ProjectedContainer, Snapshot, SymbolId, SymbolMapEntry,
+    SymbolVersion,
+};
+use sal_core::{Item, extract_contract, parse_module, pretty_print_item};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "vendor", "dist", ".sace"];
+
+/// Import multiple `(rel_path -> source)` `.sal` files into one linked SACE `Snapshot`.
+pub fn load_map_snapshot(files: &BTreeMap<String, String>) -> Result<Snapshot, String> {
+    let mut symbols: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
+    let mut containers: BTreeMap<ContainerId, Container> = BTreeMap::new();
+    let mut parsed_items: Vec<(SymbolId, Item)> = Vec::new();
+    let mut name_to_id: BTreeMap<String, SymbolId> = BTreeMap::new();
+
+    for (path_meta, src) in files {
+        let module = parse_module(src).map_err(|e| format!("{path_meta}: {e}"))?;
+        let container_id = format!("ctr:{path_meta}");
+        let mut container = Container::new(&container_id, LANGUAGE, "module", path_meta, false);
+
+        for (idx, item) in module.items.into_iter().enumerate() {
+            let sym_id = format!("sal:{}:{}", item.namespace(), item.name());
+            if let Some(existing) = symbols.get(&sym_id) {
+                return Err(format!(
+                    "{path_meta}:{}: duplicate {} `{}` (`{sym_id}` already defined in `{}`)",
+                    item.span().line,
+                    item.kind_name(),
+                    item.name(),
+                    existing.container_id,
+                ));
+            }
+            name_to_id.insert(item.name().to_string(), sym_id.clone());
+            container.members.push(sym_id.clone());
+
+            let sc = extract_contract(&item);
+            let body = pretty_print_item(&item);
+            let mut sv = SymbolVersion {
+                symbol_id: sym_id.clone(),
+                alive: true,
+                language: LANGUAGE.to_string(),
+                kind: item.kind_name().to_string(),
+                display_name: item.name().to_string(),
+                namespace: item.namespace().to_string(),
+                container_id: container_id.clone(),
+                parent_id: None,
+                visibility: "pub".to_string(),
+                body,
+                doc: String::new(),
+                contract: Contract::new(LANGUAGE, sc.surface),
+                refs: BTreeSet::new(),
+                order_rank: idx as u64,
+                body_hash: String::new(),
+                version_hash: String::new(),
+                body_commit: String::new(),
+                meta_commit: String::new(),
+                last_commit: String::new(),
+                sym_ver: 0,
+                source_line: Some(item.span().line),
+            };
+            sv.rehash();
+            symbols.insert(sym_id.clone(), sv);
+            parsed_items.push((sym_id, item));
+        }
+
+        container.rehash();
+        containers.insert(container_id, container);
+    }
+
+    for (sym_id, item) in &parsed_items {
+        if let Some(sv) = symbols.get_mut(sym_id) {
+            sv.refs = resolve_ref_edges(item, &name_to_id);
+            sv.rehash();
+        }
+    }
+
+    Ok(Snapshot::from_maps(symbols, containers))
+}
+
+/// Import a single `.sal` source string into a SACE `Snapshot` (zero disk I/O).
+pub fn load_source_snapshot(path_meta: &str, src: &str) -> Result<Snapshot, String> {
+    let mut files = BTreeMap::new();
+    files.insert(path_meta.to_string(), src.to_string());
+    load_map_snapshot(&files)
+}
+
+fn collect_sal_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && SKIP_DIRS.contains(&name)
+            {
+                continue;
+            }
+            collect_sal_files(root, &path, out)?;
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if SalAdapter::is_sal_path(&rel_str) {
+                let text = fs::read_to_string(&path)
+                    .map_err(|e| format!("read `{}`: {e}", path.display()))?;
+                out.insert(rel_str, text);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn load_repo_snapshot(repo_root: &str) -> Result<Snapshot, String> {
+    let root = Path::new(repo_root);
+    let mut files = BTreeMap::new();
+    collect_sal_files(root, root, &mut files)?;
+    load_map_snapshot(&files)
+}
+
+pub fn load_files_snapshot(repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
+    let root = Path::new(repo_root);
+    let mut files = BTreeMap::new();
+    for rel in rel_paths {
+        if !SalAdapter::is_sal_path(rel) {
+            continue;
+        }
+        let full = root.join(rel);
+        let text =
+            fs::read_to_string(&full).map_err(|e| format!("read `{}`: {e}", full.display()))?;
+        files.insert(rel.replace('\\', "/"), text);
+    }
+    load_map_snapshot(&files)
+}
+
+pub fn render_container_projection(
+    snapshot: &Snapshot,
+    container_id: &ContainerId,
+) -> Result<ProjectedContainer, String> {
+    let ctr = snapshot
+        .containers
+        .get(container_id)
+        .ok_or_else(|| format!("unknown container `{container_id}`"))?;
+    let mut text = String::new();
+    let mut entries = Vec::new();
+    let mut line_offset: u32 = 0;
+
+    for sym_id in &ctr.members {
+        let Some(sv) = snapshot.symbols.get(sym_id) else {
+            continue;
+        };
+        if !sv.alive {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+            line_offset += 1;
+        }
+        let start_byte = text.len();
+        text.push_str(&sv.body);
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let end_byte = text.len();
+        let sym_lines = sv.body.lines().count() as u32;
+        entries.push(SymbolMapEntry {
+            start_byte,
+            end_byte,
+            symbol_id: Some(sym_id.clone()),
+            line_offset,
+        });
+        line_offset += sym_lines;
+    }
+
+    let mut files = BTreeMap::new();
+    files.insert(ctr.path_meta.clone(), text);
+    let mut maps = BTreeMap::new();
+    maps.insert(ctr.path_meta.clone(), entries);
+    Ok(ProjectedContainer { files, maps })
+}

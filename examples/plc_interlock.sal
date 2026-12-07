@@ -1,0 +1,54 @@
+-- SAL Example: Zero-Alloc Industrial Safety Interlock (ESP32 / PLC Scan Cycle)
+
+unit Psi: Int
+unit Millis: Int
+
+record PressInputs
+  emergencyStopActive: Bool
+  guardClosed: Bool
+  startPressed: Bool
+  pressure: Psi
+end
+
+record PressOutputs
+  motorRun: Bool
+  faultLamp: Bool
+  reliefValveOpen: Bool
+end
+
+-- Guaranteed zero-alloc, pure, deterministic scan step.
+-- Emits straight to native ARM64/x86/RISC-V, C11 (ESP32), or IEC 61131-3 Structured Text (PLC).
+function pressScan(inputs: PressInputs, maxPressure: Psi) returns PressOutputs
+  effects none
+  ensures inputs.emergencyStopActive == false or result.motorRun == false
+do
+  if inputs.emergencyStopActive
+    return PressOutputs(motorRun: false, faultLamp: true, reliefValveOpen: true)
+  else if inputs.pressure > maxPressure
+    return PressOutputs(motorRun: false, faultLamp: true, reliefValveOpen: true)
+  else if inputs.guardClosed and inputs.startPressed
+    return PressOutputs(motorRun: true, faultLamp: false, reliefValveOpen: false)
+  end
+
+  return PressOutputs(motorRun: false, faultLamp: false, reliefValveOpen: false)
+end
+
+-- Scalar entrypoint for native JIT execution: returns 1 if motor allowed to run, 0 otherwise.
+function pressMotorAllowed(
+  emergencyStop: Int,
+  guardClosed: Int,
+  startPressed: Int,
+  pressure: Int,
+  maxPressure: Int
+) returns Int
+  effects none
+do
+  if emergencyStop != 0
+    return 0
+  else if pressure > maxPressure
+    return 0
+  else if guardClosed != 0 and startPressed != 0
+    return 1
+  end
+  return 0
+end

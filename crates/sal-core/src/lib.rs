@@ -1,0 +1,22 @@
+#![forbid(unsafe_code)]
+//! Core language-agnostic, zero-I/O frontend for SAL (Symbol-Addressed Language).
+
+pub mod ast;
+pub mod checker;
+pub mod contract;
+pub mod lexer;
+pub mod numeric;
+pub mod parser;
+
+pub use ast::{
+    BinOp, ChoiceDecl, ChoiceVariant, ContractClause, EffectSet, Expr, Field, FnDecl, FnSig,
+    InterfaceDecl, Item, MatchArm, Module, Param, ParamMode, Pattern, RecordDecl, Span, Stmt,
+    TypeExpr, UnaryOp, UnitDecl,
+};
+pub use checker::{CheckError, Diagnostic, check_module, check_symbol_against};
+pub use contract::{SymbolContract, SymbolRef, SymbolRefKind, extract_contract, extract_refs};
+pub use lexer::{LexError, Token, TokenKind, tokenize};
+pub use numeric::{
+    ArithError, DEC_MAX_COEFF, DEC_MAX_DIGITS, DEC_MAX_SCALE, Decimal128, IntWidth,
+};
+pub use parser::{ParseError, parse_item, parse_module, pretty_print_item, pretty_print_module};

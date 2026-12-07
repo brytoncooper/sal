@@ -1,0 +1,285 @@
+//! Zero-GC, deterministic handle-based C-ABI runtime for Cranelift JIT and AOT SAL binaries.
+
+mod collections;
+mod cow;
+mod decimal;
+mod pool;
+
+pub use collections::{
+    sal_rt_list_clone, sal_rt_list_drop, sal_rt_list_get, sal_rt_list_len, sal_rt_list_new,
+    sal_rt_list_push, sal_rt_list_rc, sal_rt_list_set, sal_rt_live_allocations, sal_rt_map_clone,
+    sal_rt_map_drop, sal_rt_map_get, sal_rt_map_has, sal_rt_map_len, sal_rt_map_new,
+    sal_rt_map_rc, sal_rt_map_set,
+};
+pub use decimal::{
+    live_decimal_bytes_allocations, sal_rt_bytes_drop, sal_rt_bytes_get, sal_rt_bytes_len,
+    sal_rt_bytes_new, sal_rt_bytes_push, sal_rt_bytes_set, sal_rt_dec_add, sal_rt_dec_cmp,
+    sal_rt_dec_drop, sal_rt_dec_eq, sal_rt_dec_from_f64, sal_rt_dec_from_int,
+    sal_rt_dec_from_scaled, sal_rt_dec_from_str, sal_rt_dec_from_u64, sal_rt_dec_keep,
+    sal_rt_dec_lt, sal_rt_dec_mantissa, sal_rt_dec_mark, sal_rt_dec_mul, sal_rt_dec_neg,
+    sal_rt_dec_release_from, sal_rt_dec_scale, sal_rt_dec_sub, sal_rt_dec_to_f64,
+    sal_rt_dec_to_int, sal_rt_dec_to_u64, sal_rt_has_arith_error, sal_rt_set_arith_error,
+    sal_rt_take_arith_error,
+};
+pub use pool::{
+    sal_rt_pool_alloc, sal_rt_pool_capacity, sal_rt_pool_drop, sal_rt_pool_free, sal_rt_pool_get,
+    sal_rt_pool_is_live, sal_rt_pool_len, sal_rt_pool_new, sal_rt_pool_new_bounded,
+    sal_rt_pool_set,
+};
+
+use cow::{CowTable, cow_clear, cow_new};
+use pool::GenPool;
+use sal_core::numeric::Decimal128;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+pub(crate) struct RuntimeState {
+    pub(crate) next_handle: i64,
+    pub(crate) strings: BTreeMap<i64, Vec<u8>>,
+    pub(crate) lists: CowTable<Vec<i64>>,
+    pub(crate) pools: BTreeMap<i64, GenPool>,
+    pub(crate) maps: CowTable<BTreeMap<i64, i64>>,
+    pub(crate) decimals: BTreeMap<i64, Decimal128>,
+    pub(crate) bytes: BTreeMap<i64, Vec<u8>>,
+}
+
+static RUNTIME: LazyLock<Mutex<RuntimeState>> = LazyLock::new(|| {
+    Mutex::new(RuntimeState {
+        next_handle: 1,
+        strings: BTreeMap::new(),
+        lists: cow_new(),
+        pools: BTreeMap::new(),
+        maps: cow_new(),
+        decimals: BTreeMap::new(),
+        bytes: BTreeMap::new(),
+    })
+});
+
+pub(crate) fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
+    let mut guard = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut guard)
+}
+
+pub(crate) fn alloc_handle(st: &mut RuntimeState) -> Option<i64> {
+    let id = st.next_handle;
+    let next = id.checked_add(1)?;
+    st.next_handle = next;
+    Some(id)
+}
+
+fn insert_string(st: &mut RuntimeState, bytes: Vec<u8>) -> i64 {
+    let Some(id) = alloc_handle(st) else {
+        return 0;
+    };
+    st.strings.insert(id, bytes);
+    id
+}
+
+/// Reset all handle tables and restart handle IDs at `1` for deterministic test isolation.
+pub fn reset_runtime_state() {
+    let _ = sal_rt_take_arith_error();
+    let _ = sal_rt_dec_release_from(0, -1);
+    with_state(|st| {
+        st.next_handle = 1;
+        st.strings.clear();
+        cow_clear(&mut st.lists);
+        st.pools.clear();
+        cow_clear(&mut st.maps);
+        st.decimals.clear();
+        st.bytes.clear();
+    });
+}
+
+/// Allocate a managed UTF-8/byte string handle from a raw pointer and byte length.
+///
+/// Returns a positive handle ID on success, or `0` on negative length or null non-empty pointer.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to at least `len` readable bytes for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sal_rt_str_from_utf8(ptr: *const u8, len: i64) -> i64 {
+    let Ok(n) = usize::try_from(len) else {
+        return 0;
+    };
+    if n == 0 {
+        return with_state(|st| insert_string(st, Vec::new()));
+    }
+    if ptr.is_null() || n > isize::MAX as usize {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `ptr` is valid for `n` readable bytes; non-null and <= isize::MAX checked.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, n).to_vec() };
+    with_state(|st| insert_string(st, bytes))
+}
+
+/// Return the byte length of a string handle (`0` if `handle` is invalid).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_str_len(handle: i64) -> i64 {
+    with_state(|st| {
+        st.strings
+            .get(&handle)
+            .map_or(0, |bytes| i64::try_from(bytes.len()).unwrap_or(i64::MAX))
+    })
+}
+
+/// Return byte `0..=255` at `idx` in a string handle, or `-1` if `handle` or `idx` is invalid.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_str_byte_at(handle: i64, idx: i64) -> i64 {
+    let Ok(i) = usize::try_from(idx) else {
+        return -1;
+    };
+    with_state(|st| {
+        st.strings
+            .get(&handle)
+            .and_then(|bytes| bytes.get(i))
+            .map_or(-1, |&byte| i64::from(byte))
+    })
+}
+
+/// Slice UTF-8 bytes `[start, end)` from a string handle (clamped to `[0, len]`), returning a new handle.
+///
+/// Returns an empty string handle when `start >= end`, when either endpoint falls inside a multi-byte
+/// UTF-8 codepoint, or when the source handle is not valid UTF-8. Returns `0` if `handle` is invalid.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_str_slice(handle: i64, start: i64, end: i64) -> i64 {
+    with_state(|st| {
+        let Some(bytes) = st.strings.get(&handle) else {
+            return 0;
+        };
+        let len = bytes.len();
+        let lo = usize::try_from(start).map_or(0, |s| s.min(len));
+        let hi = usize::try_from(end).map_or(0, |e| e.min(len));
+        let sliced = if lo < hi {
+            std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| text.get(lo..hi))
+                .map_or_else(Vec::new, |sub| sub.as_bytes().to_vec())
+        } else {
+            Vec::new()
+        };
+        insert_string(st, sliced)
+    })
+}
+
+/// Concatenate two string handles into a newly allocated string handle (`0` if either is invalid).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_str_concat(a: i64, b: i64) -> i64 {
+    with_state(|st| {
+        let (Some(ba), Some(bb)) = (st.strings.get(&a), st.strings.get(&b)) else {
+            return 0;
+        };
+        let mut combined = Vec::with_capacity(ba.len().saturating_add(bb.len()));
+        combined.extend_from_slice(ba);
+        combined.extend_from_slice(bb);
+        insert_string(st, combined)
+    })
+}
+
+/// Compare two string handles for byte equality (`1` if equal, `0` if unequal or invalid).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_str_eq(a: i64, b: i64) -> i64 {
+    with_state(|st| {
+        let equal = match (st.strings.get(&a), st.strings.get(&b)) {
+            (Some(ba), Some(bb)) => ba == bb,
+            _ => false,
+        };
+        i64::from(equal)
+    })
+}
+
+/// Print an `i64` followed by a newline to stdout, returning `0` on success or `-1` on I/O error.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_io_print_i64(val: i64) -> i64 {
+    if writeln!(std::io::stdout(), "{val}").is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Print a managed string handle followed by a newline to stdout (`0` on success, `-1` on error).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_io_print_str(handle: i64) -> i64 {
+    let bytes = with_state(|st| st.strings.get(&handle).cloned());
+    let Some(bytes) = bytes else {
+        return -1;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if writeln!(std::io::stdout(), "{text}").is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Return `(symbol_name, fn_ptr)` entries for registering all `sal_rt_*` functions in `JITBuilder`.
+pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
+    vec![
+        ("sal_rt_str_from_utf8", sal_rt_str_from_utf8 as *const u8),
+        ("sal_rt_str_len", sal_rt_str_len as *const u8),
+        ("sal_rt_str_byte_at", sal_rt_str_byte_at as *const u8),
+        ("sal_rt_str_slice", sal_rt_str_slice as *const u8),
+        ("sal_rt_str_concat", sal_rt_str_concat as *const u8),
+        ("sal_rt_str_eq", sal_rt_str_eq as *const u8),
+        ("sal_rt_list_new", sal_rt_list_new as *const u8),
+        ("sal_rt_list_clone", sal_rt_list_clone as *const u8),
+        ("sal_rt_list_drop", sal_rt_list_drop as *const u8),
+        ("sal_rt_list_rc", sal_rt_list_rc as *const u8),
+        ("sal_rt_list_push", sal_rt_list_push as *const u8),
+        ("sal_rt_list_len", sal_rt_list_len as *const u8),
+        ("sal_rt_list_get", sal_rt_list_get as *const u8),
+        ("sal_rt_list_set", sal_rt_list_set as *const u8),
+        ("sal_rt_pool_new", sal_rt_pool_new as *const u8),
+        ("sal_rt_pool_new_bounded", sal_rt_pool_new_bounded as *const u8),
+        ("sal_rt_pool_drop", sal_rt_pool_drop as *const u8),
+        ("sal_rt_pool_alloc", sal_rt_pool_alloc as *const u8),
+        ("sal_rt_pool_get", sal_rt_pool_get as *const u8),
+        ("sal_rt_pool_set", sal_rt_pool_set as *const u8),
+        ("sal_rt_pool_free", sal_rt_pool_free as *const u8),
+        ("sal_rt_pool_is_live", sal_rt_pool_is_live as *const u8),
+        ("sal_rt_pool_len", sal_rt_pool_len as *const u8),
+        ("sal_rt_pool_capacity", sal_rt_pool_capacity as *const u8),
+        ("sal_rt_map_new", sal_rt_map_new as *const u8),
+        ("sal_rt_map_clone", sal_rt_map_clone as *const u8),
+        ("sal_rt_map_drop", sal_rt_map_drop as *const u8),
+        ("sal_rt_map_rc", sal_rt_map_rc as *const u8),
+        ("sal_rt_map_set", sal_rt_map_set as *const u8),
+        ("sal_rt_map_get", sal_rt_map_get as *const u8),
+        ("sal_rt_map_has", sal_rt_map_has as *const u8),
+        ("sal_rt_map_len", sal_rt_map_len as *const u8),
+        ("sal_rt_live_allocations", sal_rt_live_allocations as *const u8),
+        ("sal_rt_io_print_i64", sal_rt_io_print_i64 as *const u8),
+        ("sal_rt_io_print_str", sal_rt_io_print_str as *const u8),
+        ("sal_rt_has_arith_error", sal_rt_has_arith_error as *const u8),
+        ("sal_rt_set_arith_error", sal_rt_set_arith_error as *const u8),
+        ("sal_rt_take_arith_error", sal_rt_take_arith_error as *const u8),
+        ("sal_rt_dec_from_int", sal_rt_dec_from_int as *const u8),
+        ("sal_rt_dec_from_u64", sal_rt_dec_from_u64 as *const u8),
+        ("sal_rt_dec_from_scaled", sal_rt_dec_from_scaled as *const u8),
+        ("sal_rt_dec_from_str", sal_rt_dec_from_str as *const u8),
+        ("sal_rt_dec_from_f64", sal_rt_dec_from_f64 as *const u8),
+        ("sal_rt_dec_add", sal_rt_dec_add as *const u8),
+        ("sal_rt_dec_sub", sal_rt_dec_sub as *const u8),
+        ("sal_rt_dec_mul", sal_rt_dec_mul as *const u8),
+        ("sal_rt_dec_neg", sal_rt_dec_neg as *const u8),
+        ("sal_rt_dec_eq", sal_rt_dec_eq as *const u8),
+        ("sal_rt_dec_lt", sal_rt_dec_lt as *const u8),
+        ("sal_rt_dec_cmp", sal_rt_dec_cmp as *const u8),
+        ("sal_rt_dec_mantissa", sal_rt_dec_mantissa as *const u8),
+        ("sal_rt_dec_scale", sal_rt_dec_scale as *const u8),
+        ("sal_rt_dec_to_int", sal_rt_dec_to_int as *const u8),
+        ("sal_rt_dec_to_u64", sal_rt_dec_to_u64 as *const u8),
+        ("sal_rt_dec_to_f64", sal_rt_dec_to_f64 as *const u8),
+        ("sal_rt_dec_drop", sal_rt_dec_drop as *const u8),
+        ("sal_rt_dec_mark", sal_rt_dec_mark as *const u8),
+        ("sal_rt_dec_keep", sal_rt_dec_keep as *const u8),
+        ("sal_rt_dec_release_from", sal_rt_dec_release_from as *const u8),
+        ("sal_rt_bytes_new", sal_rt_bytes_new as *const u8),
+        ("sal_rt_bytes_drop", sal_rt_bytes_drop as *const u8),
+        ("sal_rt_bytes_len", sal_rt_bytes_len as *const u8),
+        ("sal_rt_bytes_push", sal_rt_bytes_push as *const u8),
+        ("sal_rt_bytes_get", sal_rt_bytes_get as *const u8),
+        ("sal_rt_bytes_set", sal_rt_bytes_set as *const u8),
+    ]
+}

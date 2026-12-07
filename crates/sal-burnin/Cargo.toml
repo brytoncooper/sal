@@ -1,0 +1,23 @@
+[package]
+name = "sal-burnin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "sal_burnin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sal-burnin"
+path = "src/main.rs"
+
+[dependencies]
+sace-engine.workspace = true
+sace-model.workspace = true
+sal-codegen.workspace = true
+sal-core.workspace = true
+sal-sace.workspace = true
+serde.workspace = true
+serde_json.workspace = true

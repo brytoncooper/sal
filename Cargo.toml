@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/sal-core",
+  "crates/sal-codegen",
+  "crates/sal-sace",
+  "crates/sal-cli",
+  "crates/sal-burnin",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.96"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+cranelift-codegen = "0.136.7"
+cranelift-frontend = "0.136.7"
+cranelift-jit = "0.136.7"
+cranelift-module = "0.136.7"
+cranelift-native = "0.136.7"
+cranelift-object = "0.136.7"
+sal-core = { path = "crates/sal-core" }
+sal-codegen = { path = "crates/sal-codegen" }
+sal-sace = { path = "crates/sal-sace" }
+sace-model = { git = "https://github.com/sace-dev/sace.git", branch = "main" }
+sace-engine = { git = "https://github.com/sace-dev/sace.git", branch = "main" }

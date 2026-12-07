@@ -1,0 +1,314 @@
+use super::match_stmt::{check_block_local_must_leaks, check_match_stmt};
+use super::{FnChecker, LocalBinding, MAX_CHECK_DEPTH, ScopeState};
+use crate::ast::{Expr, Span, Stmt, TypeExpr};
+
+impl<'a> FnChecker<'a> {
+    pub fn check_no_unconsumed_must(&mut self, span: Span) {
+        let leaked: Vec<(String, TypeExpr, Span)> = self
+            .locals
+            .iter()
+            .filter(|(_, b)| b.is_must && !self.moved_ids.contains(&b.id))
+            .map(|(n, b)| (n.clone(), b.ty.clone(), b.span))
+            .collect();
+        for (name, ty, bspan) in leaked {
+            self.push(
+                span,
+                format!(
+                    "linear `must` value `{name}: {ty}` (bound at line {}) was not consumed before scope exit",
+                    bspan.line
+                ),
+                Some(format!("consume `{name}` with `take {name}` or return it")),
+            );
+        }
+    }
+
+    fn check_let_stmt(
+        &mut self,
+        mutable: bool,
+        name: &str,
+        ty: Option<&TypeExpr>,
+        value: &Expr,
+        span: Span,
+    ) {
+        let final_ty = match ty {
+            Some(declared) => {
+                if !self.table.is_valid_type(declared) {
+                    let _ = self.check_expr(value);
+                    self.diags.push(super::table::unknown_type_diag(
+                        self.symbol,
+                        span,
+                        format!("unknown type `{declared}`"),
+                        declared,
+                    ));
+                } else if let Some(actual) = self.check_expr_expected(value, Some(declared))
+                    && !self.table.types_equal(declared, &actual)
+                {
+                    self.push(
+                        span,
+                        format!(
+                            "type mismatch in `let {name}`: declared `{declared}`, got `{actual}`"
+                        ),
+                        None,
+                    );
+                }
+                declared.clone()
+            }
+            None => match self.check_expr(value) {
+                Some(actual) => actual,
+                None => return,
+            },
+        };
+        if let Some(prev) = self.locals.get(name).cloned()
+            && prev.is_must
+            && !self.moved_ids.contains(&prev.id)
+        {
+            self.push(
+                span,
+                format!(
+                    "cannot shadow unconsumed linear `must` value `{name}: {}` (bound at line {})",
+                    prev.ty, prev.span.line
+                ),
+                Some(format!("consume `{name}` with `take {name}` before rebinding")),
+            );
+        }
+        let is_must = self.table.is_must_type(&final_ty);
+        let id = self.next_binding_id;
+        self.next_binding_id += 1;
+        self.locals.insert(
+            name.to_string(),
+            LocalBinding {
+                id,
+                ty: final_ty,
+                mutable,
+                is_must,
+                span,
+            },
+        );
+    }
+
+    fn check_assign_stmt(&mut self, target: &Expr, value: &Expr, span: Span) {
+        if let Some(root) = target.root_var() {
+            match self.locals.get(root) {
+                Some(b) if self.moved_ids.contains(&b.id) => {
+                    self.push(span, format!("cannot assign to moved value `{root}`"), None);
+                }
+                Some(b) if !b.mutable => {
+                    self.push(
+                        span,
+                        format!(
+                            "cannot mutate immutable binding `{root}` (declare `let mut` or `edit` parameter)"
+                        ),
+                        Some(format!("mark `{root}` as `let mut` or `edit`")),
+                    );
+                }
+                None => {
+                    self.push(span, format!("unknown assignment target `{root}`"), None);
+                }
+                _ => {}
+            }
+        } else {
+            self.push(span, "invalid assignment target", None);
+        }
+        let lhs_ty = self.check_expr(target);
+        let rhs_ty = self.check_expr_expected(value, lhs_ty.as_ref());
+        if let (Some(l), Some(r)) = (lhs_ty, rhs_ty)
+            && !self.table.types_equal(&l, &r)
+        {
+            self.push(span, format!("cannot assign `{r}` to target of type `{l}`"), None);
+        }
+    }
+
+    fn check_if_stmt(
+        &mut self,
+        cond: &Expr,
+        then_body: &[Stmt],
+        else_body: &[Stmt],
+        span: Span,
+    ) -> bool {
+        if let Some(cty) = self.check_expr(cond)
+            && cty != TypeExpr::named("Bool")
+        {
+            self.push(span, format!("`if` condition must be `Bool`, got `{cty}`"), None);
+        }
+        let before = ScopeState {
+            locals: self.locals.clone(),
+            moved_ids: self.moved_ids.clone(),
+        };
+        let then_ret = self.check_stmts(then_body);
+        if !then_ret {
+            check_block_local_must_leaks(self, &before, span);
+        }
+        let after_then_moved = self.moved_ids.clone();
+
+        self.locals = before.locals.clone();
+        self.moved_ids = before.moved_ids.clone();
+        let else_ret = self.check_stmts(else_body);
+        if !else_ret {
+            check_block_local_must_leaks(self, &before, span);
+        }
+        let after_else_moved = self.moved_ids.clone();
+
+        match (then_ret, else_ret) {
+            (true, true) => return true,
+            (true, false) => {
+                self.locals = before.locals;
+                self.moved_ids = after_else_moved;
+            }
+            (false, true) => {
+                self.locals = before.locals;
+                self.moved_ids = after_then_moved;
+            }
+            (false, false) => {
+                self.locals = before.locals.clone();
+                self.moved_ids = before.moved_ids.clone();
+                for (name, orig) in &before.locals {
+                    let m_then = after_then_moved.contains(&orig.id);
+                    let m_else = after_else_moved.contains(&orig.id);
+                    if orig.is_must && m_then != m_else {
+                        self.push(
+                            span,
+                            format!(
+                                "linear `must` value `{name}` is consumed on only one branch of `if`"
+                            ),
+                            Some(format!(
+                                "consume `{name}` in both branches or after the `if`"
+                            )),
+                        );
+                    }
+                    if m_then || m_else {
+                        self.moved_ids.insert(orig.id);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn check_while_stmt(&mut self, cond: &Expr, body: &[Stmt], span: Span) {
+        let before = ScopeState {
+            locals: self.locals.clone(),
+            moved_ids: self.moved_ids.clone(),
+        };
+        if let Some(cty) = self.check_expr(cond)
+            && cty != TypeExpr::named("Bool")
+        {
+            self.push(span, format!("`while` condition must be `Bool`, got `{cty}`"), None);
+        }
+        let body_ret = self.check_stmts(body);
+        if !body_ret {
+            check_block_local_must_leaks(self, &before, span);
+        }
+        for (name, orig) in &before.locals {
+            if orig.is_must
+                && !before.moved_ids.contains(&orig.id)
+                && self.moved_ids.contains(&orig.id)
+            {
+                self.push(
+                    span,
+                    format!(
+                        "cannot consume outer linear `must` value `{name}` inside a `while` loop"
+                    ),
+                    None,
+                );
+            }
+        }
+        self.locals = before.locals;
+        self.moved_ids = before.moved_ids;
+    }
+
+    fn check_return_stmt(&mut self, value: Option<&Expr>, span: Span) {
+        let expected_ret = self.sig.ret.clone();
+        let actual = match value {
+            Some(Expr::Var(vname, vspan)) => {
+                let checked = self.check_var(vname, *vspan, true);
+                if let Some(b) = self.locals.get(vname)
+                    && b.is_must
+                {
+                    self.moved_ids.insert(b.id);
+                }
+                checked
+            }
+            Some(expr) => self.check_expr_expected(expr, Some(&expected_ret)),
+            None => Some(TypeExpr::unit()),
+        };
+        if let Some(actual) = actual
+            && !self.table.types_equal(&actual, &expected_ret)
+        {
+            self.push(
+                span,
+                format!(
+                    "return type mismatch in `{}`: expected `{expected_ret}`, got `{actual}`",
+                    self.sig.name
+                ),
+                None,
+            );
+        }
+        self.check_no_unconsumed_must(span);
+    }
+
+    /// Returns true if all paths in `stmts` unconditionally returned.
+    pub fn check_stmts(&mut self, stmts: &[Stmt]) -> bool {
+        if self.depth >= MAX_CHECK_DEPTH {
+            if let Some(first) = stmts.first() {
+                let sp = match first {
+                    Stmt::Let { span, .. }
+                    | Stmt::Assign { span, .. }
+                    | Stmt::If { span, .. }
+                    | Stmt::While { span, .. }
+                    | Stmt::Match { span, .. }
+                    | Stmt::Return { span, .. }
+                    | Stmt::Expr { span, .. } => *span,
+                };
+                self.push(sp, format!("maximum nesting depth ({MAX_CHECK_DEPTH}) exceeded"), None);
+            }
+            return false;
+        }
+        self.depth += 1;
+        let mut returned = false;
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { mutable, name, ty, value, span } => {
+                    self.check_let_stmt(*mutable, name, ty.as_ref(), value, *span);
+                }
+                Stmt::Assign { target, value, span } => {
+                    self.check_assign_stmt(target, value, *span);
+                }
+                Stmt::If { cond, then_body, else_body, span } => {
+                    if self.check_if_stmt(cond, then_body, else_body, *span) {
+                        returned = true;
+                        break;
+                    }
+                }
+                Stmt::While { cond, body, span } => {
+                    self.check_while_stmt(cond, body, *span);
+                }
+                Stmt::Match { scrutinee, arms, span } => {
+                    if check_match_stmt(self, scrutinee, arms, *span) {
+                        returned = true;
+                        break;
+                    }
+                }
+                Stmt::Return { value, span } => {
+                    self.check_return_stmt(value.as_ref(), *span);
+                    returned = true;
+                    break;
+                }
+                Stmt::Expr { expr, span } => {
+                    if let Some(ty) = self.check_expr(expr)
+                        && self.table.is_must_type(&ty)
+                    {
+                        self.push(
+                            *span,
+                            format!("linear `must` value of type `{ty}` cannot be discarded"),
+                            Some(
+                                "bind it with `let`, pass it with `take`, or return it".to_string(),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        self.depth = self.depth.saturating_sub(1);
+        returned
+    }
+}

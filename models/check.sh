@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+export NO_COLOR=1
+
+printf 'Quint %s\n' "$(quint --version)"
+for model in ./*.qnt; do
+  printf 'Typechecking %s\n' "${model#./}"
+  quint typecheck "$model"
+done
+
+run_bug() {
+  local file="$1" seed="$2"
+  shift 2
+  local out
+  if out=$(quint run "$file" --invariant=InvAll --max-samples=500 --max-steps=40 \
+      --seed="$seed" --n-threads=1 --hide=before --invariants "$@" 2>&1); then
+    printf '%s\nPlanted bug in %s passed unexpectedly.\n' "$out" "$file" >&2
+    exit 1
+  fi
+  printf '%s\n' "$out"
+  grep -q '^error: Invariant violated$' <<< "$out"
+  grep -q '^\[State [0-9]' <<< "$out"
+  for inv in "$@"; do
+    grep -q "❌ ${inv}$" <<< "$out"
+  done
+}
+
+printf '\n=== 1. Allocator Budget Model ===\n'
+quint test sal_allocator_budget.qnt --seed=0x5a1
+quint run sal_allocator_budget.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_allocator_budget_bug.qnt 0x22 InvZeroLeaksAtTopLevel InvExactRefcounts
+run_bug sal_allocator_alias_bug.qnt 0x22 InvNoAliasedEdit
+
+printf '\n=== 2. General Capability Sandbox Model ===\n'
+quint test sal_capability_sandbox.qnt --seed=0x5a1
+quint run sal_capability_sandbox.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_capability_sandbox_bug.qnt 0x22 InvLinearTokenNoReplay
+
+printf '\n=== 3. Symbol Hot-Swap Model ===\n'
+quint test sal_hotswap.qnt --seed=0x5a1
+quint run sal_hotswap.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_hotswap_bug.qnt 0x22 InvNoCodeUseAfterFree
+run_bug sal_hotswap_rollback_bug.qnt 0x22 InvStagedRollbackClean
+run_bug sal_hotswap_pin_bug.qnt 0x22 InvEpochPinsExact
+
+printf '\n=== 4. Multi-Actor DST Interleaving Model ===\n'
+quint test sal_dst_interleaving.qnt --seed=0x5a1
+quint run sal_dst_interleaving.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_dst_interleaving_bug.qnt 0x22 InvNoDuplicateExecution
+
+printf '\n=== 5. Parallel Compiler & Cache Scheduler Model ===\n'
+quint test sal_compiler_scheduler.qnt --seed=0x5a1
+quint run sal_compiler_scheduler.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_compiler_scheduler_stale_bug.qnt 0x22 InvNoStalePublishedArtifact
+run_bug sal_compiler_scheduler_cycle_bug.qnt 0x22 InvCycleSafeNoDeadlock
+run_bug sal_compiler_dupwork_bug.qnt 0x22 InvZeroDuplicateWorkOnCacheHit
+printf '\nAll 5 Quint models and 10 nondeterministic planted negative bugs verified.\n'

@@ -1,0 +1,376 @@
+use super::{FnChecker, LocalBinding, ScopeState};
+use crate::ast::{Expr, MatchArm, Pattern, Span, TypeExpr};
+use crate::numeric::IntWidth;
+use std::collections::BTreeSet;
+
+pub fn check_block_local_must_leaks(
+    checker: &mut FnChecker<'_>,
+    before: &ScopeState,
+    span: Span,
+) {
+    let leaked: Vec<(String, TypeExpr, Span)> = checker
+        .locals
+        .iter()
+        .filter(|(name, b)| {
+            let is_local = before.locals.get(*name).is_none_or(|orig| orig.id != b.id);
+            is_local && b.is_must && !checker.moved_ids.contains(&b.id)
+        })
+        .map(|(n, b)| (n.clone(), b.ty.clone(), b.span))
+        .collect();
+    for (name, ty, bspan) in leaked {
+        checker.push(
+            span,
+            format!(
+                "linear `must` value `{name}: {ty}` (bound at line {}) was not consumed before block exit",
+                bspan.line
+            ),
+            Some(format!("consume `{name}` with `take {name}` or return it")),
+        );
+    }
+}
+
+fn bind_pattern_fields(
+    checker: &mut FnChecker<'_>,
+    variant_name: &str,
+    field_tys: &[TypeExpr],
+    bindings: &[String],
+    arm_span: Span,
+) {
+    if bindings.len() != field_tys.len() {
+        checker.push(
+            arm_span,
+            format!(
+                "variant `{variant_name}` expects {} binding(s), got {}",
+                field_tys.len(),
+                bindings.len()
+            ),
+            None,
+        );
+    }
+    let mut seen_bindings = BTreeSet::new();
+    for (bname, fty) in bindings.iter().zip(field_tys.iter()) {
+        if bname != "_" && !seen_bindings.insert(bname.clone()) {
+            checker.push(
+                arm_span,
+                format!("duplicate binding `{bname}` in pattern `{variant_name}`"),
+                None,
+            );
+        }
+        if let Some(prev) = checker.locals.get(bname).cloned()
+            && prev.is_must
+            && !checker.moved_ids.contains(&prev.id)
+        {
+            checker.push(
+                arm_span,
+                format!(
+                    "pattern binding `{bname}` cannot shadow unconsumed linear `must` value (bound at line {})",
+                    prev.span.line
+                ),
+                None,
+            );
+        }
+        let is_must = checker.table.is_must_type(fty);
+        let id = checker.next_binding_id;
+        checker.next_binding_id += 1;
+        checker.locals.insert(
+            bname.clone(),
+            LocalBinding {
+                id,
+                ty: fty.clone(),
+                mutable: false,
+                is_must,
+                span: arm_span,
+            },
+        );
+    }
+}
+
+fn check_variant_pattern(
+    checker: &mut FnChecker<'_>,
+    scr_ty: Option<&TypeExpr>,
+    name: &str,
+    bindings: &[String],
+    arm_span: Span,
+) {
+    match scr_ty {
+        Some(TypeExpr::Named(choice_name)) => {
+            let Some(choice) = checker.table.choices.get(choice_name).cloned() else {
+                checker.push(
+                    arm_span,
+                    format!("variant pattern `{name}` does not match scrutinee of type `{choice_name}`"),
+                    None,
+                );
+                return;
+            };
+            if let Some(variant) = choice.variants.iter().find(|v| v.name == name) {
+                let tys: Vec<TypeExpr> = variant.fields.iter().map(|f| f.ty.clone()).collect();
+                bind_pattern_fields(checker, name, &tys, bindings, arm_span);
+            } else {
+                checker.push(
+                    arm_span,
+                    format!("unknown variant `{name}` for choice `{choice_name}`"),
+                    None,
+                );
+            }
+        }
+        Some(TypeExpr::Generic { name: gname, args })
+            if gname == "Option" && args.len() == 1 =>
+        {
+            match name {
+                "Some" => bind_pattern_fields(checker, name, &args[..1], bindings, arm_span),
+                "None" => bind_pattern_fields(checker, name, &[], bindings, arm_span),
+                _ => checker.push(arm_span, format!("unknown variant `{name}` for `Option`"), None),
+            }
+        }
+        Some(TypeExpr::Generic { name: gname, args })
+            if gname == "Result" && args.len() == 2 =>
+        {
+            match name {
+                "Ok" => bind_pattern_fields(checker, name, &args[..1], bindings, arm_span),
+                "Err" => bind_pattern_fields(checker, name, &args[1..2], bindings, arm_span),
+                _ => checker.push(arm_span, format!("unknown variant `{name}` for `Result`"), None),
+            }
+        }
+        Some(other) => {
+            checker.push(
+                arm_span,
+                format!("variant pattern `{name}` does not match scrutinee of type `{other}`"),
+                None,
+            );
+        }
+        None => {}
+    }
+}
+
+fn check_int_pattern(
+    checker: &mut FnChecker<'_>,
+    scr_ty: Option<&TypeExpr>,
+    n: i128,
+    arm_span: Span,
+) {
+    match scr_ty {
+        Some(TypeExpr::Named(tname)) => {
+            if let Some(width) = IntWidth::from_type_name(tname) {
+                if !width.in_range(n) {
+                    checker.push(
+                        arm_span,
+                        format!(
+                            "integer pattern `{n}` is out of range for `{tname}` (valid range {}..={})",
+                            width.min_val(),
+                            width.max_val()
+                        ),
+                        None,
+                    );
+                }
+            } else {
+                checker.push(
+                    arm_span,
+                    format!("integer pattern `{n}` does not match scrutinee of type `{tname}`"),
+                    None,
+                );
+            }
+        }
+        Some(other) => {
+            checker.push(
+                arm_span,
+                format!("integer pattern `{n}` does not match scrutinee of type `{other}`"),
+                None,
+            );
+        }
+        None => {}
+    }
+}
+
+fn check_exhaustiveness(
+    checker: &mut FnChecker<'_>,
+    scr_ty: Option<&TypeExpr>,
+    covered_variants: &BTreeSet<String>,
+    covered_true: bool,
+    covered_false: bool,
+    has_wildcard: bool,
+    span: Span,
+) -> bool {
+    if has_wildcard {
+        match scr_ty {
+            Some(TypeExpr::Named(cname)) if checker.table.choices.contains_key(cname) => {
+                if let Some(choice) = checker.table.choices.get(cname).cloned() {
+                    for v in &choice.variants {
+                        if !covered_variants.contains(&v.name)
+                            && v.fields.iter().any(|f| checker.table.is_must_type(&f.ty))
+                        {
+                            checker.push(span, format!("wildcard `else` arm discards linear `must` payload of variant `{}`", v.name), None);
+                        }
+                    }
+                }
+            }
+            Some(TypeExpr::Generic { name, args }) if name == "Option" && args.len() == 1 => {
+                if !covered_variants.contains("Some") && checker.table.is_must_type(&args[0]) {
+                    checker.push(span, "wildcard `else` arm discards linear `must` payload of `Some`", None);
+                }
+            }
+            Some(TypeExpr::Generic { name, args }) if name == "Result" && args.len() == 2 => {
+                for (vname, fty) in [("Ok", &args[0]), ("Err", &args[1])] {
+                    if !covered_variants.contains(vname) && checker.table.is_must_type(fty) {
+                        checker.push(span, format!("wildcard `else` arm discards linear `must` payload of `{vname}`"), None);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return true;
+    }
+    match scr_ty {
+        Some(TypeExpr::Named(cname)) if checker.table.choices.contains_key(cname) => {
+            let Some(choice) = checker.table.choices.get(cname).cloned() else {
+                return false;
+            };
+            let mut complete = true;
+            for v in &choice.variants {
+                if !covered_variants.contains(&v.name) {
+                    complete = false;
+                    checker.push(
+                        span,
+                        format!("non-exhaustive `match` on `{cname}`: missing variant `{}`", v.name),
+                        Some(format!("add arm `case {}`", v.name)),
+                    );
+                }
+            }
+            complete
+        }
+        Some(TypeExpr::Generic { name, args })
+            if (name == "Option" && args.len() == 1) || (name == "Result" && args.len() == 2) =>
+        {
+            let required: &[&str] = if name == "Option" { &["Some", "None"] } else { &["Ok", "Err"] };
+            let mut complete = true;
+            for req in required {
+                if !covered_variants.contains(*req) {
+                    complete = false;
+                    checker.push(
+                        span,
+                        format!("non-exhaustive `match` on `{name}`: missing variant `{req}`"),
+                        Some(format!("add arm `case {req}`")),
+                    );
+                }
+            }
+            complete
+        }
+        Some(TypeExpr::Named(n)) if n == "Bool" => {
+            if covered_true && covered_false {
+                true
+            } else {
+                checker.push(
+                    span,
+                    "non-exhaustive `match` on `Bool`: missing `true`/`false` or `else` arm",
+                    Some("cover both `case true` and `case false`, or add an `else` arm".to_string()),
+                );
+                false
+            }
+        }
+        Some(other) => {
+            checker.push(
+                span,
+                format!("non-exhaustive `match` on `{other}`: missing wildcard `else` arm"),
+                Some("add an `else` arm to cover remaining values".to_string()),
+            );
+            false
+        }
+        None => false,
+    }
+}
+
+pub fn check_match_stmt(
+    checker: &mut FnChecker<'_>,
+    scrutinee: &Expr,
+    arms: &[MatchArm],
+    span: Span,
+) -> bool {
+    let scr_ty = match scrutinee {
+        Expr::Var(vname, vspan) => {
+            let is_linear = checker.locals.get(vname).is_some_and(|b| b.is_must);
+            let ty = checker.check_var(vname, *vspan, is_linear);
+            if is_linear && let Some(b) = checker.locals.get(vname) {
+                checker.moved_ids.insert(b.id);
+            }
+            ty
+        }
+        _ => checker.check_expr(scrutinee),
+    };
+    let before = ScopeState {
+        locals: checker.locals.clone(),
+        moved_ids: checker.moved_ids.clone(),
+    };
+    let mut covered_variants = BTreeSet::new();
+    let mut covered_true = false;
+    let mut covered_false = false;
+    let mut has_wildcard = false;
+    let mut non_returning_arms: Vec<BTreeSet<u64>> = Vec::new();
+
+    for arm in arms {
+        checker.locals = before.locals.clone();
+        checker.moved_ids = before.moved_ids.clone();
+        match &arm.pattern {
+            Pattern::Wildcard => has_wildcard = true,
+            Pattern::Variant { name, bindings } => {
+                covered_variants.insert(name.clone());
+                check_variant_pattern(checker, scr_ty.as_ref(), name, bindings, arm.span);
+            }
+            Pattern::Int(n) => check_int_pattern(checker, scr_ty.as_ref(), *n, arm.span),
+            Pattern::Bool(b) => {
+                if let Some(other) = scr_ty.as_ref()
+                    && *other != TypeExpr::named("Bool")
+                {
+                    checker.push(
+                        arm.span,
+                        format!("boolean pattern `{b}` does not match scrutinee of type `{other}`"),
+                        None,
+                    );
+                }
+                if *b {
+                    covered_true = true;
+                } else {
+                    covered_false = true;
+                }
+            }
+        }
+        if !checker.check_stmts(&arm.body) {
+            check_block_local_must_leaks(checker, &before, arm.span);
+            non_returning_arms.push(checker.moved_ids.clone());
+        }
+    }
+
+    let exhaustive = check_exhaustiveness(
+        checker,
+        scr_ty.as_ref(),
+        &covered_variants,
+        covered_true,
+        covered_false,
+        has_wildcard,
+        span,
+    );
+    if exhaustive && !arms.is_empty() && non_returning_arms.is_empty() {
+        return true;
+    }
+
+    if !exhaustive {
+        non_returning_arms.push(before.moved_ids.clone());
+    }
+    checker.locals = before.locals.clone();
+    checker.moved_ids = before.moved_ids.clone();
+    if !non_returning_arms.is_empty() {
+        for (name, orig) in &before.locals {
+            let any_moved = non_returning_arms.iter().any(|m| m.contains(&orig.id));
+            let all_moved = non_returning_arms.iter().all(|m| m.contains(&orig.id));
+            if orig.is_must && any_moved != all_moved {
+                checker.push(
+                    span,
+                    format!("linear `must` value `{name}` is consumed on only some arms of `match`"),
+                    Some(format!("consume `{name}` in every arm or after the `match`")),
+                );
+            }
+            if any_moved {
+                checker.moved_ids.insert(orig.id);
+            }
+        }
+    }
+    false
+}

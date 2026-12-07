@@ -1,0 +1,36 @@
+# SAL repository facts & SACE write policies.
+
+[tests.rust]
+command = ["cargo", "test", "--workspace"]
+match = ["crates/**/*.rs"]
+
+[policy]
+protected_paths = ["sace.toml", "AGENTS.md"]
+deny_delete_symbol_kinds = ["test"]
+deny_test_weakening = true
+enforcement = "error"
+duplicate_helpers = true
+orphan_symbols = true
+max_container_lines = 450
+max_symbol_lines = 120
+
+[[policy.forbid_import]]
+id = "sal-core-pure-boundary"
+from = ["crates/sal-core/**"]
+to = ["cranelift", "sal_codegen", "sace_engine", "sace_model", "std::fs", "std::net", "std::process"]
+
+[[policy.forbid_import]]
+id = "sal-sace-no-codegen"
+from = ["crates/sal-sace/**"]
+to = ["cranelift", "sal_codegen"]
+
+[[policy.forbid_import]]
+id = "sal-codegen-no-sace"
+from = ["crates/sal-codegen/**"]
+to = ["sace_engine", "sace_model"]
+
+[[policy.forbid_pattern]]
+id = "no-panics-or-nondeterminism-in-src"
+paths = ["crates/*/src/**"]
+exclude = ["**/tests/**"]
+patterns = [".unwrap()", ".expect(", "panic!(", "todo!(", "unimplemented!(", "HashMap", "HashSet", "SystemTime::now"]

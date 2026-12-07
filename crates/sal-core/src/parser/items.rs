@@ -1,0 +1,332 @@
+use super::{ParseError, Parser};
+use crate::ast::{
+    ChoiceDecl, ChoiceVariant, ContractClause, EffectSet, Field, FnDecl, FnSig, InterfaceDecl,
+    Item, Param, RecordDecl, Span, TypeExpr, UnitDecl,
+};
+use crate::lexer::TokenKind;
+use std::collections::BTreeSet;
+
+impl Parser {
+        pub fn parse_type(&mut self) -> Result<TypeExpr, ParseError> {
+        self.enter_depth()?;
+        let (name, _) = self.expect_ident("type name")?;
+        let res = if matches!(self.peek_kind(), TokenKind::Lt) {
+            self.advance();
+            if name == "Array" {
+                let elem = self.parse_type()?;
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.advance();
+                    let size = match self.peek_kind().clone() {
+                        TokenKind::Int(n) if n != 0 => {
+                            let sp = self.advance().span;
+                            usize::try_from(n).map_err(|_| ParseError {
+                                line: sp.line,
+                                col: sp.col,
+                                message: format!("invalid `Array` size `{n}`"),
+                            })?
+                        }
+                        TokenKind::Int(n) => {
+                            self.exit_depth();
+                            return self.err(format!(
+                                "`Array` size must be a positive integer (> 0), got `{n}`"
+                            ));
+                        }
+                        other => {
+                            self.exit_depth();
+                            return self.err(format!(
+                                "expected positive integer size in `Array<Item, size>`, found `{other:?}`"
+                            ));
+                        }
+                    };
+                    self.consume(&TokenKind::Gt, "`>`")?;
+                    TypeExpr::Array {
+                        elem: Box::new(elem),
+                        size,
+                    }
+                } else {
+                    self.consume(&TokenKind::Gt, "`>`")?;
+                    TypeExpr::Generic {
+                        name,
+                        args: vec![elem],
+                    }
+                }
+            } else {
+                let mut args = Vec::new();
+                loop {
+                    args.push(self.parse_type()?);
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.consume(&TokenKind::Gt, "`>`")?;
+                TypeExpr::Generic { name, args }
+            }
+        } else {
+            TypeExpr::Named(name)
+        };
+        self.exit_depth();
+        Ok(res)
+    }
+
+        fn parse_effects(&mut self) -> Result<EffectSet, ParseError> {
+        if matches!(self.peek_kind(), TokenKind::NoneKw) {
+            self.advance();
+            return Ok(EffectSet::none());
+        }
+        self.consume(&TokenKind::LBracket, "`[` or `none`")?;
+        let mut effects = BTreeSet::new();
+        if !matches!(self.peek_kind(), TokenKind::RBracket) {
+            loop {
+                let (eff, esp) = self.expect_ident("effect name")?;
+                if !EffectSet::is_valid_effect(&eff) {
+                    return Err(ParseError {
+                        line: esp.line,
+                        col: esp.col,
+                        message: format!(
+                            "unknown effect `{eff}` (allowed effects: alloc, io, log, net, hw, ffi)"
+                        ),
+                    });
+                }
+                effects.insert(eff);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.consume(&TokenKind::RBracket, "`]`")?;
+        Ok(EffectSet { effects })
+    }
+
+    fn parse_signature(&mut self) -> Result<FnSig, ParseError> {
+        if matches!(self.peek_kind(), TokenKind::Ident(w) if w == "fn") {
+            return self.err(
+                "SAL uses `function name(...) returns Type do ... end` — use `function` instead of `fn`",
+            );
+        }
+        let span = self.consume(&TokenKind::Function, "`function`")?;
+        let (name, _) = self.expect_ident("function name")?;
+        self.consume(&TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        self.skip_newlines();
+        if !matches!(self.peek_kind(), TokenKind::RParen) {
+            loop {
+                self.skip_newlines();
+                let mode = self.take_mode();
+                let (pname, pspan) = self.expect_ident("parameter name")?;
+                self.consume(&TokenKind::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                params.push(Param {
+                    mode,
+                    name: pname,
+                    ty,
+                    span: pspan,
+                });
+                self.skip_newlines();
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.advance();
+                    self.skip_newlines();
+                    if matches!(self.peek_kind(), TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.consume(&TokenKind::RParen, "`)`")?;
+
+        let ret = if matches!(self.peek_non_newline_kind(), TokenKind::Returns) {
+            self.skip_newlines();
+            self.advance();
+            self.parse_type()?
+        } else {
+            TypeExpr::unit()
+        };
+
+        self.skip_newlines();
+        let effects = if matches!(self.peek_kind(), TokenKind::Effects) {
+            self.advance();
+            self.parse_effects()?
+        } else {
+            EffectSet::none()
+        };
+
+        Ok(FnSig {
+            name,
+            params,
+            ret,
+            effects,
+            span,
+        })
+    }
+
+    fn parse_unit(&mut self) -> Result<UnitDecl, ParseError> {
+        let span = self.consume(&TokenKind::Unit, "`unit`")?;
+        let (name, _) = self.expect_ident("unit name")?;
+        self.consume(&TokenKind::Colon, "`:`")?;
+        let base = self.parse_type()?;
+        Ok(UnitDecl { name, base, span })
+    }
+
+    fn parse_record(&mut self, is_must: bool, start_span: Span) -> Result<RecordDecl, ParseError> {
+        self.consume(&TokenKind::Record, "`record`")?;
+        let (name, _) = self.expect_ident("record name")?;
+        self.skip_newlines();
+        let mut fields = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::End | TokenKind::Eof) {
+            let (fname, fspan) = self.expect_ident("field name")?;
+            self.consume(&TokenKind::Colon, "`:`")?;
+            let ty = self.parse_type()?;
+            fields.push(Field {
+                name: fname,
+                ty,
+                span: fspan,
+            });
+            self.skip_newlines();
+        }
+        self.consume(&TokenKind::End, "`end`")?;
+        Ok(RecordDecl {
+            name,
+            is_must,
+            fields,
+            span: start_span,
+        })
+    }
+
+    fn parse_choice(&mut self) -> Result<ChoiceDecl, ParseError> {
+        let span = self.consume(&TokenKind::Choice, "`choice`")?;
+        let (name, _) = self.expect_ident("choice name")?;
+        self.skip_newlines();
+        let mut variants = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::End | TokenKind::Eof) {
+            let (vname, vspan) = self.expect_ident("variant name")?;
+            let mut fields = Vec::new();
+            if matches!(self.peek_kind(), TokenKind::LParen) {
+                self.advance();
+                if !matches!(self.peek_kind(), TokenKind::RParen) {
+                    loop {
+                        let (fname, fspan) = self.expect_ident("variant field name")?;
+                        self.consume(&TokenKind::Colon, "`:`")?;
+                        let ty = self.parse_type()?;
+                        fields.push(Field {
+                            name: fname,
+                            ty,
+                            span: fspan,
+                        });
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.consume(&TokenKind::RParen, "`)`")?;
+            }
+            variants.push(ChoiceVariant {
+                name: vname,
+                fields,
+                span: vspan,
+            });
+            self.skip_newlines();
+        }
+        self.consume(&TokenKind::End, "`end`")?;
+        Ok(ChoiceDecl {
+            name,
+            variants,
+            span,
+        })
+    }
+
+    fn parse_interface(&mut self) -> Result<InterfaceDecl, ParseError> {
+        let span = self.consume(&TokenKind::Interface, "`interface`")?;
+        let (name, _) = self.expect_ident("interface name")?;
+        self.skip_newlines();
+        let mut methods = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::End | TokenKind::Eof) {
+            methods.push(self.parse_signature()?);
+            self.skip_newlines();
+        }
+        self.consume(&TokenKind::End, "`end`")?;
+        Ok(InterfaceDecl {
+            name,
+            methods,
+            span,
+        })
+    }
+
+    fn parse_fn(&mut self) -> Result<FnDecl, ParseError> {
+        let sig = self.parse_signature()?;
+        let mut contracts = Vec::new();
+        loop {
+            self.skip_newlines();
+            match self.peek_kind() {
+                TokenKind::Requires => {
+                    let sp = self.advance().span;
+                    let expr = self.parse_expr()?;
+                    contracts.push(ContractClause::Requires(expr, sp));
+                }
+                TokenKind::Ensures => {
+                    let sp = self.advance().span;
+                    let expr = self.parse_expr()?;
+                    contracts.push(ContractClause::Ensures(expr, sp));
+                }
+                _ => break,
+            }
+        }
+        self.skip_newlines();
+        self.consume(&TokenKind::Do, "`do`")?;
+        let body = self.parse_block(&[TokenKind::End])?;
+        self.consume(&TokenKind::End, "`end`")?;
+        Ok(FnDecl {
+            sig,
+            contracts,
+            body,
+        })
+    }
+
+    pub fn parse_decl(&mut self) -> Result<Item, ParseError> {
+        self.skip_newlines();
+        match self.peek_kind() {
+            TokenKind::Unit => Ok(Item::Unit(self.parse_unit()?)),
+            TokenKind::Must => {
+                let span = self.advance().span;
+                Ok(Item::Record(self.parse_record(true, span)?))
+            }
+            TokenKind::Record => {
+                let span = self.peek().span;
+                Ok(Item::Record(self.parse_record(false, span)?))
+            }
+            TokenKind::Choice => Ok(Item::Choice(self.parse_choice()?)),
+            TokenKind::Interface => Ok(Item::Interface(self.parse_interface()?)),
+            TokenKind::Function => Ok(Item::Fn(self.parse_fn()?)),
+            TokenKind::Extern => {
+                let span = self.advance().span;
+                let mut sig = self.parse_signature()?;
+                sig.span = span;
+                Ok(Item::ExternFn(sig))
+            }
+            TokenKind::Ident(word) if word == "struct" => {
+                self.err("SAL uses `record Name ... end` instead of `struct`")
+            }
+            TokenKind::Ident(word) if word == "enum" => {
+                self.err("SAL uses `choice Name ... end` instead of `enum`")
+            }
+            TokenKind::Ident(word) if word == "import" || word == "use" => {
+                self.err("SAL has no `import`/`use` statements — reference symbols directly by name")
+            }
+            TokenKind::Ident(word) if word == "fn" => self.err(
+                "SAL uses `function name(...) returns Type do ... end` — use `function` instead of `fn`",
+            ),
+            TokenKind::Ident(word) if word == "def" || word == "func" => {
+                self.err("SAL uses `function name(...) returns Type do ... end` for functions")
+            }
+            other => self.err(format!(
+                "expected top-level declaration (`unit`, `record`, `must record`, `choice`, `interface`, `function`, `extern function`), found `{other:?}`"
+            )),
+        }
+    }
+}

@@ -1,0 +1,183 @@
+//! Deterministic handle-based Copy-on-Write `List` and `Map` C-ABI runtime operations
+//! plus live allocation accounting.
+
+use super::cow::{
+    cow_clone_handle, cow_drop_handle, cow_get, cow_get_mut_isolated, cow_insert,
+    cow_live_buffers, cow_ref_count,
+};
+use super::{alloc_handle, with_state};
+use std::collections::BTreeMap;
+
+/// Allocate an empty `List<I64>` (`rc == 1`) and return its handle (`>= 1`, or `0` on exhaustion).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_list_new() -> i64 {
+    with_state(|st| {
+        let Some(id) = alloc_handle(st) else {
+            return 0;
+        };
+        if cow_insert(&mut st.lists, id, Vec::new()) {
+            id
+        } else {
+            0
+        }
+    })
+}
+
+/// Create an O(1) zero-copy CoW alias of a `List<I64>` handle (`0` if `handle` is invalid).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_list_clone(handle: i64) -> i64 {
+    with_state(|st| cow_clone_handle(&mut st.lists, handle, &mut st.next_handle))
+}
+
+/// Drop a `List<I64>` handle, decrementing `rc` and freeing its buffer at `rc == 0` (`1` or `0`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_list_drop(handle: i64) -> i64 {
+    with_state(|st| i64::from(cow_drop_handle(&mut st.lists, handle)))
+}
+
+/// Return the current reference count of a `List<I64>` handle's backing buffer (`0` if invalid).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_list_rc(handle: i64) -> i64 {
+    with_state(|st| i64::try_from(cow_ref_count(&st.lists, handle)).unwrap_or(i64::MAX))
+}
+
+/// Append `val` to a `List<I64>` (in-place if `rc == 1`, CoW split if `rc > 1`), returning new length.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_list_push(handle: i64, val: i64) -> i64 {
+    with_state(|st| {
+        let Some(list) = cow_get_mut_isolated(&mut st.lists, handle) else {
+            return 0;
+        };
+        list.push(val);
+        i64::try_from(list.len()).unwrap_or(i64::MAX)
+    })
+}
+
+/// Return the number of elements in a `List<I64>` (`0` if `handle` is invalid).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_list_len(handle: i64) -> i64 {
+    with_state(|st| {
+        cow_get(&st.lists, handle)
+            .map_or(0, |items| i64::try_from(items.len()).unwrap_or(i64::MAX))
+    })
+}
+
+/// Read element at `idx` in a `List<I64>`, returning `0` on invalid handle or out-of-bounds index.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_list_get(handle: i64, idx: i64) -> i64 {
+    let Ok(i) = usize::try_from(idx) else {
+        return 0;
+    };
+    with_state(|st| {
+        cow_get(&st.lists, handle)
+            .and_then(|items| items.get(i))
+            .copied()
+            .unwrap_or(0)
+    })
+}
+
+/// Write `val` at `idx` in a `List<I64>` (in-place if `rc == 1`, CoW split if `rc > 1`).
+///
+/// Out-of-bounds writes fail atomically (`0`) without splitting a shared buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_list_set(handle: i64, idx: i64, val: i64) -> i64 {
+    let Ok(i) = usize::try_from(idx) else {
+        return 0;
+    };
+    with_state(|st| {
+        if cow_get(&st.lists, handle).is_none_or(|items| i >= items.len()) {
+            return 0;
+        }
+        let Some(slot) =
+            cow_get_mut_isolated(&mut st.lists, handle).and_then(|items| items.get_mut(i))
+        else {
+            return 0;
+        };
+        *slot = val;
+        1
+    })
+}
+
+/// Allocate an empty deterministic `Map<I64, I64>` (`rc == 1`, backed by `BTreeMap`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_new() -> i64 {
+    with_state(|st| {
+        let Some(id) = alloc_handle(st) else {
+            return 0;
+        };
+        if cow_insert(&mut st.maps, id, BTreeMap::new()) {
+            id
+        } else {
+            0
+        }
+    })
+}
+
+/// Create an O(1) zero-copy CoW alias of a `Map<I64, I64>` handle (`0` if `handle` is invalid).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_clone(handle: i64) -> i64 {
+    with_state(|st| cow_clone_handle(&mut st.maps, handle, &mut st.next_handle))
+}
+
+/// Drop a `Map<I64, I64>` handle, decrementing `rc` and freeing its buffer at `rc == 0` (`1` or `0`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_drop(handle: i64) -> i64 {
+    with_state(|st| i64::from(cow_drop_handle(&mut st.maps, handle)))
+}
+
+/// Return the current reference count of a `Map<I64, I64>` handle's backing buffer (`0` if invalid).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_rc(handle: i64) -> i64 {
+    with_state(|st| i64::try_from(cow_ref_count(&st.maps, handle)).unwrap_or(i64::MAX))
+}
+
+/// Insert or overwrite `key -> val` in `Map<I64, I64>` (in-place if `rc == 1`, CoW split if `rc > 1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_set(handle: i64, key: i64, val: i64) -> i64 {
+    with_state(|st| {
+        let Some(map) = cow_get_mut_isolated(&mut st.maps, handle) else {
+            return 0;
+        };
+        map.insert(key, val);
+        1
+    })
+}
+
+/// Look up `key` in `Map<I64, I64>`, returning its value or `0` if absent or invalid.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_get(handle: i64, key: i64) -> i64 {
+    with_state(|st| {
+        cow_get(&st.maps, handle)
+            .and_then(|map| map.get(&key))
+            .copied()
+            .unwrap_or(0)
+    })
+}
+
+/// Return `1` if `key` is present in `Map<I64, I64>`, otherwise `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_has(handle: i64, key: i64) -> i64 {
+    with_state(|st| i64::from(cow_get(&st.maps, handle).is_some_and(|map| map.contains_key(&key))))
+}
+
+/// Return the number of entries in `Map<I64, I64>` (`0` if `handle` is invalid).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_len(handle: i64) -> i64 {
+    with_state(|st| {
+        cow_get(&st.maps, handle)
+            .map_or(0, |map| i64::try_from(map.len()).unwrap_or(i64::MAX))
+    })
+}
+
+/// Return total live backing allocations (`list_bufs + map_bufs + pools + decimals + bytes`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_live_allocations() -> i64 {
+    with_state(|st| {
+        let total = cow_live_buffers(&st.lists)
+            .saturating_add(cow_live_buffers(&st.maps))
+            .saturating_add(st.pools.len())
+            .saturating_add(st.decimals.len())
+            .saturating_add(st.bytes.len());
+        i64::try_from(total).unwrap_or(i64::MAX)
+    })
+}

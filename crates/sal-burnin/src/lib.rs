@@ -1,0 +1,312 @@
+#![forbid(unsafe_code)]
+//! Monster Burn-In Suite library for SAL: multi-core differential, hostile, concurrency, and SACE stress.
+
+pub mod bigdec;
+pub mod cli;
+pub mod concurrency;
+pub mod diff;
+pub mod diff_emit;
+pub mod diff_exec;
+pub mod diff_modes;
+pub mod diff_wave1;
+
+#[path = "gen.rs"]
+pub mod r#gen;
+
+pub mod gen_eval;
+pub mod gen_numeric;
+pub mod gen_rich;
+pub mod gen_wave1;
+pub mod hostile;
+pub mod rng;
+pub mod sace_stress;
+pub mod shrink;
+pub mod telemetry;
+
+use cli::{CliConfig, Mode, parse_args, usage};
+use concurrency::{run_concurrency_step, run_concurrency_worker};
+use diff::{DiffConfig, run_diff_step, run_diff_worker};
+use diff_exec::AotRtCache;
+use diff_modes::{run_aot_worker, run_emit_worker};
+use hostile::{run_hostile_step, run_hostile_worker};
+use rng::Rng;
+use sace_stress::{SaceGraph, SaceWorkerState, build_sace_graph, run_sace_step, run_sace_worker};
+use sal_codegen::runtime::sal_rt_live_allocations;
+use shrink::BugRegistry;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use telemetry::{Telemetry, run_reporter};
+
+const HOSTILE_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+fn spawn_guarded<F>(
+    name: String,
+    stack_size: Option<usize>,
+    bugs: Arc<BugRegistry>,
+    seed: u64,
+    f: F,
+) -> Result<JoinHandle<()>, String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let mut builder = thread::Builder::new().name(name.clone());
+    if let Some(sz) = stack_size {
+        builder = builder.stack_size(sz);
+    }
+    let panic_name = name.clone();
+    builder
+        .spawn(move || {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown worker panic");
+                let _ = bugs.record_non_source_bug(
+                    "panic",
+                    &format!("worker_panic_{panic_name}"),
+                    msg,
+                    seed,
+                    msg,
+                );
+            }
+        })
+        .map_err(|e| format!("spawn thread `{name}`: {e}"))
+}
+
+fn run_hybrid_worker(
+    seed: u64,
+    cfg_diff: DiffConfig,
+    graph: Arc<SaceGraph>,
+    telemetry: Arc<Telemetry>,
+    bugs: Arc<BugRegistry>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut rng = Rng::new(seed);
+    let mut rt_cache = AotRtCache::new();
+    let mut sace_state = SaceWorkerState::from_graph(&graph);
+    let mut iter = 0u64;
+    while !stop.load(Ordering::Acquire) {
+        run_diff_step(&mut rng, cfg_diff, &mut rt_cache, &telemetry, &bugs, iter);
+        run_hostile_step(&mut rng, &telemetry, &bugs);
+        run_concurrency_step(&mut rng, &telemetry, &bugs);
+        run_sace_step(&mut rng, &graph, &mut sace_state, &telemetry, &bugs);
+        iter = iter.wrapping_add(1);
+    }
+}
+
+fn spawn_all_mode(
+    cfg: &CliConfig,
+    diff_cfg: DiffConfig,
+    master_rng: &mut Rng,
+    sace_graph: Option<Arc<SaceGraph>>,
+    telemetry: &Arc<Telemetry>,
+    bugs: &Arc<BugRegistry>,
+    stop: &Arc<AtomicBool>,
+) -> Result<Vec<JoinHandle<()>>, String> {
+    let mut handles = Vec::with_capacity(cfg.threads);
+    if cfg.threads < 4 {
+        if let Some(g) = sace_graph {
+            for i in 0..cfg.threads {
+                let s = master_rng.fork(i as u64).next_u64();
+                let (gr, t, b, st) = (Arc::clone(&g), Arc::clone(telemetry), Arc::clone(bugs), Arc::clone(stop));
+                handles.push(spawn_guarded(
+                    format!("hybrid-{i}"),
+                    Some(HOSTILE_STACK_BYTES),
+                    Arc::clone(bugs),
+                    s,
+                    move || run_hybrid_worker(s, diff_cfg, gr, t, b, st),
+                )?);
+            }
+        }
+        return Ok(handles);
+    }
+
+    let sace_n = (cfg.threads / 16).clamp(1, 4);
+    let hostile_n = (cfg.threads / 4).max(1);
+    let conc_n = (cfg.threads / 4).max(1);
+    let diff_n = cfg.threads.saturating_sub(sace_n + hostile_n + conc_n).max(1);
+    for i in 0..diff_n {
+        let s = master_rng.fork(i as u64).next_u64();
+        let (t, b, st) = (Arc::clone(telemetry), Arc::clone(bugs), Arc::clone(stop));
+        handles.push(spawn_guarded(format!("diff-{i}"), None, Arc::clone(bugs), s, move || {
+            run_diff_worker(s, diff_cfg, t, b, st);
+        })?);
+    }
+    for i in 0..hostile_n {
+        let s = master_rng.fork(10_000 + i as u64).next_u64();
+        let (t, b, st) = (Arc::clone(telemetry), Arc::clone(bugs), Arc::clone(stop));
+        handles.push(spawn_guarded(
+            format!("hostile-{i}"),
+            Some(HOSTILE_STACK_BYTES),
+            Arc::clone(bugs),
+            s,
+            move || run_hostile_worker(s, t, b, st),
+        )?);
+    }
+    for i in 0..conc_n {
+        let s = master_rng.fork(20_000 + i as u64).next_u64();
+        let (t, b, st) = (Arc::clone(telemetry), Arc::clone(bugs), Arc::clone(stop));
+        handles.push(spawn_guarded(format!("conc-{i}"), None, Arc::clone(bugs), s, move || {
+            run_concurrency_worker(s, t, b, st);
+        })?);
+    }
+    if let Some(g) = sace_graph {
+        for i in 0..sace_n {
+            let s = master_rng.fork(30_000 + i as u64).next_u64();
+            let (gr, t, b, st) = (Arc::clone(&g), Arc::clone(telemetry), Arc::clone(bugs), Arc::clone(stop));
+            handles.push(spawn_guarded(format!("sace-{i}"), None, Arc::clone(bugs), s, move || {
+                run_sace_worker(s, gr, t, b, st);
+            })?);
+        }
+    }
+    Ok(handles)
+}
+
+fn spawn_single_mode(
+    cfg: &CliConfig,
+    diff_cfg: DiffConfig,
+    master_rng: &mut Rng,
+    sace_graph: Option<Arc<SaceGraph>>,
+    telemetry: &Arc<Telemetry>,
+    bugs: &Arc<BugRegistry>,
+    stop: &Arc<AtomicBool>,
+) -> Result<Vec<JoinHandle<()>>, String> {
+    let count = if cfg.mode == Mode::Sace { cfg.threads.min(8) } else { cfg.threads };
+    let mut handles = Vec::with_capacity(count);
+    for i in 0..count {
+        let s = master_rng.fork(i as u64).next_u64();
+        let (t, b, st) = (Arc::clone(telemetry), Arc::clone(bugs), Arc::clone(stop));
+        let h = match cfg.mode {
+            Mode::Diff => spawn_guarded(format!("diff-{i}"), None, Arc::clone(bugs), s, move || {
+                run_diff_worker(s, diff_cfg, t, b, st);
+            })?,
+            Mode::Hostile => spawn_guarded(
+                format!("hostile-{i}"),
+                Some(HOSTILE_STACK_BYTES),
+                Arc::clone(bugs),
+                s,
+                move || run_hostile_worker(s, t, b, st),
+            )?,
+            Mode::Concurrency => spawn_guarded(format!("conc-{i}"), None, Arc::clone(bugs), s, move || {
+                run_concurrency_worker(s, t, b, st);
+            })?,
+            Mode::Sace => {
+                let Some(gr) = sace_graph.as_ref().map(Arc::clone) else {
+                    return Err("SACE graph missing".to_string());
+                };
+                spawn_guarded(format!("sace-{i}"), None, Arc::clone(bugs), s, move || {
+                    run_sace_worker(s, gr, t, b, st);
+                })?
+            }
+            Mode::Aot => spawn_guarded(format!("aot-{i}"), None, Arc::clone(bugs), s, move || {
+                run_aot_worker(s, t, b, st);
+            })?,
+            Mode::Emit => spawn_guarded(format!("emit-{i}"), None, Arc::clone(bugs), s, move || {
+                run_emit_worker(s, t, b, st);
+            })?,
+            Mode::All => continue,
+        };
+        handles.push(h);
+    }
+    Ok(handles)
+}
+
+fn run(cfg: &CliConfig) -> Result<ExitCode, String> {
+    let telemetry = Arc::new(Telemetry::new(cfg.duration_secs, cfg.out_dir.clone())?);
+    let bugs = Arc::new(BugRegistry::new(cfg.out_dir.clone(), Arc::clone(&telemetry)));
+    telemetry.log_event(
+        "start",
+        &format!(
+            "mode={:?} duration={}s threads={} seed=0x{:x} sace_symbols={} no_aot={}",
+            cfg.mode, cfg.duration_secs, cfg.threads, cfg.seed, cfg.sace_symbols, cfg.no_aot
+        ),
+    );
+
+    let sace_graph = if matches!(cfg.mode, Mode::All | Mode::Sace) {
+        Some(Arc::new(build_sace_graph(cfg.sace_symbols)?))
+    } else {
+        None
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let rep_stop = Arc::new(AtomicBool::new(false));
+    let (rep_t, rep_flag) = (Arc::clone(&telemetry), Arc::clone(&rep_stop));
+    let reporter = thread::Builder::new()
+        .name("telemetry-reporter".to_string())
+        .spawn(move || run_reporter(rep_t, rep_flag))
+        .map_err(|e| format!("spawn reporter: {e}"))?;
+
+    let mut master_rng = Rng::new(cfg.seed);
+    let diff_cfg = DiffConfig {
+        run_aot: !cfg.no_aot,
+        run_emit: true,
+        check_global_leaks: cfg.threads == 1 && cfg.mode == Mode::Diff,
+    };
+    let workers = if cfg.mode == Mode::All {
+        spawn_all_mode(cfg, diff_cfg, &mut master_rng, sace_graph, &telemetry, &bugs, &stop)?
+    } else {
+        spawn_single_mode(cfg, diff_cfg, &mut master_rng, sace_graph, &telemetry, &bugs, &stop)?
+    };
+
+    let target = Duration::from_secs(cfg.duration_secs);
+    while telemetry.elapsed() < target {
+        let left = target.saturating_sub(telemetry.elapsed());
+        thread::sleep(left.min(Duration::from_millis(100)));
+    }
+    stop.store(true, Ordering::Release);
+
+    for handle in workers {
+        if handle.join().is_err() {
+            let _ = bugs.record_non_source_bug(
+                "panic",
+                "worker_join_error",
+                "worker thread terminated abnormally",
+                cfg.seed,
+                "",
+            );
+        }
+    }
+
+    let leaked = sal_rt_live_allocations();
+    if leaked != 0 {
+        let _ = bugs.record_non_source_bug(
+            "runtime",
+            "post_join_live_allocations_leak",
+            &format!("sal_rt_live_allocations() == {leaked} after all workers joined"),
+            cfg.seed,
+            "",
+        );
+    }
+
+    rep_stop.store(true, Ordering::Release);
+    let _ = reporter.join();
+    let total_bugs = bugs.bug_count();
+    telemetry.log_event("done", &format!("unique_bugs={total_bugs}"));
+    Ok(if total_bugs == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// Parse CLI arguments and run the SAL burn-in suite.
+pub fn run_cli() -> ExitCode {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("sal-burnin error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if cfg.show_help {
+        print!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
+    match run(&cfg) {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("sal-burnin fatal: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}

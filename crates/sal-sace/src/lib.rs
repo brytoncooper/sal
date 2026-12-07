@@ -1,0 +1,151 @@
+#![forbid(unsafe_code)]
+//! First-class, lock-free, zero-disk-I/O SACE `LanguageAdapter` for SAL (Symbol-Addressed Language).
+//!
+//! - Zero-sized `Send + Sync` struct (0 bytes resident RAM; safe for lock-free parallel `validate_scoped`).
+//! - True O(|to_check| + deg) scoped validation: parses only `to_check` symbols and their direct
+//!   referenced dependencies, never scanning untouched symbols in large repositories.
+//! - Deterministic content-addressed validation cache and incremental work-set planner (`cache`).
+//! - Supports `parse_in_memory`, `import_repo`, `import_files`, `language_for_path`, `is_public`,
+//!   and token-aware `rename_symbol_body`.
+
+pub mod cache;
+mod import;
+mod rename;
+mod validate;
+
+pub use cache::{
+    CacheStats, ContentKey, SalValidationCache, ScopedValidationReport, plan_work_set,
+};
+
+use sace_engine::{CompatClass, InMemoryParseError, LanguageAdapter, ParsedSymbol, SoundnessMode};
+use sace_model::{
+    ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
+    SymbolVersion,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+pub const LANGUAGE: &str = "sal";
+
+/// Zero-sized, lock-free, pure-Rust SACE adapter for SAL.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SalAdapter;
+
+impl SalAdapter {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn is_sal_path(path: &str) -> bool {
+        Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sal"))
+    }
+
+    /// Import a single `.sal` source string into a SACE `Snapshot` (zero disk I/O).
+    pub fn import_source(path_meta: &str, src: &str) -> Result<Snapshot, String> {
+        import::load_source_snapshot(path_meta, src)
+    }
+
+    /// Import multiple `(rel_path -> source)` `.sal` files into one linked SACE `Snapshot`.
+    pub fn import_map(files: &BTreeMap<String, String>) -> Result<Snapshot, String> {
+        import::load_map_snapshot(files)
+    }
+}
+
+impl LanguageAdapter for SalAdapter {
+    fn language(&self) -> &str {
+        LANGUAGE
+    }
+
+    fn soundness_mode(&self) -> SoundnessMode {
+        SoundnessMode::StaticSound
+    }
+
+    fn compute_derived_writes(
+        &self,
+        _snapshot: &Snapshot,
+        _writes: &BTreeMap<SymbolId, SymbolVersion>,
+    ) -> BTreeMap<SymbolId, SymbolVersion> {
+        BTreeMap::new()
+    }
+
+    fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+        if old.contract_hash == new.contract_hash {
+            CompatClass::Identical
+        } else {
+            CompatClass::Breaking
+        }
+    }
+
+    fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
+        snapshot
+            .live_symbols()
+            .filter(|(id, sv)| *id != target && sv.refs.iter().any(|e| &e.to == target))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn validate_scoped(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        validate::check_scoped_snapshot(overlay_snapshot, to_check)
+    }
+
+    fn project_container(
+        &self,
+        snapshot: &Snapshot,
+        container_id: &ContainerId,
+    ) -> Result<ProjectedContainer, String> {
+        import::render_container_projection(snapshot, container_id)
+    }
+
+    fn analyze_symbol(
+        &self,
+        overlay_snapshot: &Snapshot,
+        symbol: &SymbolVersion,
+    ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
+        validate::inspect_symbol_edges(overlay_snapshot, symbol)
+    }
+
+    fn parse_symbol(&self, body: &str) -> Result<ParsedSymbol, String> {
+        validate::decode_sal_item(body)
+    }
+
+    fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
+        import::load_repo_snapshot(repo_root)
+    }
+
+    fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
+        import::load_files_snapshot(repo_root, rel_paths)
+    }
+
+    fn parse_in_memory(&self, path: &str, content: &str) -> Result<Snapshot, InMemoryParseError> {
+        if !Self::is_sal_path(path) {
+            return Ok(Snapshot::default());
+        }
+        Self::import_source(path, content).map_err(InMemoryParseError::Failed)
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        sace_engine::visibility_is_one_of(&symbol.visibility, &["pub", "public"])
+    }
+
+    fn language_for_path(&self, path: &str) -> Option<String> {
+        Self::is_sal_path(path).then(|| LANGUAGE.to_string())
+    }
+
+    fn rename_symbol_body(
+        &self,
+        _language: &str,
+        body: &str,
+        old_name: &str,
+        new_name: &str,
+        is_definition: bool,
+    ) -> Result<(String, usize), String> {
+        rename::rename_sal_body(body, old_name, new_name, is_definition)
+    }
+}

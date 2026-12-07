@@ -1,0 +1,9 @@
+name = "sal-proofs"
+defaultTargets = ["SAL", "sal-oracle"]
+
+[[lean_lib]]
+name = "SAL"
+
+[[lean_exe]]
+name = "sal-oracle"
+root = "SAL.OracleMain"

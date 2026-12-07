@@ -1,0 +1,321 @@
+use super::const_eval::{
+    ConstInt, check_const_int_for_type, check_float_literal, check_int_literal, check_try_expr,
+    fold_const_int,
+};
+use super::table;
+use super::{FnChecker, MAX_CHECK_DEPTH};
+use crate::ast::{BinOp, Expr, Span, TypeExpr, UnaryOp};
+use crate::numeric::IntWidth;
+
+fn check_binary_operands(
+    checker: &mut FnChecker<'_>,
+    lhs: &Expr,
+    rhs: &Expr,
+    num_hint: Option<&TypeExpr>,
+) -> Option<(TypeExpr, TypeExpr)> {
+    let lhs_untyped = lhs.is_untyped_numeric();
+    let rhs_untyped = rhs.is_untyped_numeric();
+    if num_hint.is_none() && lhs_untyped && !rhs_untyped {
+        let rt = checker.check_expr(rhs)?;
+        let lt = checker.check_expr_expected(lhs, Some(&rt))?;
+        Some((lt, rt))
+    } else {
+        let lt = checker.check_expr_expected(lhs, num_hint)?;
+        let r_hint = if checker.table.is_numeric_type(&lt) {
+            Some(&lt)
+        } else {
+            num_hint
+        };
+        let rt = checker.check_expr_expected(rhs, r_hint)?;
+        Some((lt, rt))
+    }
+}
+
+fn check_binary_expr(
+    checker: &mut FnChecker<'_>,
+    full_expr: &Expr,
+    op: BinOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    span: Span,
+    expected: Option<&TypeExpr>,
+) -> Option<TypeExpr> {
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+            let num_hint = expected.filter(|t| checker.table.is_numeric_type(t));
+            let (lt, rt) = check_binary_operands(checker, lhs, rhs, num_hint)?;
+            if !checker.table.types_equal(&lt, &rt) {
+                checker.push(
+                    span,
+                    format!("cannot apply `{op}` to mismatched types `{lt}` and `{rt}`"),
+                    Some("convert widths or units explicitly with `as` if intended".to_string()),
+                );
+                return None;
+            }
+            if !checker.table.is_numeric_type(&lt) {
+                checker.push(span, format!("arithmetic operator `{op}` requires numeric type, got `{lt}`"), None);
+                return None;
+            }
+            if matches!(op, BinOp::Div | BinOp::Rem)
+                && matches!(
+                    &lt,
+                    TypeExpr::Named(n)
+                        if n == "Decimal"
+                            || checker.table.units.get(n).is_some_and(|u| u.base == TypeExpr::named("Decimal"))
+                )
+            {
+                checker.push(span, format!("operator `{op}` is not supported on exact `Decimal` without explicit rounding"), None);
+                return None;
+            }
+            if !check_const_int_for_type(checker, full_expr, &lt, span) {
+                return None;
+            }
+            Some(lt)
+        }
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let (lt, rt) = check_binary_operands(checker, lhs, rhs, None)?;
+            if table::contains_secret(checker.table, &lt)
+                || table::contains_secret(checker.table, &rt)
+            {
+                checker.push(
+                    span,
+                    format!("information-flow violation: cannot compare secret-containing values `{lt}` and `{rt}` with `{op}`"),
+                    Some("declassify or verify secrets via a constant-time boundary helper".to_string()),
+                );
+                return None;
+            }
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                if !checker.table.types_equal(&lt, &rt) {
+                    checker.push(span, format!("cannot compare `{lt}` and `{rt}` with `{op}`"), None);
+                    return None;
+                }
+            } else if !checker.table.types_equal(&lt, &rt) || !checker.table.is_numeric_type(&lt) {
+                checker.push(span, format!("ordering `{op}` requires matching numeric types, got `{lt}` and `{rt}`"), None);
+                return None;
+            }
+            Some(TypeExpr::named("Bool"))
+        }
+        BinOp::And | BinOp::Or => {
+            let lt = checker.check_expr(lhs);
+            let before_rhs = checker.moved_ids.clone();
+            let rt = checker.check_expr(rhs);
+            if checker.moved_ids != before_rhs {
+                checker.push(
+                    rhs.span(),
+                    format!("cannot move (`take`) a value inside the right-hand side of short-circuit `{op}`"),
+                    Some("move linear values outside short-circuit logical expressions".to_string()),
+                );
+                checker.moved_ids = before_rhs;
+            }
+            let (Some(lt), Some(rt)) = (lt, rt) else {
+                return None;
+            };
+            if lt != TypeExpr::named("Bool") || rt != TypeExpr::named("Bool") {
+                checker.push(span, format!("logical `{op}` requires `Bool` operands, got `{lt}` and `{rt}`"), None);
+                return None;
+            }
+            Some(TypeExpr::named("Bool"))
+        }
+    }
+}
+
+impl<'a> FnChecker<'a> {
+    pub(super) fn check_var(
+        &mut self,
+        name: &str,
+        span: Span,
+        allow_move_must: bool,
+    ) -> Option<TypeExpr> {
+        if let Some(b) = self.locals.get(name).cloned() {
+            if self.moved_ids.contains(&b.id) {
+                self.push(span, format!("use of moved value `{name}` (previously consumed via `take`)"), None);
+            } else if self.table.is_must_type(&b.ty) && !(allow_move_must && b.is_must) {
+                self.push(
+                    span,
+                    format!("cannot copy or read linear `must` value `{name}: {}` without `take` or `return`", b.ty),
+                    Some(format!("transfer `{name}` with `take {name}` or `return {name}`")),
+                );
+            }
+            return Some(b.ty);
+        }
+        if let Some(choice_name) = self.table.variants_to_choice.get(name) {
+            return Some(TypeExpr::named(choice_name.clone()));
+        }
+        if name == "Unit" {
+            return Some(TypeExpr::unit());
+        }
+        self.push(span, format!("unknown identifier `{name}`"), None);
+        None
+    }
+
+    fn check_unit_wrap(&mut self, expr: &Expr, unit: &str, span: Span) -> Option<TypeExpr> {
+        let Some(base_ty) = self.table.units.get(unit).map(|u| u.base.clone()) else {
+            let _ = self.check_expr(expr);
+            self.push(span, format!("unknown unit `{unit}`"), None);
+            return None;
+        };
+        let inner_ty = self.check_expr_expected(expr, Some(&base_ty))?;
+        if !self.table.types_equal(&inner_ty, &base_ty) {
+            self.push(span, format!("unit `{unit}` requires base type `{base_ty}`, got `{inner_ty}`"), None);
+            return None;
+        }
+        Some(TypeExpr::named(unit))
+    }
+
+    fn check_cast(&mut self, expr: &Expr, ty: &TypeExpr, span: Span) -> Option<TypeExpr> {
+        if !self.table.is_valid_type(ty) {
+            let _ = self.check_expr(expr);
+            self.diags.push(super::table::unknown_type_diag(
+                self.symbol,
+                span,
+                format!("unknown target cast type `{ty}`"),
+                ty,
+            ));
+            return None;
+        }
+        if let TypeExpr::Named(target_name) = ty {
+            if IntWidth::from_type_name(target_name).is_some() {
+                match fold_const_int(expr, 0) {
+                    ConstInt::Value(val) => return check_int_literal(self, val, span, Some(ty)),
+                    ConstInt::Overflow => {
+                        self.push(span, format!("constant integer expression overflows `{target_name}`"), None);
+                        return None;
+                    }
+                    ConstInt::DivByZero => {
+                        self.push(span, "constant integer division or remainder by zero", None);
+                        return None;
+                    }
+                    ConstInt::NotConst => {}
+                }
+            }
+            if target_name == "Decimal" {
+                let float_lit = match expr {
+                    Expr::FloatLit(_, raw, _) => Some((raw.as_str(), false)),
+                    Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => match inner.as_ref() {
+                        Expr::FloatLit(_, raw, _) => Some((raw.as_str(), true)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((raw, neg)) = float_lit {
+                    return check_float_literal(self, raw, neg, span, Some(ty));
+                }
+            }
+        }
+        let inner_ty = self.check_expr(expr)?;
+        let allowed = self.table.types_equal(&inner_ty, ty)
+            || matches!(&inner_ty, TypeExpr::Named(u) if self.table.units.get(u).is_some_and(|ud| self.table.types_equal(&ud.base, ty)))
+            || matches!(ty, TypeExpr::Named(u) if self.table.units.get(u).is_some_and(|ud| self.table.types_equal(&ud.base, &inner_ty)))
+            || (self.table.is_numeric_type(&inner_ty) && self.table.is_numeric_type(ty));
+        if !allowed {
+            self.push(span, format!("cannot cast `{inner_ty}` as `{ty}`"), None);
+            return None;
+        }
+        Some(ty.clone())
+    }
+
+    fn check_unary(
+        &mut self,
+        full_expr: &Expr,
+        op: UnaryOp,
+        expr: &Expr,
+        span: Span,
+        expected: Option<&TypeExpr>,
+    ) -> Option<TypeExpr> {
+        match op {
+            UnaryOp::Neg => {
+                if let Expr::IntLit(n, _) = expr {
+                    let Some(neg) = n.checked_neg() else {
+                        self.push(span, format!("negating integer literal `{n}` overflows"), None);
+                        return None;
+                    };
+                    return check_int_literal(self, neg, span, expected);
+                }
+                if let Expr::FloatLit(_, raw, _) = expr {
+                    return check_float_literal(self, raw, true, span, expected);
+                }
+                let ty = self.check_expr_expected(expr, expected)?;
+                if !self.table.is_numeric_type(&ty) {
+                    self.push(span, format!("cannot negate non-numeric type `{ty}`"), None);
+                    return None;
+                }
+                if let TypeExpr::Named(name) = &ty
+                    && IntWidth::from_type_name(name).is_some_and(|w| !w.is_signed())
+                {
+                    self.push(span, format!("cannot negate unsigned integer type `{ty}`"), None);
+                    return None;
+                }
+                if !check_const_int_for_type(self, full_expr, &ty, span) {
+                    return None;
+                }
+                Some(ty)
+            }
+            UnaryOp::Not => {
+                let ty = self.check_expr(expr)?;
+                if ty != TypeExpr::named("Bool") {
+                    self.push(span, format!("`not` requires `Bool`, got `{ty}`"), None);
+                    return None;
+                }
+                Some(TypeExpr::named("Bool"))
+            }
+        }
+    }
+
+    fn check_field_access(&mut self, base: &Expr, field: &str, span: Span) -> Option<TypeExpr> {
+        let base_ty = self.check_expr(base)?;
+        if let TypeExpr::Named(rec_name) = &base_ty
+            && let Some(rec) = self.table.records.get(rec_name)
+        {
+            if let Some(f) = rec.fields.iter().find(|f| f.name == field) {
+                return Some(f.ty.clone());
+            }
+            self.push(span, format!("record `{rec_name}` has no field `{field}`"), None);
+            return None;
+        }
+        self.push(span, format!("cannot access field `{field}` on non-record type `{base_ty}`"), None);
+        None
+    }
+
+    pub fn check_expr(&mut self, expr: &Expr) -> Option<TypeExpr> {
+        self.check_expr_expected(expr, None)
+    }
+
+    pub fn check_expr_expected(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&TypeExpr>,
+    ) -> Option<TypeExpr> {
+        if self.depth >= MAX_CHECK_DEPTH {
+            self.push(expr.span(), format!("maximum expression nesting depth ({MAX_CHECK_DEPTH}) exceeded"), None);
+            return None;
+        }
+        self.depth += 1;
+        let res = match expr {
+            Expr::IntLit(n, span) => check_int_literal(self, *n, *span, expected),
+            Expr::FloatLit(_, raw, span) => check_float_literal(self, raw, false, *span, expected),
+            Expr::BoolLit(_, _) => Some(TypeExpr::named("Bool")),
+            Expr::StrLit(_, _) => Some(TypeExpr::named("String")),
+            Expr::Var(name, span) => self.check_var(name, *span, false),
+            Expr::UnitWrap { expr, unit, span } => self.check_unit_wrap(expr, unit, *span),
+            Expr::Cast { expr, ty, span } => self.check_cast(expr, ty, *span),
+            Expr::Unary { op, expr: inner, span } => self.check_unary(expr, *op, inner, *span, expected),
+            Expr::Binary { op, lhs, rhs, span } => check_binary_expr(self, expr, *op, lhs, rhs, *span, expected),
+            Expr::FieldAccess { base, field, span } => self.check_field_access(base, field, *span),
+            Expr::Call { callee, args, span } => self.check_call(callee, args, *span),
+            Expr::MethodCall { receiver, method, args, span } => self.check_method_call(receiver, method, args, *span),
+            Expr::Old { expr, span } => {
+                if !self.in_ensures {
+                    self.push(*span, "`old(...)` is only allowed inside `ensures` contract clauses", None);
+                }
+                self.check_expr_expected(expr, expected)
+            }
+            Expr::Try { expr, span } => {
+                let ty = check_try_expr(self, expr, *span);
+                self.check_no_unconsumed_must(*span);
+                ty
+            }
+        };
+        self.depth = self.depth.saturating_sub(1);
+        res
+    }
+}
