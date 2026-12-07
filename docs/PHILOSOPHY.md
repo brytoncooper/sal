@@ -1,3 +1,18 @@
+<div align="center">
+  <a href="../README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../assets/logo/sal-apollo-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="../assets/logo/sal-apollo-light.svg" />
+      <img alt="SAL — Symbol-Addressed Language" src="../assets/logo/sal-apollo-dark.svg" height="52" />
+    </picture>
+  </a>
+  <br />
+  <br />
+  <sub>[Home](../README.md) · [Cheat Sheet](SAL_CHEATSHEET.md) · [Spec](SPEC.md) · [Philosophy](PHILOSOPHY.md) · [Verification](FORMAL_VERIFICATION.md) · [Concurrency](CONCURRENCY.md) · [Roadmap](ROADMAP.md) · [Brand](BRAND.md)</sub>
+</div>
+
+---
+
 # No Shortcuts, No Workarounds, No Legacy Baggage
 
 SAL is a language for engineers and AI agents working on the same codebase. Both should be able to read a symbol’s contract, see what it can change, find its callers, and reason about a local edit before shipping it.

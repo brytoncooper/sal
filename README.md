@@ -1,10 +1,13 @@
 <div align="center">
 
-# SAL
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/png/sal-apollo-banner-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/logo/png/sal-apollo-banner-light.png" />
+  <img alt="SAL — Symbol-Addressed Language" src="assets/logo/png/sal-apollo-banner-dark.png" width="100%" />
+</picture>
 
-**Symbol-Addressed Language**
-
-**Zero files · Zero GC · Zero `'a` lifetimes · Zero legacy baggage · 10 targets**
+<br />
+<br />
 
 ![Targets: 10](https://img.shields.io/badge/Targets-10-D86036?style=for-the-badge)
 ![Lean 4: 12 Suites · 0 sorry](https://img.shields.io/badge/Lean_4-12_Suites_%C2%B7_0_sorry-477F91?style=for-the-badge)
@@ -12,9 +15,13 @@
 ![Burn-In: 207.9M Ops · 0 Invariant Breaks](https://img.shields.io/badge/Burn--In-207.9M_Ops_%C2%B7_0_Invariant_Breaks-C99536?style=for-the-badge)
 ![License: MIT](https://img.shields.io/badge/License-MIT-171B20?style=for-the-badge)
 
-[Why SAL](#why-sal) · [How It Works](#how-one-core-runs-everywhere) · [Code](#what-sal-looks-like) · [Concurrency](#multithreading--deterministic-concurrency) · [By The Numbers](#verified-by-numbers) · [Philosophy](docs/PHILOSOPHY.md) · [Roadmap](docs/ROADMAP.md)
+<br />
+
+**[Why SAL](#why-sal)** · **[Architecture](#how-one-core-runs-everywhere)** · **[Code](#what-sal-looks-like)** · **[Concurrency](#multithreading--deterministic-concurrency)** · **[Scorecard](#verified-by-numbers)** · **[Quick Start](#quick-start)** · **[Docs](#documentation)** · **[Brand](docs/BRAND.md)**
 
 </div>
+
+---
 
 ## Why SAL
 
@@ -39,11 +46,13 @@ SAL starts with checked values and a symbol graph. It specifies core laws in Lea
 | Incremental body edit | $O(1)$ symbols when the contract holds | Crate builds with incremental queries | Package build cache | Translation units and build cache |
 | Core verification in this repo | Lean 4 proofs and 7/7 Apalache models | — | — | — |
 
+---
+
 ## How one core runs everywhere
 
 ```mermaid
 flowchart LR
-    symGraph["Typed Symbol Graph<br/>(SACE / SalStore)"] --> core["Checked Core & Canonical IR"]
+    graph["Typed Symbol Graph<br/>(SACE / SalStore)"] --> core["Checked Core & Canonical IR"]
     core --> oracle["4-Layer Oracle<br/>sal-interp · Lean 4 · Python / 10-Target Parity · Metamorphic"]
     core -.-> models["Quint / Apalache<br/>Bounded model checking"]
     class models cream
@@ -53,7 +62,7 @@ flowchart LR
     classDef slate fill:#171B20,color:#F4EBD9,stroke:#477F91
     classDef teal fill:#477F91,color:#F8F7F4,stroke:#477F91
     classDef cream fill:#F4EBD9,color:#171B20,stroke:#C99536
-    class symGraph,core slate
+    class graph,core slate
     class oracle teal
     class native,hosts,compute cream
 ```
@@ -72,6 +81,8 @@ Apalache checks state-machine models alongside the execution oracles detailed in
 | Native & sandboxed | Cranelift JIT · Native AOT · WASM 1.0 |
 | Host ecosystems | C11 · Rust · Swift 6 · Kotlin/JVM · JavaScript/V8 |
 | GPU & industrial | WebGPU WGSL · IEC 61131-3 PLC Structured Text |
+
+---
 
 ## What SAL looks like
 
@@ -146,11 +157,15 @@ end
 
 The Phase 1 roadmap specifies the language direction. Collection access, closure spelling, and the sort signature above illustrate the intended ergonomics.
 
+---
+
 ## Multithreading & deterministic concurrency
 
 **Independent pure calls are data-race-free by construction under SAL's access rules.** MVS prevents shared mutable aliases, so parallel calls that use `edit` need disjoint writable values. Copy-on-write lets independent values share backing storage until a write.
 
 **Phase 3 adds scoped tasks, channels, and replayable deterministic simulation testing (DST)** with zero function coloring in the design. [`sal_dst_interleaving.qnt`](models/sal_dst_interleaving.qnt) models seeded interleavings and message faults. [`sal_hotswap.qnt`](models/sal_hotswap.qnt) models epoch-pinned calls and safe retirement of replaced code. [Concurrency design](docs/CONCURRENCY.md)
+
+---
 
 ## Verified by numbers
 
@@ -178,6 +193,8 @@ The **four-layer execution oracle** combines:
 3. Python independently cross-checks `Decimal128`, and 10-target voting compares supported backend cases.
 4. The [metamorphic oracle](crates/sal-burnin/src/metamorphic.rs) checks related programs, alongside [order-independence and formatter round-trip probes](crates/sal-burnin/src/quality_suites/roundtrip.rs).
 
+---
+
 ## Roadmap
 
 | Phase | Status | Scope |
@@ -189,6 +206,8 @@ The **four-layer execution oracle** combines:
 | **4** | Planned | Optimization, flagship apps, packaged public v0.1 |
 
 [Full roadmap](docs/ROADMAP.md)
+
+---
 
 ## Quick start
 
@@ -203,4 +222,31 @@ cargo run -p sal-cli -- emit st examples/plc_interlock.sal
 
 The transfer returns `250`. `run` invokes a scalar entry point through the JIT, `build` writes a WASM module and JavaScript loader, and `emit` prints source for the target's toolchain.
 
-[Language spec](docs/SPEC.md) · [Syntax cheat sheet](docs/SAL_CHEATSHEET.md) · [Symbol-store contract](docs/SYMBOL_STORE_CONTRACT.md) · [Formal verification](docs/FORMAL_VERIFICATION.md) · [UI and HMI design](docs/UI_AND_HMI_ARCHITECTURE.md)
+---
+
+## Documentation
+
+| Guide | What it covers |
+| --- | --- |
+| [**Syntax Cheat Sheet**](docs/SAL_CHEATSHEET.md) | Everyday 6 types, `read`/`edit`/`take` modes, `must`, `effects`, `Secret<T>`, and idiomatic examples |
+| [**Language Specification**](docs/SPEC.md) | Canonical standard, grammar, semantics, and `SalStore` v1 execution model |
+| [**Design Philosophy**](docs/PHILOSOPHY.md) | Why SAL rejects files, lifetimes, hidden allocations, and legacy baggage |
+| [**Formal Verification**](docs/FORMAL_VERIFICATION.md) | Lean 4 proofs, Quint/Apalache models, and the four-layer execution oracle |
+| [**Concurrency & DST**](docs/CONCURRENCY.md) | Data-race-free MVS parallelism, scoped tasks, hot-swap, and deterministic simulation |
+| [**Symbol-Store Contract**](docs/SYMBOL_STORE_CONTRACT.md) | How `SalStore` v1 integrates with SACE for $O(1)$ body compilation |
+| [**UI & Industrial HMI**](docs/UI_AND_HMI_ARCHITECTURE.md) | Cross-platform UI, WebGPU rendering, and zero-`eval()` industrial HMI architecture |
+| [**Roadmap**](docs/ROADMAP.md) | Phase 0 through v0.1 public release milestones |
+| [**Brand & Logo Kit**](docs/BRAND.md) | Canonical Apollo palette, SVGs, retina PNGs, favicons, and usage guidelines |
+
+---
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/sal-apollo-mark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo/sal-apollo-mark-light.svg" />
+    <img alt="SAL Symbol Prism" src="assets/logo/sal-apollo-mark-dark.svg" width="38" />
+  </picture>
+  <br />
+  <br />
+  <sub><strong>SAL</strong> — Symbol-Addressed Language · MIT Licensed · Part of the <a href="https://github.com/sace-dev/sace">SACE</a> Apollo ecosystem</sub>
+</div>
