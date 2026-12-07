@@ -13,7 +13,7 @@ use rust_expr::{
 };
 use rust_ops::rs_int_lit_typed;
 use rust_runtime::{RsUses, emit_rs_preamble};
-use sal_core::ast::{Expr, FnDecl, Item, MatchArm, Module, ParamMode, Pattern, Stmt, TypeExpr};
+use sal_core::ast::{Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr};
 use sal_core::numeric::IntWidth;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -249,10 +249,10 @@ fn emit_rs_fn(
     Ok(())
 }
 
-pub fn emit(module: &Module, ctx: &EmitContext) -> Result<String, EmitError> {
+pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     let mut uses = RsUses::default();
     let mut body = String::new();
-    for item in &module.items {
+    for &item in items {
         match item {
             Item::Unit(u) => {
                 let _ = writeln!(body, "pub type {} = {};", u.name, rs_type(&u.base, ctx, &mut uses)?);

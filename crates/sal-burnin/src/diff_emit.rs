@@ -14,11 +14,22 @@ use crate::diff_exec::{
 };
 use crate::telemetry::{TargetCounter, TelemetrySink, record_target_exec};
 use diff_validators::{
-    NativeSpec, compile_and_run_kotlin_exec, compile_and_run_native, compile_and_run_swift_exec,
+    ExecutionCheck, NativeSpec, check_process, compile_and_run_kotlin_exec, compile_and_run_native, compile_and_run_swift_exec,
     execute_wgsl_exec, validate_st_maybe_run, validate_wgsl_exec,
 };
 use sal_codegen::{EmitError, EmitTarget, emit_module};
 use sal_core::{Module, check_module, parse_module};
+
+#[path = "diff_wgsl.rs"]
+mod diff_wgsl;
+
+pub use diff_wgsl::verify_wgsl_value;
+pub(crate) use diff_wgsl::validate_wgsl_parity;
+
+#[path = "diff_emit_parity.rs"]
+mod diff_emit_parity;
+
+pub(crate) use diff_emit_parity::{EntryInput, SourceExpectation, check_source_backends};
 use std::path::Path;
 use std::process::Command;
 
@@ -38,7 +49,7 @@ struct EmittedSources<'a> {
     st: Option<&'a str>,
 }
 
-fn run_emitted_js(js_code: &str, expected: i64) -> Result<(), (String, String)> {
+fn run_emitted_js(js_code: &str, expected: ExecutionCheck) -> Result<(), (String, String)> {
     let full = format!("{js_code}\nprocess.stdout.write(String(entry()));\n");
     let mut node = Command::new("node");
     node.arg("--input-type=module");
@@ -46,18 +57,7 @@ fn run_emitted_js(js_code: &str, expected: i64) -> Result<(), (String, String)> 
         let k = if e.contains("timed out") { "run_timeout" } else { "run_spawn" };
         (format!("emit_js_{k}"), e)
     })?;
-    if !out.status.success() {
-        return Err(("emit_js_run".to_string(), format!("emitted JS failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let got = text
-        .trim()
-        .parse::<i64>()
-        .map_err(|e| ("emit_js_parse_out".to_string(), format!("parse JS stdout `{text}`: {e}")))?;
-    if got != expected {
-        return Err(("emit_js_value_mismatch".to_string(), format!("JS mismatch: got {got}, expected {expected}")));
-    }
-    Ok(())
+    check_process(&out, expected, "emit_js", "JS")
 }
 
 fn run_compiled_emit_checks(
@@ -88,7 +88,7 @@ fn run_compiled_emit_checks(
         });
         let js_h = src.js.filter(|_| node_available()).map(|js| {
             s.spawn(move || {
-                run_emitted_js(js, expected)?;
+                run_emitted_js(js, ExecutionCheck::Value(expected))?;
                 record_target_exec(TargetCounter::Js, 1, sink);
                 Ok(())
             })
@@ -307,6 +307,8 @@ pub fn classify_emit_failure(
 }
 
 /// Validate already-emitted WGSL source with `naga` and execute on `sal-wgsl-runner` when available.
+/// Without a module there is no oracle, so execution checks only `sal_fault`; use
+/// `verify_wgsl_value` to compare the returned value with the interpreter.
 pub fn validate_wgsl_source(
     wgsl_code: &str,
     run_compilers: bool,
@@ -346,7 +348,7 @@ pub fn verify_wgsl_target(module: &Module, run_compilers: bool, tag: &str) -> Re
             return Err(("emit_wgsl_missing_token".to_string(), format!("WGSL output missing `{needle}`")));
         }
     }
-    validate_wgsl_source(&code, run_compilers, tag)?;
+    validate_wgsl_parity(module, &code, "kernelEval", run_compilers, tag)?;
     Ok(1)
 }
 

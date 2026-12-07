@@ -3,67 +3,83 @@ module sal_allocator_invariants {
   import sal_allocator_machine.* from "./sal_allocator_machine"
 
   val InvBoundedCapacity = and {
-    budget.liveBlocks.keys().size() <= MAX_BLOCKS,
+    liveSlots(budget).size() <= MAX_BLOCKS,
     if (outcome == OutOfMemory) and {
-      before.liveBlocks.keys().size() == MAX_BLOCKS,
+      liveSlots(before).size() == MAX_BLOCKS,
       budget == before.with("oomCount", before.oomCount + 1),
     } else budget.oomCount == before.oomCount,
   }
 
-  val InvExactRefcounts = {
-    val locals = allLocals(budget)
-    budget.liveBlocks.keys().forall(id => {
-      val count = locals.select(local => local.block == id).length()
-      count > 0 and budget.liveBlocks.get(id).rc == count
+  val InvExactRefcounts =
+    BLOCK_SLOTS.forall(block => budget.blocks.get(block).live implies {
+      val count = LOCAL_SLOTS.fold(0, (sum, i) =>
+        sum + (if (i < budget.localCount and localAt(budget, i).block == block) 1 else 0))
+      count > 0 and budget.blocks.get(block).rc == count
     })
-  }
 
   val InvNoUseAfterFreeNoDoubleFree = {
-    val live = budget.liveBlocks.keys()
-    val issued = live.union(budget.freedIds)
-    val locals = allLocals(budget)
-    val roots = locals.foldl(Set(), (roots, local) => roots.union(Set(local.root)))
+    val live = liveSlots(budget)
     and {
-      locals.select(local => not(live.contains(local.block))).length() == 0,
-      live.intersect(budget.freedIds).size() == 0,
-      issued.size() == budget.nextBlockId,
-      issued.forall(id => 0 <= id and id < budget.nextBlockId),
-      roots.size() == locals.length(),
-      roots.forall(root => 0 <= root and root < budget.nextRoot),
+      live.size() + budget.freedIds.size() == budget.nextBlockId,
+      budget.freedIds.forall(id => 0 <= id and id < budget.nextBlockId),
+      BLOCK_SLOTS.forall(i => {
+        val block = budget.blocks.get(i)
+        block.live implies and {
+          0 <= block.id and block.id < budget.nextBlockId,
+          not(block.id.in(budget.freedIds)),
+          BLOCK_SLOTS.forall(j => {
+            val other = budget.blocks.get(j)
+            (j > i and other.live) implies block.id != other.id
+          }),
+        }
+      }),
+      LOCAL_SLOTS.forall(i => {
+        val local = localAt(budget, i)
+        i < budget.localCount implies and {
+          budget.blocks.get(local.block).live,
+          0 <= local.root and local.root < budget.nextRoot,
+          LOCAL_SLOTS.forall(j =>
+            (j > i and j < budget.localCount) implies local.root != localAt(budget, j).root),
+        }
+      }),
       budget.doubleFreeCount == 0,
     }
   }
 
   val InvZeroLeaksAtTopLevel =
-    budget.frames.length() == 0 implies budget.liveBlocks.keys().size() == 0
+    budget.scopeCount == 0 implies liveSlots(budget).size() == 0
 
   val InvNoAliasedEdit = {
-    val roots = allLocals(budget).foldl(Set(), (roots, local) => roots.union(Set(local.root)))
-    val editRoots = budget.borrows.select(borrow => borrow.mode == Edit)
-      .foldl(Set(), (roots, borrow) => roots.union(Set(borrow.root)))
+    val roots = visibleSlots(budget).map(i => localAt(budget, i).root)
     and {
-      editRoots.forall(root => budget.borrows.select(borrow => borrow.root == root).length() == 1),
-      budget.borrows.select(borrow => not(roots.contains(borrow.root))).length() == 0,
+      BORROW_SLOTS.forall(i => i < budget.borrowCount implies {
+        val first = budget.borrows.get(i)
+        and {
+          roots.contains(first.root),
+          BORROW_SLOTS.forall(j => (i < j and j < budget.borrowCount) implies {
+            val second = budget.borrows.get(j)
+            first.root != second.root or (first.mode == Read and second.mode == Read)
+          }),
+        }
+      }),
       outcome == AliasedBorrow implies budget == before,
     }
   }
 
   val InvCowValueIsolation =
-    before.liveBlocks.keys().intersect(budget.liveBlocks.keys()).forall(id =>
-      before.liveBlocks.get(id).rc > 1 implies
-        budget.liveBlocks.get(id).value == before.liveBlocks.get(id).value
-    )
-
-  val InvMustUnique = {
-    val locals = allLocals(budget)
-    locals.indices().forall(i => {
-      val local = locals[i]
-      local.mustConsume implies (
-        budget.liveBlocks.keys().contains(local.block) and
-        budget.liveBlocks.get(local.block).rc == 1
-      )
+    BLOCK_SLOTS.forall(i => {
+      val old = before.blocks.get(i)
+      val current = budget.blocks.get(i)
+      (old.live and current.live and old.id == current.id and old.rc > 1) implies
+        current.value == old.value
     })
-  }
+
+  val InvMustUnique =
+    visibleSlots(budget).forall(i => {
+      val local = localAt(budget, i)
+      val block = budget.blocks.get(local.block)
+      local.mustConsume implies (block.live and block.rc == 1)
+    })
 
   val InvAll = and {
     InvBoundedCapacity, InvExactRefcounts, InvNoUseAfterFreeNoDoubleFree,

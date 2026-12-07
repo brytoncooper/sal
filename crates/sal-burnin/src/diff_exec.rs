@@ -13,6 +13,14 @@ use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "diff_aot_parity.rs"]
+mod diff_aot_parity;
+
+pub use diff_aot_parity::verify_aot_i64_with_rt_binary;
+pub(crate) use diff_aot_parity::verify_aot_i64_with_rt_args;
+#[cfg(unix)]
+pub(crate) use diff_aot_parity::verify_aot_trap;
+
 pub const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 pub const JVM_COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -402,23 +410,6 @@ pub fn verify_aot_i64_binary(obj_bytes: &[u8], expected: i64, tag: &str) -> Resu
     let got_str = exec_aot_stdout(&exe_path, "aot_binary")?;
     let got = got_str.trim().parse::<i64>().map_err(|e| aot_err("aot_stdout_parse", format!("parse AOT stdout `{got_str}`: {e}")))?;
     if got != expected { return Err(aot_err("aot_output_mismatch", format!("AOT output mismatch: got {got}, expected {expected}"))); }
-    Ok(())
-}
-
-/// Link and execute an AOT object exporting `entry() -> i64` against `libsal_rt.a`, verifying zero leaks.
-pub fn verify_aot_i64_with_rt_binary(obj_bytes: &[u8], expected: i64, rt_cache: &mut AotRtCache, tag: &str) -> Result<(), AotVerifyError> {
-    check_aot_prerequisites(obj_bytes)?;
-    let (rt_lib, flags) = ensure_rt_archive(rt_cache)?;
-    let tmp = new_scratch_dir(tag).map_err(|e| aot_err("aot_scratch_fail", e))?;
-    let (obj_path, exe_path) = (tmp.0.join("mod.o"), tmp.0.join("runner"));
-    fs::write(&obj_path, obj_bytes).map_err(|e| aot_err("aot_write_fail", format!("write rt aot object: {e}")))?;
-    let c_main = "#include <stdint.h>\n#include <stdio.h>\nextern int64_t entry(void); extern int64_t sal_rt_live_allocations(void);\nint main(void) { printf(\"%lld %lld\", (long long)entry(), (long long)sal_rt_live_allocations()); return 0; }\n";
-    link_c_harness_with_libs(&obj_path, &[rt_lib], flags, c_main, &exe_path).map_err(|e| aot_err("aot_link_fail", format!("link AOT rt harness: {e}")))?;
-    let text = exec_aot_stdout(&exe_path, "aot_rt_binary")?;
-    let nums: Vec<i64> = text.split_whitespace().map(|tok| tok.parse::<i64>().map_err(|e| aot_err("aot_stdout_parse", format!("parse `{tok}`: {e}")))).collect::<Result<Vec<_>, _>>()?;
-    if nums.len() != 2 { return Err(aot_err("aot_stdout_parse", format!("AOT rt stdout malformed: `{text}`"))); }
-    if nums[0] != expected { return Err(aot_err("aot_output_mismatch", format!("AOT rt output mismatch: got {}, expected {expected}", nums[0]))); }
-    if nums[1] != 0 { return Err(aot_err("aot_runtime_leak", format!("AOT rt leaked {} allocations", nums[1]))); }
     Ok(())
 }
 

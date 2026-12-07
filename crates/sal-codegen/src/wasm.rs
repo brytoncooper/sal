@@ -344,7 +344,8 @@ pub fn compile_module_wasm(module: &Module) -> Result<WasmArtifact, WasmError> {
     let mut extern_decls: Vec<&FnSig> = Vec::new();
     let mut fn_decls: Vec<&FnDecl> = Vec::new();
 
-    for item in &module.items {
+    // @sace-calls canonical_items
+    for item in crate::canonical_items(module) {
         match item {
             Item::Unit(u) => { units.insert(u.name.clone(), u.base.clone()); }
             Item::Record(r) => record_decls.push(r),

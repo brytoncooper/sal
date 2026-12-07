@@ -13,8 +13,7 @@ RUN_APALACHE="${RUN_APALACHE:-1}"
 APALACHE_STEPS="${APALACHE_STEPS:-6}"
 APALACHE_TIMEOUT="${APALACHE_TIMEOUT:-360}"
 APALACHE_JOBS="${APALACHE_JOBS:-7}"
-APALACHE_BASE_PORT="${APALACHE_BASE_PORT:-$((18820 + ($$ % 500) * 10))}"
-STATUS_FILE="${OUT}/quint_status.txt"
+APALACHE_BASE_PORT="${APALACHE_BASE_PORT:-$((18820 + ($$ % 500) * 64))}"
 export NO_COLOR=1
 
 if [[ -d "${HOME}/.local/jdk-21/bin" ]]; then
@@ -22,6 +21,8 @@ if [[ -d "${HOME}/.local/jdk-21/bin" ]]; then
 fi
 
 mkdir -p "${OUT}/quint"
+OUT="$(cd -- "${OUT}" && pwd)"
+STATUS_FILE="${OUT}/quint_status.txt"
 log_status() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$1" | tee -a "${STATUS_FILE}"; }
 : > "${STATUS_FILE}"
 
@@ -60,24 +61,78 @@ has_apalache_runtime() {
   return 1
 }
 
-run_one_apalache() {
-  local model="$1" port="$2" work_dir="$3" log_file="$4" steps="${APALACHE_STEPS}"
-  case "${model}" in
-    sal_allocator_budget.qnt) steps="${APALACHE_STEPS_ALLOC:-5}" ;;
-    sal_compiler_scheduler.qnt) steps="${APALACHE_STEPS_SCHED:-4}" ;;
+apalache_depth() {
+  case "$1" in
+    sal_allocator_budget.qnt) printf '%s\n' "${APALACHE_STEPS_ALLOC:-5}" ;;
+    sal_compiler_scheduler.qnt) printf '%s\n' "${APALACHE_STEPS_SCHED:-4}" ;;
+    *) printf '%s\n' "${APALACHE_STEPS}" ;;
   esac
-  mkdir -p "${work_dir}"
-  local rc=0
-  if command -v timeout >/dev/null 2>&1; then
-    (cd "${work_dir}" && timeout --kill-after=15 "${APALACHE_TIMEOUT}" \
-      quint verify "${MODELS_DIR}/${model}" --invariant=InvAll --max-steps="${steps}" \
-      --server-endpoint="localhost:${port}") >"${log_file}" 2>&1 || rc="$?"
-  else
-    (cd "${work_dir}" && \
-      quint verify "${MODELS_DIR}/${model}" --invariant=InvAll --max-steps="${steps}" \
-      --server-endpoint="localhost:${port}") >"${log_file}" 2>&1 || rc="$?"
+}
+
+apalache_invariants() {
+  local source
+  case "$1" in
+    sal_allocator_budget.qnt) source=sal_allocator_invariants.qnt ;;
+    sal_capability_sandbox.qnt) source=sal_capability_invariants.qnt ;;
+    sal_hotswap.qnt) source=sal_hotswap_invariants.qnt ;;
+    sal_dst_interleaving.qnt) source=sal_dst_invariants.qnt ;;
+    sal_compiler_scheduler.qnt) source=sal_compiler_invariants.qnt ;;
+    *) source="$1" ;;
+  esac
+  awk '/^[[:space:]]*val Inv[A-Za-z0-9_]+[[:space:]]*=/ && $2 != "InvAll" { print $2 }' \
+    "${MODELS_DIR}/${source}"
+}
+
+apalache_job_limit() {
+  # The default Apalache heap is 4 GiB. Leave another GiB per job for
+  # native Z3, JVM overhead and the Quint process.
+  local available=0 group limit used remaining cap
+  if [[ -r /proc/meminfo ]]; then
+    available="$(awk '/^MemAvailable:/ { print $2 * 1024 }' OFMT=%.0f /proc/meminfo)"
+    group="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)"
+    # Account for limits on the current cgroup or any of its ancestors.
+    while [[ -n "${group}" ]]; do
+      local dir="/sys/fs/cgroup${group%/}"
+      if [[ -r "${dir}/memory.max" && -r "${dir}/memory.current" ]]; then
+        read -r limit < "${dir}/memory.max"
+        read -r used < "${dir}/memory.current"
+        if [[ "${limit}" != max ]]; then
+          remaining=$((limit - used))
+          if (( remaining < available )); then available="${remaining}"; fi
+        fi
+      fi
+      group="${group%/*}"
+    done
+  elif command -v sysctl >/dev/null 2>&1; then
+    available="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    available=$((available / 2))
   fi
-  pkill -f "apalache\.jar server --port=${port}$" 2>/dev/null || true
+  cap=$((available / (5 * 1024 * 1024 * 1024)))
+  if (( cap > DEFAULT_CPUS )); then cap="${DEFAULT_CPUS}"; fi
+  if (( cap > APALACHE_JOBS )); then cap="${APALACHE_JOBS}"; fi
+  if (( cap < 1 )); then cap=1; fi
+  printf '%s\n' "${cap}"
+}
+
+run_one_apalache() {
+  local model="$1" invariant="$2" port="$3" steps="$4"
+  local name="${model%.qnt}_${invariant}"
+  local log_file="${OUT}/quint/apalache_${name}.log" work_dir
+  work_dir="$(mktemp -d "${OUT}/quint/apalache_${name}.XXXXXXXX")" || return 1
+  local rc=0 started="${SECONDS}"
+  local verify_cmd=(quint verify "${MODELS_DIR}/${model}" --invariant="${invariant}"
+    --max-steps="${steps}" --server-endpoint="localhost:${port}")
+  if command -v timeout >/dev/null 2>&1; then
+    verify_cmd=(timeout --kill-after=15 "${APALACHE_TIMEOUT}" "${verify_cmd[@]}")
+  fi
+  (cd "${work_dir}" && TMPDIR="${PWD}" "${verify_cmd[@]}") >"${log_file}" 2>&1 || rc="$?"
+  rm -rf "${work_dir}"
+  local detail="${model} ${invariant} steps=${steps} elapsed=$((SECONDS - started))s"
+  case "${rc}" in
+    0) log_status "APALACHE_OK ${detail}" ;;
+    124|137) log_status "APALACHE_TIMEOUT ${detail} timeout=${APALACHE_TIMEOUT}s (see ${log_file})" ;;
+    *) log_status "APALACHE_FAIL ${detail} rc=${rc} (see ${log_file})" ;;
+  esac
   return "${rc}"
 }
 
@@ -90,48 +145,46 @@ run_apalache_checks() {
     log_status "APALACHE skipped (java/apalache-mc not installed)"
     return 0
   fi
-  local max_jobs="${APALACHE_JOBS}"
-  if [[ "${max_jobs}" -lt 1 ]]; then max_jobs=1; fi
-  local total="${#MODELS[@]}"
-  local idx=0 batch_start batch_end model port work_dir log_file rc
-  local pids=() batch_models=() batch_logs=() batch_works=()
-  while [[ "${idx}" -lt "${total}" ]]; do
-    pids=()
-    batch_models=()
-    batch_logs=()
-    batch_works=()
-    batch_start="${idx}"
-    batch_end=$((idx + max_jobs))
-    if [[ "${batch_end}" -gt "${total}" ]]; then batch_end="${total}"; fi
-    for ((j = batch_start; j < batch_end; j++)); do
-      model="${MODELS[$j]}"
-      port=$((APALACHE_BASE_PORT + j))
-      work_dir="${OUT}/quint/apalache_work_${j}_${model%.qnt}"
-      log_file="${OUT}/quint/apalache_${model%.qnt}.log"
-      rm -rf "${work_dir}"
-      run_one_apalache "${model}" "${port}" "${work_dir}" "${log_file}" &
-      pids+=("$!")
-      batch_models+=("${model}")
-      batch_logs+=("${log_file}")
-      batch_works+=("${work_dir}")
-    done
-    for ((k = 0; k < ${#pids[@]}; k++)); do
-      rc=0
-      wait "${pids[$k]}" || rc="$?"
-      rm -rf "${batch_works[$k]}"
-      model="${batch_models[$k]}"
-      log_file="${batch_logs[$k]}"
-      if [[ "${rc}" -eq 0 ]]; then
-        log_status "APALACHE_OK ${model} steps=${APALACHE_STEPS}"
-      elif [[ "${rc}" -eq 124 ]]; then
-        log_status "APALACHE_TIMEOUT ${model} timeout=${APALACHE_TIMEOUT}s (see ${log_file})"
-        FAILURES=$((FAILURES + 1))
-      else
-        log_status "APALACHE_FAIL ${model} rc=${rc} (see ${log_file})"
-        FAILURES=$((FAILURES + 1))
-      fi
-    done
-    idx="${batch_end}"
+  local max_jobs model invariant steps names i worker pid
+  local task_models=() task_invariants=() task_depths=() pids=()
+  for model in "${MODELS[@]}"; do
+    steps="$(apalache_depth "${model}")"
+    names="$(apalache_invariants "${model}")"
+    if [[ -z "${names}" ]]; then
+      log_status "APALACHE_FAIL ${model} no named invariants found"
+      FAILURES=$((FAILURES + 1))
+      continue
+    fi
+    while IFS= read -r invariant; do
+      task_models+=("${model}")
+      task_invariants+=("${invariant}")
+      task_depths+=("${steps}")
+    done <<< "${names}"
+  done
+  local total="${#task_models[@]}"
+  max_jobs="$(apalache_job_limit)"
+  if (( max_jobs > total )); then max_jobs="${total}"; fi
+  if (( APALACHE_BASE_PORT < 1 || APALACHE_BASE_PORT + total - 1 > 65535 )); then
+    log_status "APALACHE_FAIL port range out of bounds (base=${APALACHE_BASE_PORT} tasks=${total})"
+    FAILURES=$((FAILURES + 1))
+    return 0
+  fi
+  log_status "APALACHE_START tasks=${total} jobs=${max_jobs}"
+  # Give each worker a stride through the queue so a slow check does not
+  # delay the next job on every other worker.
+  for ((worker = 0; worker < max_jobs; worker++)); do
+    (
+      failed=0
+      for ((i = worker; i < total; i += max_jobs)); do
+        run_one_apalache "${task_models[i]}" "${task_invariants[i]}" \
+          "$((APALACHE_BASE_PORT + i))" "${task_depths[i]}" || failed=$((failed + 1))
+      done
+      exit "${failed}"
+    ) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "${pid}" || FAILURES=$((FAILURES + $?))
   done
 }
 

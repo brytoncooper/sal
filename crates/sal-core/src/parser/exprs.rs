@@ -2,6 +2,19 @@ use super::{ParseError, Parser};
 use crate::ast::{BinOp, CallArg, Expr, Span, UnaryOp};
 use crate::lexer::TokenKind;
 
+pub(super) const UNARY_PRECEDENCE: u8 = 6;
+pub(super) const POSTFIX_PRECEDENCE: u8 = 7;
+
+pub(super) fn binary_precedence(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => 1,
+        BinOp::And => 2,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
+        BinOp::Add | BinOp::Sub => 4,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 5,
+    }
+}
+
 impl Parser {
     fn parse_args(&mut self) -> Result<Vec<CallArg>, ParseError> {
         self.consume(&TokenKind::LParen, "`(`")?;
@@ -245,25 +258,27 @@ impl Parser {
     }
 
     fn parse_or(&mut self) -> Result<Expr, ParseError> {
+        // @sace-calls binary_precedence
         let first = self.parse_unary()?;
         let mut operands = vec![(first, self.last_expr_height)];
         let mut ops: Vec<(BinOp, u8, Span)> = Vec::new();
-        while let Some((op, prec)) = match self.peek_kind() {
-            TokenKind::Or => Some((BinOp::Or, 1)),
-            TokenKind::And => Some((BinOp::And, 2)),
-            TokenKind::EqEq => Some((BinOp::Eq, 3)),
-            TokenKind::NotEq => Some((BinOp::Ne, 3)),
-            TokenKind::Lt => Some((BinOp::Lt, 3)),
-            TokenKind::LtEq => Some((BinOp::Le, 3)),
-            TokenKind::Gt => Some((BinOp::Gt, 3)),
-            TokenKind::GtEq => Some((BinOp::Ge, 3)),
-            TokenKind::Plus => Some((BinOp::Add, 4)),
-            TokenKind::Minus => Some((BinOp::Sub, 4)),
-            TokenKind::Star => Some((BinOp::Mul, 5)),
-            TokenKind::Slash => Some((BinOp::Div, 5)),
-            TokenKind::Percent => Some((BinOp::Rem, 5)),
+        while let Some(op) = match self.peek_kind() {
+            TokenKind::Or => Some(BinOp::Or),
+            TokenKind::And => Some(BinOp::And),
+            TokenKind::EqEq => Some(BinOp::Eq),
+            TokenKind::NotEq => Some(BinOp::Ne),
+            TokenKind::Lt => Some(BinOp::Lt),
+            TokenKind::LtEq => Some(BinOp::Le),
+            TokenKind::Gt => Some(BinOp::Gt),
+            TokenKind::GtEq => Some(BinOp::Ge),
+            TokenKind::Plus => Some(BinOp::Add),
+            TokenKind::Minus => Some(BinOp::Sub),
+            TokenKind::Star => Some(BinOp::Mul),
+            TokenKind::Slash => Some(BinOp::Div),
+            TokenKind::Percent => Some(BinOp::Rem),
             _ => None,
         } {
+            let prec = binary_precedence(op);
             let sp = self.advance().span;
             while ops.last().is_some_and(|&(_, top_prec, _)| top_prec >= prec) {
                 if let Some((prev_op, _, prev_sp)) = ops.pop()

@@ -2,8 +2,10 @@ module sal_compiler_invariants {
   import sal_compiler_types.* from "./sal_compiler_types"
   import sal_compiler_machine.* from "./sal_compiler_machine"
 
+  import sal_compiler_graph.* from "./sal_compiler_graph"
+
   val InvNoStalePublishedArtifact = and {
-    sched.published.keys().forall(s => {
+    publishedSymbols(sched).forall(s => {
       val art = sched.published.get(s)
       val mustBeFresh = not(s.in(sched.pendingWork)) or art.rev == sched.rev
       and {
@@ -12,21 +14,24 @@ module sal_compiler_invariants {
         mustBeFresh implies art.key == currentContentKey(sched.symbols, s),
       }
     }),
-    before.published.keys().forall(s =>
-      s.in(sched.published.keys()) and sched.published.get(s).rev >= before.published.get(s).rev
+    publishedSymbols(before).forall(s =>
+      s.in(publishedSymbols(sched)) and sched.published.get(s).rev >= before.published.get(s).rev
     ),
   }
 
   val InvScheduleDeterminism = and {
-    sched.cache.keys().forall(k => sched.cache.get(k) == buildArtifact(k)),
-    sched.published.keys().forall(s => {
+    occupiedCacheSlots(sched).forall(i => {
+      val art = sched.cache.get(i)
+      art == buildArtifact(art.key)
+    }),
+    publishedSymbols(sched).forall(s => {
       val art = sched.published.get(s)
       art.symId == s and { ...art, rev: 0 } == buildArtifact(art.key)
     }),
   }
 
   val InvZeroDuplicateWorkOnCacheHit = and {
-    sched.compileCount == sched.cache.keys().size(),
+    sched.compileCount == sched.cacheSize,
     WORKERS.forall(w1 => WORKERS.forall(w2 =>
       w1 != w2 implies match sched.workers.get(w1) {
         | Idle => true

@@ -7,6 +7,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
+#[path = "diff_wgsl_tools.rs"]
+mod diff_wgsl_tools;
+
+pub(super) use diff_wgsl_tools::{execute_wgsl_exec, run_wgsl, validate_wgsl_exec};
+pub use diff_wgsl_tools::{execute_wgsl_with_tool, validate_wgsl_with_tool};
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExecutionCheck {
+    Value(i64),
+    Trap,
+}
+
 pub(crate) struct NativeSpec<'a> {
     pub(crate) file_name: &'a str,
     pub(crate) compiler: &'a Path,
@@ -23,8 +35,9 @@ fn stderr_or_stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-pub(crate) fn compile_and_run_native(
-    full_src: &str, expected: i64, tag: &str, spec: &NativeSpec<'_>,
+// @sace-calls check_process
+pub(super) fn compile_native_check(
+    full_src: &str, expected: ExecutionCheck, tag: &str, spec: &NativeSpec<'_>,
 ) -> Result<(), (String, String)> {
     let (sig_prefix, lang) = (spec.sig_prefix, spec.lang);
     let tmp = new_scratch_dir(tag).map_err(|e| (format!("{sig_prefix}_io"), e))?;
@@ -45,13 +58,53 @@ pub(crate) fn compile_and_run_native(
         let k = if e.contains("timed out") { "run_timeout" } else { "run_spawn" };
         (format!("{sig_prefix}_{k}"), e)
     })?;
-    if !run.status.success() {
-        return Err((format!("{sig_prefix}_run"), format!("emitted {lang} exited {}: {}", run.status, stderr_or_stdout(&run))));
-    }
+    check_process(&run, expected, sig_prefix, lang)
+}
+
+// @sace-calls compile_native_check
+pub(crate) fn compile_and_run_native(
+    full_src: &str, expected: i64, tag: &str, spec: &NativeSpec<'_>,
+) -> Result<(), (String, String)> {
+    compile_native_check(full_src, ExecutionCheck::Value(expected), tag, spec)
+}
+
+pub(super) fn check_process(
+    run: &Output, expected: ExecutionCheck, sig_prefix: &str, lang: &str,
+) -> Result<(), (String, String)> {
     let text = String::from_utf8_lossy(&run.stdout);
+    if matches!(expected, ExecutionCheck::Trap) {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&run.status);
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        let trapped = match sig_prefix {
+            "emit_c" => signal == Some(6),
+            "emit_swift" => matches!(signal, Some(4 | 5)),
+            "emit_rust" => run.status.code() == Some(101)
+                && (stderr.contains("sal: ") || stderr.contains("index out of bounds")),
+            "emit_kotlin" => run.status.code() == Some(1)
+                && (stderr.contains("java.lang.ArithmeticException:")
+                    || stderr.contains("java.lang.ArrayIndexOutOfBoundsException:")
+                    || stderr.contains("java.lang.IndexOutOfBoundsException:")),
+            "emit_js" => run.status.code() == Some(1) && stderr.contains("RangeError: SAL "),
+            _ => false,
+        };
+        return if trapped && text.trim().is_empty() {
+            Ok(())
+        } else {
+            Err((format!("{sig_prefix}_fault_mismatch"), format!(
+                "{lang} expected a runtime trap, got {} with stdout `{}` and stderr `{}`",
+                run.status, text.trim(), stderr.trim()
+            )))
+        };
+    }
+    if !run.status.success() {
+        return Err((format!("{sig_prefix}_run"), format!("emitted {lang} exited {}: {}", run.status, stderr_or_stdout(run))));
+    }
     let got = text.trim().parse::<i64>().map_err(|e| (format!("{sig_prefix}_parse_out"), format!("parse {lang} stdout `{text}`: {e}")))?;
-    if got != expected {
-        return Err((format!("{sig_prefix}_value_mismatch"), format!("{lang} mismatch: got {got}, expected {expected}")));
+    if let ExecutionCheck::Value(exp) = expected && got != exp {
+        return Err((format!("{sig_prefix}_value_mismatch"), format!("{lang} mismatch: got {got}, expected {exp}")));
     }
     Ok(())
 }
@@ -76,116 +129,17 @@ pub fn compile_and_run_swift_with_tool(
     compile_and_run_swift_exec(emitted_swift, expected, swiftc_bin, timeout, tag, sink)
 }
 
-pub(crate) fn validate_wgsl_exec(
-    wgsl_code: &str, naga_bin: &Path, timeout: Duration, tag: &str, sink: TelemetrySink<'_>,
-) -> Result<(), (String, String)> {
-    let tmp = new_scratch_dir(tag).map_err(|e| ("emit_wgsl_io".to_string(), e))?;
-    let wgsl_path = tmp.0.join("shader.wgsl");
-    fs::write(&wgsl_path, wgsl_code.as_bytes()).map_err(|e| ("emit_wgsl_io".to_string(), format!("write WGSL file: {e}")))?;
-    let mut cmd = Command::new(naga_bin);
-    cmd.arg(&wgsl_path);
-    let out = run_cmd_with_timeout(&mut cmd, None, timeout, "naga").map_err(|e| {
-        let sig = if e.contains("timed out") { "emit_wgsl_naga_timeout" } else { "emit_wgsl_naga_spawn" };
-        (sig.to_string(), e)
-    })?;
-    if !out.status.success() {
-        return Err(("emit_wgsl_naga_invalid".to_string(), format!("naga rejected emitted WGSL: {}", stderr_or_stdout(&out))));
-    }
-    record_target_exec(TargetCounter::WgslNaga, 1, sink);
-    Ok(())
-}
-
-/// Validate emitted WGSL with an explicit `naga` binary and optional isolated telemetry.
-pub fn validate_wgsl_with_tool(
-    wgsl_code: &str, naga_bin: &Path, timeout: Duration, tag: &str, telemetry: Option<&Telemetry>,
-) -> Result<(), (String, String)> {
-    let sink = telemetry.map_or(TelemetrySink::None, TelemetrySink::Direct);
-    validate_wgsl_exec(wgsl_code, naga_bin, timeout, tag, sink)
-}
-
-fn parse_wgsl_runner_output(stdout: &str) -> Option<(i32, i32)> {
-    let (mut result, mut fault) = (None, None);
-    for tok in stdout.split_whitespace() {
-        if let Some(v) = tok.strip_prefix("RESULT=") {
-            result = v.parse::<i32>().ok();
-        } else if let Some(v) = tok.strip_prefix("FAULT=") {
-            fault = v.parse::<i32>().ok();
-        }
-    }
-    Some((result?, fault?))
-}
-
-pub(crate) fn execute_wgsl_exec(
-    wgsl_code: &str,
-    entry: Option<&str>,
-    expected: Option<i32>,
-    runner_bin: &Path,
-    timeout: Duration,
-    tag: &str,
-    sink: TelemetrySink<'_>,
-) -> Result<(), (String, String)> {
-    let tmp = new_scratch_dir(tag).map_err(|e| ("emit_wgsl_io".to_string(), e))?;
-    let wgsl_path = tmp.0.join("shader.wgsl");
-    fs::write(&wgsl_path, wgsl_code.as_bytes())
-        .map_err(|e| ("emit_wgsl_io".to_string(), format!("write WGSL file: {e}")))?;
-    let mut cmd = Command::new(runner_bin);
-    cmd.arg(&wgsl_path);
-    if let Some(ep) = entry { cmd.arg("--entry").arg(ep); }
-    if let Some(exp) = expected { cmd.arg("--expect-i32").arg(exp.to_string()); }
-    let out = run_cmd_with_timeout(&mut cmd, None, timeout, "sal-wgsl-runner").map_err(|e| {
-        let sig = if e.contains("timed out") { "emit_wgsl_exec_timeout" } else { "emit_wgsl_exec_fail" };
-        (sig.to_string(), e)
-    })?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let parsed = parse_wgsl_runner_output(&stdout);
-    if let Some((got, fault)) = parsed {
-        if fault != 0 {
-            return Err(("emit_wgsl_exec_fail".to_string(), format!("WGSL faulted (FAULT={fault}, RESULT={got}): {}", stderr_or_stdout(&out))));
-        }
-        if expected.is_some_and(|exp| got != exp) {
-            let exp = expected.unwrap_or(0);
-            return Err(("emit_wgsl_exec_mismatch".to_string(), format!("WGSL mismatch: got {got}, expected {exp}")));
-        }
-    }
-    if !out.status.success() {
-        let msg = stderr_or_stdout(&out);
-        let sig = if msg.to_ascii_lowercase().contains("mismatch") { "emit_wgsl_exec_mismatch" } else { "emit_wgsl_exec_fail" };
-        return Err((sig.to_string(), format!("sal-wgsl-runner failed on emitted WGSL: {msg}")));
-    }
-    if parsed.is_none() {
-        return Err(("emit_wgsl_exec_fail".to_string(), format!("malformed sal-wgsl-runner stdout `{}`", stdout.trim())));
-    }
-    record_target_exec(TargetCounter::WgslExec, 1, sink);
-    Ok(())
-}
-
-/// Execute emitted WGSL on GPU/LavaPipe via an explicit `sal-wgsl-runner` binary and optional telemetry.
-pub fn execute_wgsl_with_tool(
-    wgsl_code: &str,
-    entry: Option<&str>,
-    expected: Option<i32>,
-    runner_bin: &Path,
-    timeout: Duration,
-    tag: &str,
-    telemetry: Option<&Telemetry>,
-) -> Result<(), (String, String)> {
-    let sink = telemetry.map_or(TelemetrySink::None, TelemetrySink::Direct);
-    execute_wgsl_exec(wgsl_code, entry, expected, runner_bin, timeout, tag, sink)
-}
-
-pub(crate) fn compile_and_run_kotlin_exec(
-    kt_code: &str,
-    expected: i64,
+pub(super) fn compile_kotlin_check(
+    full_kt: &str,
+    expected: ExecutionCheck,
     kotlinc_bin: &Path,
     java_bin: &Path,
     timeout: Duration,
     tag: &str,
-    sink: TelemetrySink<'_>,
 ) -> Result<(), (String, String)> {
     let tmp = new_scratch_dir(tag).map_err(|e| ("emit_kotlin_io".to_string(), e))?;
     let src_path = tmp.0.join("emitted.kt");
     let jar_path = tmp.0.join("emitted.jar");
-    let full_kt = format!("{kt_code}\nfun main() {{\n    println(entry())\n}}\n");
     fs::write(&src_path, full_kt.as_bytes())
         .map_err(|e| ("emit_kotlin_io".to_string(), format!("write Kotlin file: {e}")))?;
 
@@ -204,17 +158,21 @@ pub(crate) fn compile_and_run_kotlin_exec(
         let k = if e.contains("timed out") { "run_timeout" } else { "run_spawn" };
         (format!("emit_kotlin_{k}"), e)
     })?;
-    if !run.status.success() {
-        return Err(("emit_kotlin_run".to_string(), format!("emitted Kotlin exited {}: {}", run.status, stderr_or_stdout(&run))));
-    }
-    let text = String::from_utf8_lossy(&run.stdout);
-    let got = text
-        .trim()
-        .parse::<i64>()
-        .map_err(|e| ("emit_kotlin_parse_out".to_string(), format!("parse Kotlin stdout `{text}`: {e}")))?;
-    if got != expected {
-        return Err(("emit_kotlin_value_mismatch".to_string(), format!("Kotlin mismatch: got {got}, expected {expected}")));
-    }
+    check_process(&run, expected, "emit_kotlin", "Kotlin")
+}
+
+// @sace-calls compile_kotlin_check
+pub(crate) fn compile_and_run_kotlin_exec(
+    kt_code: &str,
+    expected: i64,
+    kotlinc_bin: &Path,
+    java_bin: &Path,
+    timeout: Duration,
+    tag: &str,
+    sink: TelemetrySink<'_>,
+) -> Result<(), (String, String)> {
+    let full_kt = format!("{kt_code}\nfun main() {{ println(entry()) }}\n");
+    compile_kotlin_check(&full_kt, ExecutionCheck::Value(expected), kotlinc_bin, java_bin, timeout, tag)?;
     record_target_exec(TargetCounter::Kotlin, 1, sink);
     Ok(())
 }
@@ -284,22 +242,74 @@ fn find_matiec_c_inc_dir(lib_dir: Option<&Path>) -> Option<PathBuf> {
     cands.into_iter().find(|d| d.join("iec_std_lib.h").is_file())
 }
 
+enum StCheck {
+    Value(i64),
+    Fault(i32),
+}
+
 fn compile_and_run_st_c(
     out_dir: &Path,
     c_inc_dir: &Path,
-    expected: i64,
+    expected: StCheck,
     timeout: Duration,
     sink: TelemetrySink<'_>,
 ) -> Result<(), (String, String)> {
+    // Match matiec prototypes (which may be static and multiline), or definitions.
+    fn matiec_entry(source: &str) -> Option<(&str, bool)> {
+        fn pointer(param: &str, ty: &str, name: &str) -> bool {
+            param.strip_prefix(ty).and_then(|p| p.trim_start().strip_prefix('*'))
+                .is_some_and(|p| p.trim().trim_start_matches('_') == name)
+        }
+
+        let mut offset = 0;
+        source.split_inclusive('\n').find_map(|line| {
+            let rest = &source[offset..];
+            offset += line.len();
+            let declaration = line.trim_start();
+            let declaration = declaration.strip_prefix("static ").unwrap_or(declaration);
+            let (ty, _) = declaration.split_once(char::is_whitespace)?;
+            if !matches!(ty, "LINT" | "DINT") { return None; }
+            let after_type = &rest[line.len() - declaration.len() + ty.len()..];
+            let (name, params) = after_type.split_once('(')?;
+            let name = name.trim();
+            let base = name.trim_start_matches('_').split("__").next()?;
+            if !base.eq_ignore_ascii_case("entry")
+                || !name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+            {
+                return None;
+            }
+            let (params, tail) = params.split_once(')')?;
+            if !tail.trim_start().starts_with([';', '{']) { return None; }
+            let mut params = params.split(',').map(str::trim);
+            if !params.next()?.split_ascii_whitespace().eq(["BOOL", "EN"])
+                || !pointer(params.next()?, "BOOL", "ENO")
+            {
+                return None;
+            }
+            match (params.next(), params.next(), params.next()) {
+                (None | Some("..."), None, None) => Some((name, false)),
+                (Some(flag), Some(code), None)
+                    if pointer(flag, "BOOL", "SAL_FAULT") && pointer(code, "DINT", "SAL_FAULT_CODE") =>
+                    Some((name, true)),
+                _ => None,
+            }
+        })
+    }
+
     let (pous_c, pous_h) = (out_dir.join("POUS.c"), out_dir.join("POUS.h"));
-    if !pous_c.is_file() || !pous_h.is_file() {
-        return Ok(());
+    let entry_error = |detail| ("emit_st_c_entry".to_string(), detail);
+    let pous_c_src = fs::read_to_string(&pous_c)
+        .map_err(|e| entry_error(format!("cannot execute ST entry: read POUS.c: {e}")))?;
+    let (pous_h_src, pous_include) = match fs::read_to_string(&pous_h) {
+        Ok(src) => (src, "#include \"POUS.h\"\n"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), ""),
+        Err(e) => return Err(entry_error(format!("cannot execute ST entry: read POUS.h: {e}"))),
+    };
+    let (entry, has_fault) = matiec_entry(&pous_h_src).or_else(|| matiec_entry(&pous_c_src))
+        .ok_or_else(|| entry_error("no callable integer entry in matiec POUS.h or POUS.c".to_string()))?;
+    if matches!(expected, StCheck::Fault(_)) && !has_fault {
+        return Err(entry_error("ST entry is missing fault parameters".to_string()));
     }
-    let pous_c_src = fs::read_to_string(&pous_c).unwrap_or_default();
-    if !pous_c_src.contains("ENTRY(") {
-        return Ok(());
-    }
-    let pous_h_src = fs::read_to_string(&pous_h).unwrap_or_default();
     let std_hdr = fs::read_to_string(c_inc_dir.join("iec_std_lib.h")).unwrap_or_default();
     let cur_time = if std_hdr.contains("__CURRENT_TIME") { "TIME __CURRENT_TIME = {0, 0};\n" } else { "" };
     let dbg_var = if pous_c_src.contains("__DEBUG") || pous_h_src.contains("__DEBUG") { "BOOL __DEBUG = 0;\n" } else { "" };
@@ -310,13 +320,18 @@ fn compile_and_run_st_c(
     } else {
         ""
     };
+    let call = if has_fault {
+        format!("BOOL sal_fault = 0;\n    DINT sal_fault_code = 0;\n    long long value = (long long){entry}(1, &sal_eno, &sal_fault, &sal_fault_code);\n    if (sal_fault) {{\n        fprintf(stderr, \"SAL_FAULT=%ld\\n\", (long)sal_fault_code);\n        return 42;\n    }}\n    printf(\"%lld\\n\", value);")
+    } else {
+        format!("printf(\"%lld\\n\", (long long){entry}(1, &sal_eno));")
+    };
     let harness = format!(
-        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include \"iec_std_lib.h\"\n{accessor_include}#include \"POUS.h\"\n#include \"POUS.c\"\n{cur_time}{dbg_var}int main(void) {{\n    printf(\"%lld\\n\", (long long)ENTRY(1, NULL));\n    return 0;\n}}\n"
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include \"iec_std_lib.h\"\n{accessor_include}{pous_include}#include \"POUS.c\"\n{cur_time}{dbg_var}int main(void) {{\n    BOOL sal_eno = 0;\n    {call}\n    return 0;\n}}\n"
     );
     fs::write(&main_c, harness.as_bytes())
         .map_err(|e| ("emit_st_io".to_string(), format!("write ST C harness: {e}")))?;
     let mut cc = Command::new("cc");
-    cc.arg("-I").arg(c_inc_dir).arg("-I").arg(out_dir).arg(&main_c).arg("-o").arg(&exe_path).arg("-lm");
+    cc.arg("-Werror=implicit-function-declaration").arg("-I").arg(c_inc_dir).arg("-I").arg(out_dir).arg(&main_c).arg("-o").arg(&exe_path).arg("-lm");
     let compile = run_cmd_with_timeout(&mut cc, None, timeout, "cc_st").map_err(|e| {
         let sig = if e.contains("timed out") { "emit_st_c_compile_timeout" } else { "emit_st_c_compile" };
         (sig.to_string(), e)
@@ -329,30 +344,29 @@ fn compile_and_run_st_c(
         let sig = if e.contains("timed out") { "emit_st_run_timeout" } else { "emit_st_run" };
         (sig.to_string(), e)
     })?;
-    if !run.status.success() {
-        return Err(("emit_st_run".to_string(), format!("ST C binary exited {}: {}", run.status, stderr_or_stdout(&run))));
-    }
-    let text = String::from_utf8_lossy(&run.stdout);
-    let got = text
-        .trim()
-        .parse::<i64>()
-        .map_err(|e| ("emit_st_parse_out".to_string(), format!("parse ST C stdout `{text}`: {e}")))?;
-    if got != expected {
-        return Err(("emit_st_value_mismatch".to_string(), format!("ST C mismatch: got {got}, expected {expected}")));
+    let fault = (run.status.code() == Some(42) && run.stdout.is_empty())
+        .then(|| String::from_utf8_lossy(&run.stderr))
+        .and_then(|text| text.trim().strip_prefix("SAL_FAULT=")?.parse::<i32>().ok());
+    match (expected, fault) {
+        (StCheck::Fault(code), Some(got)) if code == got => {}
+        (StCheck::Fault(code), _) => return Err(("emit_st_fault_mismatch".to_string(),
+            format!("expected ST fault {code}, got {}: {}", run.status, stderr_or_stdout(&run)))),
+        (StCheck::Value(_), Some(code)) => return Err(("emit_st_fault".to_string(), format!("ST trapped with SAL_FAULT_CODE={code}"))),
+        (StCheck::Value(value), None) => check_process(&run, ExecutionCheck::Value(value), "emit_st", "ST C")?,
     }
     record_target_exec(TargetCounter::StExec, 1, sink);
     Ok(())
 }
 
-pub(crate) fn validate_st_maybe_run(
+fn validate_st(
     st_code: &str,
-    expected: Option<i64>,
+    expected: Option<StCheck>,
     kind: StToolKind,
     bin: &Path,
     timeout: Duration,
     tag: &str,
     sink: TelemetrySink<'_>,
-) -> Result<(), (String, String)> {
+) -> Result<bool, (String, String)> {
     let tmp = new_scratch_dir(tag).map_err(|e| ("emit_st_io".to_string(), e))?;
     let st_path = tmp.0.join("emitted.st");
     let out_dir = tmp.0.join("st_out");
@@ -382,12 +396,25 @@ pub(crate) fn validate_st_maybe_run(
         return Err(("emit_st_compile".to_string(), format!("{label} failed on emitted ST: {}", stderr_or_stdout(&out))));
     }
     record_target_exec(TargetCounter::St, 1, sink);
-    if kind != StToolKind::Iec2c || !cc_available() {
-        return Ok(());
+    if kind != StToolKind::Iec2c || !cc_available() { return Ok(false); }
+    let Some(exp) = expected else { return Ok(false); };
+    let Some(c_inc_dir) = find_matiec_c_inc_dir(lib_dir.as_deref()) else { return Ok(false); };
+    compile_and_run_st_c(&out_dir, &c_inc_dir, exp, timeout, sink)?;
+    Ok(true)
+}
+
+pub(crate) fn validate_st_maybe_run(
+    st_code: &str, expected: Option<i64>, kind: StToolKind, bin: &Path, timeout: Duration, tag: &str, sink: TelemetrySink<'_>,
+) -> Result<(), (String, String)> {
+    validate_st(st_code, expected.map(StCheck::Value), kind, bin, timeout, tag, sink).map(|_| ())
+}
+
+impl StToolKind {
+    pub(crate) fn validate_st_fault(
+        self, st_code: &str, code: i32, bin: &Path, timeout: Duration,
+    ) -> Result<bool, (String, String)> {
+        validate_st(st_code, Some(StCheck::Fault(code)), self, bin, timeout, "fault_st", TelemetrySink::None)
     }
-    let Some(exp) = expected else { return Ok(()); };
-    let Some(c_inc_dir) = find_matiec_c_inc_dir(lib_dir.as_deref()) else { return Ok(()); };
-    compile_and_run_st_c(&out_dir, &c_inc_dir, exp, timeout, sink)
 }
 
 pub(crate) fn validate_st_exec(

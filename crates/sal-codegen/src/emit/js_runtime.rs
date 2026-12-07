@@ -1,5 +1,5 @@
 use super::super::{EmitContext, EmitError, module_uses_decimal, unsupported};
-use sal_core::ast::{BinOp, Expr, Item, Module, Stmt, TypeExpr, UnaryOp};
+use sal_core::ast::{BinOp, Expr, Item, Stmt, TypeExpr, UnaryOp};
 use sal_core::numeric::{Decimal128, IntWidth};
 use std::collections::BTreeMap;
 
@@ -280,9 +280,9 @@ fn stmts_use_decimal(stmts: &[Stmt], ctx: &EmitContext) -> bool {
     })
 }
 
-pub fn module_uses_decimal_anywhere(module: &Module, ctx: &EmitContext) -> bool {
-    module_uses_decimal(module, ctx)
-        || module.items.iter().any(|item| match item {
+pub fn module_uses_decimal_anywhere(items: &[&Item], ctx: &EmitContext) -> bool {
+    module_uses_decimal(items, ctx)
+        || items.iter().copied().any(|item| match item {
             Item::Fn(f) => stmts_use_decimal(&f.body, ctx),
             _ => false,
         })

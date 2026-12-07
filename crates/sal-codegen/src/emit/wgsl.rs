@@ -1,13 +1,19 @@
+#[path = "wgsl_edit.rs"]
+mod wgsl_edit;
+
 #[path = "wgsl_rt.rs"]
 mod wgsl_rt;
 
 use super::common::const_int_literal;
+use super::order::{functions_in_dependency_order, types_in_dependency_order};
 use super::{EmitContext, EmitError, check_call_aliasing, check_not_must, unsupported};
 use sal_core::ast::{
-    BinOp, CallArg, Expr, FnDecl, Item, Module, ParamMode, Stmt, TypeExpr, UnaryOp,
+    BinOp, CallArg, Expr, FnDecl, Item, ParamMode, Stmt, TypeExpr, UnaryOp,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use wgsl_edit::{edit_place, edit_wrapper};
 use wgsl_rt::{
     WgslHelper, WgslScalar, emit_wgsl_helpers, wgsl_bin_helper, wgsl_cast_expr, wgsl_helper_name,
     wgsl_scalar_name, wgsl_scalar_of, wgsl_scalar_of_name, wgsl_scalar_sal_type,
@@ -19,6 +25,8 @@ struct WgslFnState<'a> {
     ptr_params: BTreeSet<&'a str>,
     locals: BTreeMap<String, TypeExpr>,
     ret_ty: &'a TypeExpr,
+    /// `edit record.field` call wrappers this function uses, by name.
+    edit_wrappers: RefCell<BTreeMap<String, String>>,
 }
 
 fn wgsl_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
@@ -45,77 +53,6 @@ fn wgsl_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
         TypeExpr::Array { .. } => Err(unsupported(TARGET, "zero-length Array")),
         TypeExpr::Generic { name, .. } => Err(unsupported(TARGET, format!("generic type `{name}`"))),
     }
-}
-
-fn collect_expr_calls<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
-    match expr {
-        Expr::IntLit(_, _) | Expr::FloatLit(_, _, _) | Expr::BoolLit(_, _) | Expr::StrLit(_, _) | Expr::Var(_, _) => {}
-        Expr::UnitWrap { expr, .. } | Expr::Cast { expr, .. } | Expr::Unary { expr, .. }
-        | Expr::FieldAccess { base: expr, .. } | Expr::Old { expr, .. } | Expr::Try { expr, .. } => {
-            collect_expr_calls(expr, out);
-        }
-        Expr::Binary { lhs, rhs, .. } => { collect_expr_calls(lhs, out); collect_expr_calls(rhs, out); }
-        Expr::Call { callee, args, .. } => {
-            out.insert(callee.as_str());
-            args.iter().for_each(|a| collect_expr_calls(&a.expr, out));
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            collect_expr_calls(receiver, out);
-            args.iter().for_each(|a| collect_expr_calls(&a.expr, out));
-        }
-    }
-}
-
-fn collect_stmt_calls<'a>(stmts: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let { value, .. } => collect_expr_calls(value, out),
-            Stmt::Assign { target, value, .. } => { collect_expr_calls(target, out); collect_expr_calls(value, out); }
-            Stmt::If { cond, then_body, else_body, .. } => {
-                collect_expr_calls(cond, out);
-                collect_stmt_calls(then_body, out);
-                collect_stmt_calls(else_body, out);
-            }
-            Stmt::While { cond, body, .. } => { collect_expr_calls(cond, out); collect_stmt_calls(body, out); }
-            Stmt::Match { scrutinee, arms, .. } => {
-                collect_expr_calls(scrutinee, out);
-                arms.iter().for_each(|a| collect_stmt_calls(&a.body, out));
-            }
-            Stmt::Return { value: Some(e), .. } | Stmt::Expr { expr: e, .. } => collect_expr_calls(e, out),
-            Stmt::Return { value: None, .. } => {}
-        }
-    }
-}
-
-fn dfs_cycle<'a>(node: &'a str, graph: &BTreeMap<&'a str, BTreeSet<&'a str>>, state: &mut BTreeMap<&'a str, u8>) -> Result<(), EmitError> {
-    state.insert(node, 1);
-    if let Some(callees) = graph.get(node) {
-        for &callee in callees.iter().filter(|c| graph.contains_key(**c)) {
-            match state.get(callee).copied().unwrap_or(0) {
-                1 => return Err(unsupported(TARGET, format!("recursive call `{node} -> {callee}`"))),
-                0 => dfs_cycle(callee, graph, state)?,
-                _ => {}
-            }
-        }
-    }
-    state.insert(node, 2);
-    Ok(())
-}
-
-fn check_acyclic_calls(module: &Module) -> Result<(), EmitError> {
-    let mut graph: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for item in &module.items {
-        if let Item::Fn(f) = item {
-            let mut callees = BTreeSet::new();
-            collect_stmt_calls(&f.body, &mut callees);
-            graph.insert(f.sig.name.as_str(), callees);
-        }
-    }
-    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
-    for &name in graph.keys() {
-        if state.get(name).copied().unwrap_or(0) == 0 { dfs_cycle(name, &graph, &mut state)?; }
-    }
-    Ok(())
 }
 
 fn emit_wgsl_cast(expr: &Expr, ty: &TypeExpr, ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>) -> Result<String, EmitError> {
@@ -163,6 +100,8 @@ fn emit_wgsl_record_ctor(callee: &str, args: &[CallArg], ctx: &EmitContext, st: 
     Ok(format!("{callee}({})", rendered.join(", ")))
 }
 
+// @sace-calls edit_place
+// @sace-calls edit_wrapper
 fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>) -> Result<String, EmitError> {
     check_call_aliasing(args, TARGET)?;
     if callee == "arrayLength" && args.len() == 1 {
@@ -190,16 +129,19 @@ fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFn
     if ctx.records.contains_key(callee) { return emit_wgsl_record_ctor(callee, args, ctx, st, helpers); }
     let sig = ctx.functions.get(callee).ok_or_else(|| unsupported(TARGET, format!("call to `{callee}`")))?;
     let mut rendered = Vec::with_capacity(args.len());
+    let mut fields = Vec::new();
     for (idx, a) in args.iter().enumerate() {
         let p_ty = sig.params.get(idx).map(|p| &p.ty);
-        rendered.push(match (&a.mode, &a.expr) {
-            (ParamMode::Edit, Expr::Var(n, _)) if st.ptr_params.contains(n.as_str()) => n.clone(),
-            (ParamMode::Edit, Expr::Var(n, _)) => format!("&{n}"),
-            (ParamMode::Edit, other) => format!("&({})", emit_wgsl_expr(other, p_ty, ctx, st, helpers)?),
-            (_, other) => emit_wgsl_expr(other, p_ty, ctx, st, helpers)?,
+        rendered.push(if a.mode == ParamMode::Edit {
+            let (root, path) = edit_place(&a.expr)?;
+            if !path.is_empty() { fields.push((idx, root, path)); }
+            if st.ptr_params.contains(root) { root.to_string() } else { format!("&{root}") }
+        } else {
+            emit_wgsl_expr(&a.expr, p_ty, ctx, st, helpers)?
         });
     }
-    Ok(format!("{callee}({})", rendered.join(", ")))
+    let target = if fields.is_empty() { callee.to_string() } else { edit_wrapper(sig, &fields, ctx, st)? };
+    Ok(format!("{target}({})", rendered.join(", ")))
 }
 
 fn emit_wgsl_expr(expr: &Expr, expected: Option<&TypeExpr>, ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>) -> Result<String, EmitError> {
@@ -318,12 +260,12 @@ fn emit_wgsl_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &EmitContex
     Ok(())
 }
 
-fn emit_wgsl_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext, helpers: &mut BTreeSet<WgslHelper>) -> Result<(), EmitError> {
+fn emit_wgsl_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext, helpers: &mut BTreeSet<WgslHelper>, wrappers: &mut BTreeSet<String>) -> Result<(), EmitError> {
     if !f.sig.effects.is_pure() {
         return Err(unsupported(TARGET, format!("effectful function `{}` (effects {})", f.sig.name, f.sig.effects)));
     }
     let ret = if ctx.resolve_base(&f.sig.ret) == &TypeExpr::named("Unit") { String::new() } else { format!(" -> {}", wgsl_type(&f.sig.ret, ctx)?) };
-    let mut state = WgslFnState { ptr_params: BTreeSet::new(), locals: BTreeMap::new(), ret_ty: &f.sig.ret };
+    let mut state = WgslFnState { ptr_params: BTreeSet::new(), locals: BTreeMap::new(), ret_ty: &f.sig.ret, edit_wrappers: RefCell::default() };
     let mut params = Vec::with_capacity(f.sig.params.len());
     for p in &f.sig.params {
         let pt = wgsl_type(&p.ty, ctx)?;
@@ -335,17 +277,33 @@ fn emit_wgsl_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext, helpers: &mut B
             params.push(format!("{}: {pt}", p.name));
         }
     }
-    let _ = writeln!(out, "fn {}({}){ret} {{", f.sig.name, params.join(", "));
-    for s in &f.body { emit_wgsl_stmt(out, s, 4, ctx, &mut state, helpers)?; }
-    out.push_str("}\n\n");
+    let mut code = format!("fn {}({}){ret} {{\n", f.sig.name, params.join(", "));
+    for s in &f.body { emit_wgsl_stmt(&mut code, s, 4, ctx, &mut state, helpers)?; }
+    code.push_str("}\n\n");
+    // A wrapper follows its callee and precedes its first user, keeping dependency order.
+    for (name, wrapper) in state.edit_wrappers.into_inner() {
+        if wrappers.insert(name) { out.push_str(&wrapper); }
+    }
+    out.push_str(&code);
     Ok(())
 }
 
-pub fn emit(module: &Module, ctx: &EmitContext) -> Result<String, EmitError> {
-    check_acyclic_calls(module)?;
+pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
+    // @sace-calls functions_in_dependency_order
+    let functions = functions_in_dependency_order(items, TARGET)?;
+    for &item in items {
+        match item {
+            Item::Choice(c) => return Err(unsupported(TARGET, format!("choice `{}`", c.name))),
+            Item::Interface(i) => return Err(unsupported(TARGET, format!("interface `{}`", i.name))),
+            Item::ExternFn(sig) => return Err(unsupported(TARGET, format!("extern function `{}`", sig.name))),
+            _ => {}
+        }
+    }
     let mut helpers = BTreeSet::new();
     let mut body = String::new();
-    for item in &module.items {
+    let mut wrappers = BTreeSet::new();
+    // @sace-calls types_in_dependency_order
+    for item in types_in_dependency_order(items, TARGET)? {
         match item {
             Item::Unit(u) => {
                 let b = wgsl_scalar_of(Some(&u.base), ctx)
@@ -359,10 +317,12 @@ pub fn emit(module: &Module, ctx: &EmitContext) -> Result<String, EmitError> {
                 for f in &r.fields { let _ = writeln!(body, "    {}: {},", f.name, wgsl_type(&f.ty, ctx)?); }
                 body.push_str("}\n\n");
             }
-            Item::Choice(c) => return Err(unsupported(TARGET, format!("choice `{}`", c.name))),
-            Item::Interface(i) => return Err(unsupported(TARGET, format!("interface `{}`", i.name))),
-            Item::ExternFn(sig) => return Err(unsupported(TARGET, format!("extern function `{}`", sig.name))),
-            Item::Fn(f) => emit_wgsl_fn(&mut body, f, ctx, &mut helpers)?,
+            _ => {}
+        }
+    }
+    for item in functions {
+        if let Item::Fn(f) = item {
+            emit_wgsl_fn(&mut body, f, ctx, &mut helpers, &mut wrappers)?;
         }
     }
     let mut out = String::from("// Generated by SAL Stage 0 — WebGPU Shading Language (WGSL) GPU compute subset\n\n");

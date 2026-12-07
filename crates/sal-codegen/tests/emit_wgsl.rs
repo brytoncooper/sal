@@ -327,3 +327,21 @@ fn rejects_aliased_edit_arguments() {
     };
     assert_wgsl_unsupported(&module, "aliased");
 }
+
+#[test]
+fn lowers_edit_of_record_fields_through_whole_variable_wrappers() {
+    let wgsl = check_and_emit(
+        "record Cell\n  v: Int32\nend\n\
+         function bump(edit x: Int32) returns Int32\n  effects none\ndo\n  x = x + (1 as Int32)\n  return x\nend\n\
+         function twice(edit c: Cell) returns Int32\n  effects none\ndo\n  let a: Int32 = bump(edit c.v)\n  return a + bump(edit c.v)\nend\n",
+    );
+    // Core WGSL rejects `&(c.v)` as an argument; the callee must receive a whole `var`.
+    assert!(!wgsl.contains("&("), "{wgsl}");
+    assert_eq!(wgsl.matches("fn sal_edit_bump_0_4Cell_1v(x: ptr<function, Cell>) -> i32 {").count(), 1, "{wgsl}");
+    assert!(wgsl.contains("var sal_field0: i32 = (*x).v;"), "{wgsl}");
+    assert!(wgsl.contains("(*x).v = sal_field0;"), "{wgsl}");
+    assert!(wgsl.contains("sal_edit_bump_0_4Cell_1v(c)"), "edit parameter forwarded as the root pointer:\n{wgsl}");
+    // Dependency order: callee, then the shared wrapper, then its first user.
+    let at = |needle: &str| wgsl.find(needle).expect(needle);
+    assert!(at("fn bump(") < at("fn sal_edit_bump") && at("fn sal_edit_bump") < at("fn twice("), "{wgsl}");
+}

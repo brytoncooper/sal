@@ -1,8 +1,7 @@
 use super::c_expr::{CFnState, TARGET, c_choice_has_payload, c_infer_type, c_type, emit_c_expr};
 use super::c_runtime::{CUses, c_width_suffix, c_width_type};
 use super::super::{CastKind, EmitContext, EmitError, check_call_aliasing, classify_cast, unsupported};
-use sal_core::ast::{CallArg, Expr, Field, Item, Module, ParamMode, TypeExpr, UnaryOp};
-use std::collections::{BTreeMap, BTreeSet};
+use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr, UnaryOp};
 use sal_core::numeric::{Decimal128, IntWidth};
 
 pub fn c_int_lit_typed(n: i128, width: Option<IntWidth>) -> Result<String, EmitError> {
@@ -291,71 +290,4 @@ pub fn emit_c_cast(
         }
         _ => Err(unsupported(TARGET, format!("cast to `{ty}`"))),
     }
-}
-
-fn collect_type_deps<'a>(ty: &'a TypeExpr, out: &mut BTreeSet<&'a str>) {
-    match ty {
-        TypeExpr::Named(n) => { out.insert(n.as_str()); }
-        TypeExpr::Array { elem, .. } => collect_type_deps(elem, out),
-        TypeExpr::Generic { args, .. } => args.iter().for_each(|a| collect_type_deps(a, out)),
-    }
-}
-
-fn c_item_type_deps(item: &Item) -> BTreeSet<&str> {
-    let mut deps = BTreeSet::new();
-    match item {
-        Item::Unit(u) => collect_type_deps(&u.base, &mut deps),
-        Item::Record(r) => r.fields.iter().for_each(|f| collect_type_deps(&f.ty, &mut deps)),
-        Item::Choice(c) => {
-            for v in &c.variants {
-                v.fields.iter().for_each(|f| collect_type_deps(&f.ty, &mut deps));
-            }
-        }
-        Item::Fn(_) | Item::ExternFn(_) | Item::Interface(_) => {}
-    }
-    deps
-}
-
-fn topo_visit_c_type<'a>(
-    name: &'a str,
-    by_name: &BTreeMap<&'a str, &'a Item>,
-    state: &mut BTreeMap<&'a str, u8>,
-    ordered: &mut Vec<&'a Item>,
-) -> Result<(), EmitError> {
-    state.insert(name, 1);
-    if let Some(&item) = by_name.get(name) {
-        for dep in c_item_type_deps(item) {
-            if !by_name.contains_key(dep) { continue; }
-            match state.get(dep).copied().unwrap_or(0) {
-                1 => return Err(EmitError::Unsupported { target: TARGET, construct: "cyclic type".into() }),
-                0 => topo_visit_c_type(dep, by_name, state, ordered)?,
-                _ => {}
-            }
-        }
-        state.insert(name, 2);
-        ordered.push(item);
-    }
-    Ok(())
-}
-
-pub fn topo_sort_c_types(module: &Module) -> Result<Vec<&Item>, EmitError> {
-    let mut by_name: BTreeMap<&str, &Item> = BTreeMap::new();
-    let mut names: Vec<&str> = Vec::new();
-    for item in &module.items {
-        let name = match item {
-            Item::Unit(u) => u.name.as_str(),
-            Item::Record(r) => r.name.as_str(),
-            Item::Choice(c) => c.name.as_str(),
-            Item::Fn(_) | Item::ExternFn(_) | Item::Interface(_) => continue,
-        };
-        if by_name.insert(name, item).is_none() { names.push(name); }
-    }
-    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
-    let mut ordered = Vec::with_capacity(names.len());
-    for name in names {
-        if state.get(name).copied().unwrap_or(0) == 0 {
-            topo_visit_c_type(name, &by_name, &mut state, &mut ordered)?;
-        }
-    }
-    Ok(ordered)
 }

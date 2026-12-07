@@ -10,3 +10,9 @@ pub use aot::{AotArtifact, AotError, compile_module_object};
 pub use emit::{EmitError, EmitTarget, emit_module};
 pub use jit::{CompiledModule, JitError, compile_module_native};
 pub use wasm::{WasmArtifact, WasmError, compile_module_wasm};
+
+fn canonical_items(module: &sal_core::Module) -> Vec<&sal_core::ast::Item> {
+    let mut items: Vec<_> = module.items.iter().collect();
+    items.sort_unstable_by_key(|item| (item.name(), item.kind_name()));
+    items
+}

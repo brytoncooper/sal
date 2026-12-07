@@ -1,6 +1,6 @@
 use super::EmitError;
 use sal_core::ast::{
-    BinOp, CallArg, ChoiceDecl, Expr, FnSig, Item, Module, ParamMode, RecordDecl, TypeExpr,
+    BinOp, CallArg, ChoiceDecl, Expr, FnSig, Item, ParamMode, RecordDecl, TypeExpr,
     UnaryOp,
 };
 use sal_core::numeric::IntWidth;
@@ -22,7 +22,7 @@ pub struct EmitContext {
 }
 
 impl EmitContext {
-    pub fn from_module(module: &Module) -> Self {
+    pub fn from_module(items: &[&Item]) -> Self {
         let mut ctx = Self {
             units: BTreeMap::new(),
             records: BTreeMap::new(),
@@ -30,7 +30,7 @@ impl EmitContext {
             functions: BTreeMap::new(),
             variants: BTreeMap::new(),
         };
-        for item in &module.items {
+        for &item in items {
             match item {
                 Item::Unit(u) => {
                     ctx.units.insert(u.name.clone(), u.base.clone());
@@ -294,8 +294,8 @@ pub fn ty_uses_decimal(ty: &TypeExpr, ctx: &EmitContext) -> bool {
     }
 }
 
-pub fn module_uses_decimal(module: &Module, ctx: &EmitContext) -> bool {
-    module.items.iter().any(|item| match item {
+pub fn module_uses_decimal(items: &[&Item], ctx: &EmitContext) -> bool {
+    items.iter().copied().any(|item| match item {
         Item::Unit(u) => ty_uses_decimal(&u.base, ctx),
         Item::Record(r) => r.fields.iter().any(|f| ty_uses_decimal(&f.ty, ctx)),
         Item::Choice(c) => c

@@ -12,12 +12,18 @@ const STR_CORPUS: [&str; 10] = [
 const SECRET_SINKS: [&str; 5] = ["log", "net", "io", "ffi", "hw"];
 const CMP_OPS: [&str; 6] = ["==", "!=", "<", "<=", ">", ">="];
 
+#[path = "gen_heap_decimal.rs"]
+mod gen_heap_decimal;
+
+use gen_heap_decimal::gen_decimal_case;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeapAstFamily {
     StringBytes,
     CowListMap,
     GenPool,
     ValidSecretMust,
+    Decimal,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +33,8 @@ pub struct HeapAstCase {
     pub source: String,
     pub entry_args: Vec<i64>,
     pub expected: i64,
+    /// The checked interpreter faults where the native pool ABI returns a sentinel.
+    pub expected_stale: bool,
     pub wasm_supported: bool,
 }
 
@@ -130,7 +138,7 @@ fn gen_string_bytes_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
         acc += oracle_str_byte(&strs[last], i) + i64::from(bv);
     }
     s.push_str("  let bd0 = sal_rt_bytes_drop(b0)\n  if bd0 == 1\n    return acc\n  end\n  return -999999\nend\n");
-    HeapAstCase { seed, family: HeapAstFamily::StringBytes, source: s, entry_args: Vec::new(), expected: acc, wasm_supported: false }
+    HeapAstCase { seed, family: HeapAstFamily::StringBytes, source: s, entry_args: Vec::new(), expected: acc, expected_stale: false, wasm_supported: false }
 }
 
 fn gen_cow_list_map_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
@@ -228,7 +236,7 @@ fn gen_cow_list_map_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
         drops.push(format!("dm{idx}"));
     }
     let _ = writeln!(s, "  if {}\n    return acc\n  end\n  return -999999\nend", drops.join(" and "));
-    HeapAstCase { seed, family: HeapAstFamily::CowListMap, source: s, entry_args: Vec::new(), expected: acc, wasm_supported: false }
+    HeapAstCase { seed, family: HeapAstFamily::CowListMap, source: s, entry_args: Vec::new(), expected: acc, expected_stale: false, wasm_supported: false }
 }
 
 struct PoolOracle {
@@ -288,6 +296,7 @@ fn pool_oracle_set(pool: &mut PoolOracle, id: i64, val: i64) -> bool {
 fn gen_pool_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
     let cap = 2 + rng.range(4);
     let mut pool = PoolOracle { cap, live: 0, slots: Vec::new(), free_list: Vec::new() };
+    let mut expected_stale = false;
     let mut handles: Vec<i64> = Vec::new();
     let mut acc = rng.range_i64(-30, 30);
     let mut s = format!(
@@ -316,17 +325,20 @@ fn gen_pool_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
             }
             1 => {
                 let h = rng.range(handles.len());
+                expected_stale |= handles[h] >= 0 && pool_oracle_get(&pool, handles[h]).is_none();
                 acc += if pool_oracle_free(&mut pool, handles[h]) { 19 } else { 3 };
                 let _ = writeln!(s, "  if poolFree(p, h{h})\n    acc = acc + 19\n  else\n    acc = acc + 3\n  end");
             }
             2 => {
                 let (h, nv) = (rng.range(handles.len()), rng.range_i64(-100, 300));
+                expected_stale |= handles[h] >= 0 && pool_oracle_get(&pool, handles[h]).is_none();
                 acc += if pool_oracle_set(&mut pool, handles[h], nv) { 23 } else { 5 };
                 let _ = writeln!(s, "  if poolSet(p, h{h}, {nv})\n    acc = acc + 23\n  else\n    acc = acc + 5\n  end");
             }
             _ => {
                 let h = rng.range(handles.len());
                 let val = pool_oracle_get(&pool, handles[h]);
+                expected_stale |= handles[h] >= 0 && val.is_none();
                 acc += if val.is_some() { 29 } else { 1 } + val.unwrap_or(0);
                 let _ = writeln!(s, "  if poolIsLive(p, h{h})\n    acc = acc + 29\n  else\n    acc = acc + 1\n  end\n  acc = acc + poolGet(p, h{h})");
             }
@@ -335,12 +347,13 @@ fn gen_pool_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
 
     for (h, &id) in handles.iter().enumerate() {
         let val = pool_oracle_get(&pool, id);
+        expected_stale |= id >= 0 && val.is_none();
         acc += if val.is_some() { 11 } else { 2 } + val.unwrap_or(0);
         let _ = writeln!(s, "  if poolIsLive(p, h{h})\n    acc = acc + 11\n  else\n    acc = acc + 2\n  end\n  acc = acc + poolGet(p, h{h})");
     }
     acc += i64::try_from(pool.live).unwrap_or(0) + i64::try_from(pool.cap).unwrap_or(0);
     s.push_str("  acc = acc + poolLength(p) + poolCapacity(p)\n  let pd = sal_rt_pool_drop(p)\n  if pd == 1\n    return acc\n  end\n  return -999999\nend\n");
-    HeapAstCase { seed, family: HeapAstFamily::GenPool, source: s, entry_args: Vec::new(), expected: acc, wasm_supported: false }
+    HeapAstCase { seed, family: HeapAstFamily::GenPool, source: s, entry_args: Vec::new(), expected: acc, expected_stale, wasm_supported: false }
 }
 
 fn gen_valid_secret_must_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
@@ -370,7 +383,7 @@ fn gen_valid_secret_must_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
              function consumeTok(take t: Token, score: Int) returns Int\n  effects none\ndo\n  let c = sal_rt_pool_capacity(take t)\n  return score + c\nend\n\
              function entry() returns Int\n  effects none\ndo\n{body}end\n"
         );
-        return HeapAstCase { seed, family: HeapAstFamily::ValidSecretMust, source, entry_args: Vec::new(), expected, wasm_supported: false };
+        return HeapAstCase { seed, family: HeapAstFamily::ValidSecretMust, source, entry_args: Vec::new(), expected, expected_stale: false, wasm_supported: false };
     }
 
     let (secret_arg, steps) = (rng.range_i64(-10_000, 10_000), rng.range_i64(1, 5));
@@ -383,15 +396,17 @@ fn gen_valid_secret_must_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
          function scoreSecret(s: Secret<Int>, x: Int, y: Int, f: Bool) returns Int\n  effects none\ndo\n  let v = wrapVault(s, x + y)\n  if f\n    return v.tag * 2 + x\n  end\n  return v.tag + y * 3\nend\n\
          function entry(s: Secret<Int>) returns Int\n  effects none\ndo\n  let mut acc = scoreSecret(relaySecret(s), {a}, {b}, {flag})\n  let mut i = 0\n  while i < {steps}\n    acc = acc + i + {b}\n    i = i + 1\n  end\n  return acc\nend\n"
     );
-    HeapAstCase { seed, family: HeapAstFamily::ValidSecretMust, source, entry_args: vec![secret_arg], expected, wasm_supported: true }
+    HeapAstCase { seed, family: HeapAstFamily::ValidSecretMust, source, entry_args: vec![secret_arg], expected, expected_stale: false, wasm_supported: true }
 }
 
+// @sace-calls gen_decimal_case
 pub fn generate_heap_ast_case(rng: &mut Rng, seed: u64, family: HeapAstFamily) -> HeapAstCase {
     match family {
         HeapAstFamily::StringBytes => gen_string_bytes_case(rng, seed),
         HeapAstFamily::CowListMap => gen_cow_list_map_case(rng, seed),
         HeapAstFamily::GenPool => gen_pool_case(rng, seed),
         HeapAstFamily::ValidSecretMust => gen_valid_secret_must_case(rng, seed),
+        HeapAstFamily::Decimal => gen_decimal_case(rng, seed),
     }
 }
 

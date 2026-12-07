@@ -1,5 +1,7 @@
+use super::exprs::{POSTFIX_PRECEDENCE, UNARY_PRECEDENCE, binary_precedence};
 use crate::ast::{
-    CallArg, ContractClause, Expr, FnSig, Item, Module, ParamMode, Pattern, Stmt, UnaryOp,
+    BinOp, CallArg, ContractClause, Expr, FnSig, Item, Module, ParamMode, Pattern, Stmt, TypeExpr,
+    UnaryOp,
 };
 use std::fmt::Write as _;
 
@@ -23,22 +25,61 @@ fn format_call_args(args: &[CallArg]) -> String {
 }
 
 pub fn render_expr(expr: &Expr) -> String {
+    // @sace-calls render_expr_at
+    render_expr_at(expr, 0, false)
+}
+
+fn needs_grouping_after_minus(expr: &Expr) -> bool {
+    match expr {
+        // An integer token after a minus is parsed directly as a signed
+        // literal. Two adjacent minus signs would start a comment.
+        Expr::IntLit(..) | Expr::Unary { op: UnaryOp::Neg, .. } => true,
+        Expr::FieldAccess { base, .. }
+        | Expr::MethodCall { receiver: base, .. }
+        | Expr::Cast { expr: base, .. }
+        | Expr::UnitWrap { expr: base, .. } => needs_grouping_after_minus(base),
+        _ => false,
+    }
+}
+
+fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
+    // @sace-calls needs_grouping_after_minus
+    let precedence = match expr {
+        Expr::Binary { op, .. } => binary_precedence(*op),
+        Expr::Unary { .. } | Expr::Try { .. } => UNARY_PRECEDENCE,
+        _ => POSTFIX_PRECEDENCE,
+    };
+    // After a bare type name in a cast, the parser reads '<' as a
+    // generic argument list. Only the rightmost expression can meet it.
+    if precedence < minimum
+        || (before_less_than && matches!(expr, Expr::Cast { ty: TypeExpr::Named(_), .. }))
+    {
+        return format!("({})", render_expr(expr));
+    }
+
+    let postfix_base = |base| render_expr_at(base, POSTFIX_PRECEDENCE, false);
+    let unary_operand = |operand| render_expr_at(operand, UNARY_PRECEDENCE, before_less_than);
     match expr {
         Expr::IntLit(n, _) => n.to_string(),
         Expr::FloatLit(_, raw, _) => raw.clone(),
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::StrLit(s, _) => format!("{s:?}"),
         Expr::Var(v, _) => v.clone(),
-        Expr::UnitWrap { expr, unit, .. } => format!("{} {unit}", render_expr(expr)),
-        Expr::Cast { expr, ty, .. } => format!("{} as {ty}", render_expr(expr)),
+        Expr::UnitWrap { expr, unit, .. } => format!("{} {unit}", postfix_base(expr)),
+        Expr::Cast { expr, ty, .. } => format!("{} as {ty}", postfix_base(expr)),
         Expr::Unary { op, expr, .. } => match op {
-            UnaryOp::Neg => format!("-{}", render_expr(expr)),
-            UnaryOp::Not => format!("not {}", render_expr(expr)),
+            UnaryOp::Neg if needs_grouping_after_minus(expr) => format!("-({})", render_expr(expr)),
+            UnaryOp::Neg => format!("-{}", unary_operand(expr)),
+            UnaryOp::Not => format!("not {}", unary_operand(expr)),
         },
         Expr::Binary { op, lhs, rhs, .. } => {
-            format!("{} {op} {}", render_expr(lhs), render_expr(rhs))
+            // The parser reduces equal precedence on the left. On the right
+            // equal precedence requires grouping even for associative operators.
+            let lhs = render_expr_at(lhs, precedence, *op == BinOp::Lt);
+            let rhs = render_expr_at(rhs, precedence + 1, before_less_than);
+            format!("{lhs} {op} {rhs}")
         }
-        Expr::FieldAccess { base, field, .. } => format!("{}.{field}", render_expr(base)),
+        Expr::FieldAccess { base, field, .. } => format!("{}.{field}", postfix_base(base)),
         Expr::Call { callee, args, .. } => {
             let a = format_call_args(args);
             format!("{callee}({a})")
@@ -50,10 +91,10 @@ pub fn render_expr(expr: &Expr) -> String {
             ..
         } => {
             let a = format_call_args(args);
-            format!("{}.{method}({a})", render_expr(receiver))
+            format!("{}.{method}({a})", postfix_base(receiver))
         }
         Expr::Old { expr, .. } => format!("old({})", render_expr(expr)),
-        Expr::Try { expr, .. } => format!("try {}", render_expr(expr)),
+        Expr::Try { expr, .. } => format!("try {}", unary_operand(expr)),
     }
 }
 

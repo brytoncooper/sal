@@ -3,6 +3,8 @@ module sal_compiler_scheduler {
   import sal_compiler_machine.* from "./sal_compiler_machine"
   import sal_compiler_invariants.* from "./sal_compiler_invariants"
 
+  import sal_compiler_graph.* from "./sal_compiler_graph"
+
   action step = stepSchedulerWith(false, false)
 
   run bodyEditO1InvalidationTest = init
@@ -30,7 +32,7 @@ module sal_compiler_scheduler {
     .then(workerClaim(W0, S2)).then(workerFinish(W0, false))
     .then(workerClaim(W0, S1)).then(workerFinish(W0, false))
     .then(workerClaim(W0, S0)).then(workerFinish(W0, false))
-    .then(submitContractEdit(S2, Set(), false))
+    .then(submitContractEdit(S2, refBits(Set()), false))
     .expect(and {
       InvAll,
       sched.pendingWork == Set(S2, S1),
@@ -50,7 +52,7 @@ module sal_compiler_scheduler {
       sched.workers.get(W1) == Idle,
       sched.compileCount == 1,
       sched.cacheHitCount == 1,
-      sched.cache.keys().size() == 1,
+      sched.cacheSize == 1,
       not(S2.in(sched.pendingWork)),
       sched.published.get(S2).rev == sched.rev,
     })
@@ -66,7 +68,7 @@ module sal_compiler_scheduler {
     .expect(and {
       InvAll,
       lastAction == WorkerDiscard((W0, S2)),
-      not(S2.in(sched.published.keys())),
+      not(S2.in(publishedSymbols(sched))),
       S2.in(sched.pendingWork),
     })
     .then(workerClaim(W1, S2)).then(workerFinish(W1, false))
@@ -78,7 +80,7 @@ module sal_compiler_scheduler {
     })
 
   run cycleRejectionTest = init
-    .then(submitContractEdit(S2, Set(S0), false))
+    .then(submitContractEdit(S2, refBits(Set(S0)), false))
     .expect(and {
       InvAll,
       sched.cycleRejected,
@@ -86,6 +88,6 @@ module sal_compiler_scheduler {
       sched.symbols == before.symbols,
       sched.rev == before.rev,
     })
-    .then(submitContractEdit(S1, Set(S1), false))
+    .then(submitContractEdit(S1, refBits(Set(S1)), false))
     .expect(InvAll and sched.cycleRejected and sched.symbols == before.symbols)
 }

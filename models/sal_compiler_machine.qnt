@@ -1,6 +1,8 @@
 module sal_compiler_machine {
   import sal_compiler_types.* from "./sal_compiler_types"
 
+  import sal_compiler_graph.* from "./sal_compiler_graph"
+
   var sched: Scheduler
   var before: Scheduler
   var lastAction: ActionKind
@@ -27,7 +29,7 @@ module sal_compiler_machine {
     if (sched.symbols.get(sym).bodyVer <= 0) disabled
     else applyBodyEdit(sym, sched.symbols.get(sym).bodyVer - 1)
 
-  action submitContractEdit(sym: SymId, newRefs: Set[SymId], skipCycleBug: bool): bool = {
+  action submitContractEdit(sym: SymId, newRefs: Refs, skipCycleBug: bool): bool = {
     val nextSyms = sched.symbols.setBy(sym, d => { ...d, contractVer: d.contractVer + 1, refs: newRefs })
     val cyclic = hasCycle(nextSyms)
     if (not(skipCycleBug) and cyclic) {
@@ -47,12 +49,14 @@ module sal_compiler_machine {
     if (sched.workers.get(w) != Idle or not(sym.in(readySymbols(sched))) or sym.in(inFlightSyms(sched))) disabled
     else {
       val key = currentContentKey(sched.symbols, sym)
-      if (not(skipCacheHitBug) and key.in(sched.cache.keys())) {
-        val art = sched.cache.get(key)
-        recordState({ ...sched, published: sched.published.put(sym, { ...art, rev: sched.rev }),
+      val slot = cacheSlot(sched, key)
+      if (not(skipCacheHitBug) and slot >= 0) {
+        val art = sched.cache.get(slot)
+        recordState({ ...sched, published: sched.published.set(sym, { ...art, rev: sched.rev }),
           pendingWork: sched.pendingWork.exclude(Set(sym)), cacheHitCount: sched.cacheHitCount + 1,
           cycleRejected: false, invalidatedCount: 0 }, WorkerCacheHit((w, sym)))
-      } else {
+      } else if (slot < 0 and sched.cacheSize + inFlightSyms(sched).size() >= CACHE_CAPACITY) disabled
+      else {
         val job = { symId: sym, key: key, startedRev: sched.rev }
         recordState({ ...sched, workers: sched.workers.set(w, Compiling(job)),
           cycleRejected: false, invalidatedCount: 0 }, WorkerClaim((w, sym)))
@@ -70,8 +74,8 @@ module sal_compiler_machine {
         val pubRev = if (fresh) sched.rev else job.startedRev
         val act = if (doPublish) WorkerPublish((w, job.symId)) else WorkerDiscard((w, job.symId))
         recordState({
-          ...sched, cache: sched.cache.put(job.key, baseArt),
-          published: if (doPublish) sched.published.put(job.symId, { ...baseArt, rev: pubRev }) else sched.published,
+          ...storeArtifact(sched, baseArt),
+          published: if (doPublish) sched.published.set(job.symId, { ...baseArt, rev: pubRev }) else sched.published,
           workers: sched.workers.set(w, Idle),
           pendingWork: if (doPublish) sched.pendingWork.exclude(Set(job.symId)) else sched.pendingWork,
           compileCount: sched.compileCount + 1, cycleRejected: false, invalidatedCount: 0,
@@ -86,8 +90,10 @@ module sal_compiler_machine {
 
   action chooseContractEdit(skipCycleBug: bool): bool = {
     nondet sym = ALL_SYMS.oneOf()
-    nondet newRefs = ALL_SYMS.powerset().oneOf()
-    submitContractEdit(sym, newRefs, skipCycleBug)
+    nondet s0 = Set(false, true).oneOf()
+    nondet s1 = Set(false, true).oneOf()
+    nondet s2 = Set(false, true).oneOf()
+    submitContractEdit(sym, { s0: s0, s1: s1, s2: s2 }, skipCycleBug)
   }
 
   action chooseWorkerClaim(skipCacheHitBug: bool): bool = {

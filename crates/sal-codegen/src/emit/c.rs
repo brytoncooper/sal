@@ -12,10 +12,11 @@ use c_expr::{
     CFnState, TARGET, c_choice_has_payload, c_decl, c_infer_type, c_int_width_of, c_type,
     emit_c_expr,
 };
-use c_ops::{c_int_lit_typed, topo_sort_c_types};
+use super::order::types_in_dependency_order;
+use c_ops::c_int_lit_typed;
 use c_runtime::{CUses, emit_c_preamble};
 use sal_core::ast::{
-    ChoiceDecl, Expr, FnDecl, FnSig, Item, MatchArm, Module, ParamMode, Pattern, Stmt, TypeExpr,
+    ChoiceDecl, Expr, FnDecl, FnSig, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -325,13 +326,14 @@ fn emit_c_fn(
     Ok(())
 }
 
-pub fn emit(module: &Module, ctx: &EmitContext) -> Result<String, EmitError> {
-    if let Some(Item::Interface(i)) = module.items.iter().find(|i| matches!(i, Item::Interface(_))) {
+pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
+    if let Some(Item::Interface(i)) = items.iter().copied().find(|i| matches!(i, Item::Interface(_))) {
         return Err(unsupported(TARGET, format!("interface `{}`", i.name)));
     }
     let mut uses = CUses::default();
     let mut body = String::new();
-    for item in topo_sort_c_types(module)? {
+    // @sace-calls types_in_dependency_order
+    for item in types_in_dependency_order(items, TARGET)? {
         match item {
             Item::Unit(u) => {
                 let base = c_type(&u.base, ctx, &mut uses)?;
@@ -350,7 +352,7 @@ pub fn emit(module: &Module, ctx: &EmitContext) -> Result<String, EmitError> {
             _ => {}
         }
     }
-    for item in &module.items {
+    for &item in items {
         if let Item::ExternFn(sig) = item {
             let (ret, params) = (c_type(&sig.ret, ctx, &mut uses)?, c_param_list(sig, ctx, &mut uses)?);
             let _ = writeln!(body, "extern {ret} {}({params});\n", sig.name);
@@ -359,7 +361,7 @@ pub fn emit(module: &Module, ctx: &EmitContext) -> Result<String, EmitError> {
             let _ = writeln!(body, "{ret} {}({params});", f.sig.name);
         }
     }
-    for item in &module.items {
+    for &item in items {
         if let Item::Fn(f) = item { emit_c_fn(&mut body, f, ctx, &mut uses)?; }
     }
     let mut out = String::with_capacity(body.len() + 512);

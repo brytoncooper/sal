@@ -7,6 +7,7 @@ pub mod concurrency;
 pub mod diff;
 pub mod diff_emit;
 pub mod diff_exec;
+pub mod diff_faults;
 pub mod diff_modes;
 pub mod diff_wave1;
 
@@ -317,3 +318,7 @@ pub mod gen_ast_eval;
 pub mod gen_wgsl_ast;
 pub mod diff_heap_ast;
 pub mod gen_heap_ast;
+pub mod lean_oracle;
+pub mod sal_interp;
+pub mod metamorphic;
+pub mod quality_suites;

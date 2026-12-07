@@ -1,11 +1,15 @@
 use super::super::{EmitContext, EmitError};
 use super::st_expr::st_type;
-use sal_core::ast::{RecordDecl, TypeExpr};
 use sal_core::numeric::IntWidth;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 pub const TARGET: &str = "st";
+pub(super) const ST_FAULT_ARGS: &str = "SAL_FAULT, SAL_FAULT_CODE";
+pub(super) const ST_FAULT_GUARD: &str = "IF SAL_FAULT THEN RETURN; END_IF;";
+
+const ST_FAULT_PARAMS: &str =
+    "VAR_IN_OUT\n    SAL_FAULT : BOOL;\n    SAL_FAULT_CODE : DINT;\nEND_VAR";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StHelper {
@@ -55,37 +59,59 @@ pub fn st_helper_name(h: StHelper) -> String {
         StHelper::Neg(w) => format!("SAL_NEG_{}", st_int_width(w)),
         StHelper::IntCast(s, d) => format!("SAL_CAST_{}_TO_{}", st_int_width(s), st_int_width(d)),
         StHelper::FloatToInt { is_f32, dst } => {
-            format!("SAL_{}_TO_{}", if is_f32 { "REAL" } else { "LREAL" }, st_int_width(dst))
+            format!(
+                "SAL_{}_TO_{}",
+                if is_f32 { "REAL" } else { "LREAL" },
+                st_int_width(dst)
+            )
         }
     }
 }
 
-fn emit_fault_ret(out: &mut String, fn_name: &str, code: u8) {
+fn emit_fault_ret(out: &mut String, fn_name: &str, code: u8, indent: usize) {
+    let pad = " ".repeat(indent);
     let _ = writeln!(
         out,
-        "        SAL_FAULT := TRUE;\n        SAL_FAULT_CODE := {code};\n        {fn_name} := 0;\n        RETURN;"
+        "{pad}SAL_FAULT := TRUE;\n{pad}SAL_FAULT_CODE := {code};\n{pad}{fn_name} := 0;\n{pad}RETURN;"
     );
 }
 
 fn emit_add_sub_helper(out: &mut String, w: IntWidth, is_add: bool) {
     let ty = st_int_width(w);
-    let name = if is_add { format!("SAL_ADD_{ty}") } else { format!("SAL_SUB_{ty}") };
+    let name = if is_add {
+        format!("SAL_ADD_{ty}")
+    } else {
+        format!("SAL_SUB_{ty}")
+    };
     let min_l = st_min_lit(w);
     let max_l = w.max_val();
-    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
+    let _ = writeln!(
+        out,
+        "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR\n{ST_FAULT_PARAMS}\n    {ST_FAULT_GUARD}"
+    );
     if w.is_signed() {
-        let cond = if is_add {
-            format!("((b > 0) AND (a > ({max_l} - b))) OR ((b < 0) AND (a < ({min_l} - b)))")
+        let (upper, lower, bound_op) = if is_add {
+            (">", "<", "-")
         } else {
-            format!("((b < 0) AND (a > ({max_l} + b))) OR ((b > 0) AND (a < ({min_l} + b)))")
+            ("<", ">", "+")
         };
-        let _ = writeln!(out, "    IF {cond} THEN");
+        for (sign, cmp, bound) in [(upper, ">", max_l.to_string()), (lower, "<", min_l)] {
+            let _ = writeln!(
+                out,
+                "    IF b {sign} 0 THEN\n        IF a {cmp} ({bound} {bound_op} b) THEN"
+            );
+            emit_fault_ret(out, &name, 1, 12);
+            out.push_str("        END_IF;\n    END_IF;\n");
+        }
+        let op = if is_add { "+" } else { "-" };
+        let _ = writeln!(out, "    {name} := a {op} b;\nEND_FUNCTION\n");
+        return;
     } else if is_add {
         let _ = writeln!(out, "    IF a > ({max_l} - b) THEN");
     } else {
         let _ = writeln!(out, "    IF a < b THEN");
     }
-    emit_fault_ret(out, &name, 1);
+    emit_fault_ret(out, &name, 1, 8);
     let op = if is_add { "+" } else { "-" };
     let _ = writeln!(out, "    END_IF;\n    {name} := a {op} b;\nEND_FUNCTION\n");
 }
@@ -95,41 +121,57 @@ fn emit_mul_helper(out: &mut String, w: IntWidth) {
     let name = format!("SAL_MUL_{ty}");
     let min_l = st_min_lit(w);
     let max_l = w.max_val();
-    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
+    let _ = writeln!(
+        out,
+        "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR\n{ST_FAULT_PARAMS}\n    {ST_FAULT_GUARD}"
+    );
     if w.is_signed() {
-        let _ = writeln!(out, "    IF (a = 0) OR (b = 0) THEN\n        {name} := 0;\n        RETURN;\n    END_IF;");
-        let _ = writeln!(out, "    IF ((a = {min_l}) AND (b = -1)) OR ((b = {min_l}) AND (a = -1)) THEN");
-        emit_fault_ret(out, &name, 1);
+        let _ = writeln!(
+            out,
+            "    IF (a = 0) OR (b = 0) THEN\n        {name} := 0;\n        RETURN;\n    END_IF;"
+        );
+        let _ = writeln!(
+            out,
+            "    IF ((a = {min_l}) AND (b = -1)) OR ((b = {min_l}) AND (a = -1)) THEN"
+        );
+        emit_fault_ret(out, &name, 1, 8);
         let _ = writeln!(out, "    END_IF;");
-        for cond in [
-            format!("(a > 0) AND (b > 0) AND (a > ({max_l} / b))"),
-            format!("(a > 0) AND (b < 0) AND (b < ({min_l} / a))"),
-            format!("(a < 0) AND (b > 0) AND (a < ({min_l} / b))"),
-            format!("(a < 0) AND (b < 0) AND (a < ({max_l} / b))"),
+        for (sign, bound) in [
+            ("(a > 0) AND (b > 0)", format!("a > ({max_l} / b)")),
+            ("(a > 0) AND (b < 0)", format!("b < ({min_l} / a)")),
+            ("(a < 0) AND (b > 0)", format!("a < ({min_l} / b)")),
+            ("(a < 0) AND (b < 0)", format!("a < ({max_l} / b)")),
         ] {
-            let _ = writeln!(out, "    IF {cond} THEN");
-            emit_fault_ret(out, &name, 1);
-            let _ = writeln!(out, "    END_IF;");
+            let _ = writeln!(out, "    IF {sign} THEN\n        IF {bound} THEN");
+            emit_fault_ret(out, &name, 1, 12);
+            out.push_str("        END_IF;\n    END_IF;\n");
         }
     } else {
-        let _ = writeln!(out, "    IF (b <> 0) AND (a > ({max_l} / b)) THEN");
-        emit_fault_ret(out, &name, 1);
-        let _ = writeln!(out, "    END_IF;");
+        let _ = writeln!(out, "    IF b <> 0 THEN\n        IF a > ({max_l} / b) THEN");
+        emit_fault_ret(out, &name, 1, 12);
+        out.push_str("        END_IF;\n    END_IF;\n");
     }
     let _ = writeln!(out, "    {name} := a * b;\nEND_FUNCTION\n");
 }
 
 fn emit_div_mod_helper(out: &mut String, w: IntWidth, is_div: bool) {
     let ty = st_int_width(w);
-    let name = if is_div { format!("SAL_DIV_{ty}") } else { format!("SAL_MOD_{ty}") };
+    let name = if is_div {
+        format!("SAL_DIV_{ty}")
+    } else {
+        format!("SAL_MOD_{ty}")
+    };
     let min_l = st_min_lit(w);
-    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
+    let _ = writeln!(
+        out,
+        "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR\n{ST_FAULT_PARAMS}\n    {ST_FAULT_GUARD}"
+    );
     let _ = writeln!(out, "    IF b = 0 THEN");
-    emit_fault_ret(out, &name, 2);
+    emit_fault_ret(out, &name, 2, 8);
     let _ = writeln!(out, "    END_IF;");
     if w.is_signed() {
         let _ = writeln!(out, "    IF (a = {min_l}) AND (b = -1) THEN");
-        emit_fault_ret(out, &name, 1);
+        emit_fault_ret(out, &name, 1, 8);
         let _ = writeln!(out, "    END_IF;");
     }
     let op = if is_div { "/" } else { "MOD" };
@@ -139,9 +181,12 @@ fn emit_div_mod_helper(out: &mut String, w: IntWidth, is_div: bool) {
 fn emit_neg_helper(out: &mut String, w: IntWidth) {
     let ty = st_int_width(w);
     let name = format!("SAL_NEG_{ty}");
-    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
+    let _ = writeln!(
+        out,
+        "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\nEND_VAR\n{ST_FAULT_PARAMS}\n    {ST_FAULT_GUARD}"
+    );
     let _ = writeln!(out, "    IF a = {} THEN", st_min_lit(w));
-    emit_fault_ret(out, &name, 1);
+    emit_fault_ret(out, &name, 1, 8);
     let _ = writeln!(out, "    END_IF;\n    {name} := -a;\nEND_FUNCTION\n");
 }
 
@@ -149,16 +194,24 @@ fn emit_int_cast_helper(out: &mut String, sw: IntWidth, dw: IntWidth) {
     let st = st_int_width(sw);
     let dt = st_int_width(dw);
     let name = format!("SAL_CAST_{st}_TO_{dt}");
-    let _ = writeln!(out, "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {st};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
+    let _ = writeln!(
+        out,
+        "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {st};\nEND_VAR\n{ST_FAULT_PARAMS}\n    {ST_FAULT_GUARD}"
+    );
     let cond = match (sw.is_signed(), dw.is_signed()) {
         (true, true) => format!("(v < {}) OR (v > {})", st_min_lit(dw), dw.max_val()),
         (false, _) => format!("v > {}", dw.max_val()),
-        (true, false) if dw.max_val() < sw.max_val() => format!("(v < 0) OR (v > {})", dw.max_val()),
+        (true, false) if dw.max_val() < sw.max_val() => {
+            format!("(v < 0) OR (v > {})", dw.max_val())
+        }
         (true, false) => "v < 0".to_string(),
     };
     let _ = writeln!(out, "    IF {cond} THEN");
-    emit_fault_ret(out, &name, 3);
-    let _ = writeln!(out, "    END_IF;\n    {name} := {st}_TO_{dt}(v);\nEND_FUNCTION\n");
+    emit_fault_ret(out, &name, 3, 8);
+    let _ = writeln!(
+        out,
+        "    END_IF;\n    {name} := {st}_TO_{dt}(v);\nEND_FUNCTION\n"
+    );
 }
 
 fn emit_float_cast_helper(out: &mut String, is_f32: bool, dst: IntWidth) {
@@ -176,10 +229,16 @@ fn emit_float_cast_helper(out: &mut String, is_f32: bool, dst: IntWidth) {
         IntWidth::UInt32 => (">", "-1.0", "4294967296.0"),
         IntWidth::UInt64 => (">", "-1.0", "18446744073709551616.0"),
     };
-    let _ = writeln!(out, "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {src};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
+    let _ = writeln!(
+        out,
+        "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {src};\nEND_VAR\n{ST_FAULT_PARAMS}\n    {ST_FAULT_GUARD}"
+    );
     let _ = writeln!(out, "    IF NOT ((v {lo_op} {lo}) AND (v < {hi})) THEN");
-    emit_fault_ret(out, &name, 3);
-    let _ = writeln!(out, "    END_IF;\n    {name} := {src}_TO_{dt}(TRUNC(v));\nEND_FUNCTION\n");
+    emit_fault_ret(out, &name, 3, 8);
+    let _ = writeln!(
+        out,
+        "    END_IF;\n    {name} := TRUNC(v);\nEND_FUNCTION\n"
+    );
 }
 
 pub fn emit_st_checked_helpers(out: &mut String, used: &BTreeSet<StHelper>) {
@@ -198,29 +257,6 @@ pub fn emit_st_checked_helpers(out: &mut String, used: &BTreeSet<StHelper>) {
             StHelper::FloatToInt { is_f32, dst } => emit_float_cast_helper(out, is_f32, dst),
         }
     }
-}
-
-pub fn emit_record_topo<'a>(
-    name: &'a str,
-    records: &BTreeMap<&'a str, &'a RecordDecl>,
-    visited: &mut BTreeSet<&'a str>,
-    order: &mut Vec<&'a RecordDecl>,
-    ctx: &EmitContext,
-) {
-    if !visited.insert(name) {
-        return;
-    }
-    let Some(rec) = records.get(name) else {
-        return;
-    };
-    for f in &rec.fields {
-        if let TypeExpr::Named(dep) = ctx.resolve_base(&f.ty)
-            && let Some(dep_rec) = records.get(dep.as_str())
-        {
-            emit_record_topo(dep_rec.name.as_str(), records, visited, order, ctx);
-        }
-    }
-    order.push(rec);
 }
 
 pub fn emit_st_record_ctors(

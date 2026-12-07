@@ -275,7 +275,7 @@ function checkedMath(a: Int8, b: Int8, w: Int16, u: UInt8) returns Int\n  effect
     );
 
     // Checked arithmetic helpers and bounds guards
-    assert!(st.contains("SAL_FAULT : BOOL := FALSE;"), "missing fault flag:\n{st}");
+    assert!(st.contains("SAL_FAULT : BOOL;"), "missing fault flag:\n{st}");
     assert!(st.contains("FUNCTION SAL_DIV_SINT : SINT"), "missing SAL_DIV_SINT:\n{st}");
     assert!(
         st.contains("IF (a = -128) AND (b = -1) THEN"),

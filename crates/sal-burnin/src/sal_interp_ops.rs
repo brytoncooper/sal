@@ -1,0 +1,275 @@
+use super::{Eval, EvalValue, SalFault, Value, runtime};
+use crate::bigdec::BigDec;
+use sal_core::checker::SymbolTable;
+use sal_core::{BinOp, Decimal128, Expr, TypeExpr, UnaryOp};
+use std::cmp::Ordering;
+
+pub(super) fn type_name(ty: &TypeExpr) -> &str {
+    if let TypeExpr::Named(name) = ty {
+        SymbolTable::canonical_type_name(name)
+    } else {
+        ""
+    }
+}
+
+macro_rules! integer_types {
+    ($($name:literal => $kind:ident($inner:ty)),+ $(,)?) => {
+        pub(super) fn make_int(n: i128, ty: &str) -> Option<Value> {
+            match ty { $($name => <$inner>::try_from(n).ok().map(Value::$kind),)+ _ => None }
+        }
+        pub(super) fn type_of(value: &Value) -> Option<TypeExpr> {
+            Some(TypeExpr::named(match value {
+                $(Value::$kind(_) => $name,)+
+                Value::PoolHandle { .. } => "Int",
+                Value::Float32(_) => "Float32",
+                Value::Float64(_) => "Float",
+                Value::Decimal(..) => "Decimal",
+                _ => return None,
+            }))
+        }
+        impl EvalValue {
+            #[must_use]
+            pub fn as_i64(&self) -> Option<i64> {
+                match *self { $(Self::$kind(n) => i64::try_from(i128::from(n)).ok(),)+ _ => None }
+            }
+        }
+        impl Value {
+            pub(super) fn as_i64(&self) -> Option<i64> { i64::try_from(self.integer()?).ok() }
+            pub(super) fn integer(&self) -> Option<i128> {
+                match *self {
+                    $(Value::$kind(n) => Some(i128::from(n)),)+
+                    Value::PoolHandle { slot, r#gen, .. } =>
+                        Some(i128::from(r#gen) << 32 | i128::try_from(slot).ok()?),
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+integer_types!("Int" => Int(i64), "Int8" => Int8(i8), "Int16" => Int16(i16), "Int32" => Int32(i32),
+    "UInt8" => UInt8(u8), "UInt16" => UInt16(u16), "UInt32" => UInt32(u32), "UInt64" => UInt64(u64));
+
+pub(super) fn int_literal(n: i128, hint: Option<&TypeExpr>) -> Eval {
+    let ty = hint.map_or("Int", type_name);
+    if ty == "Decimal" {
+        return decimal_result(Decimal128::from_scaled(n, 0));
+    }
+    let ty = if sal_core::IntWidth::from_type_name(ty).is_some() {
+        ty
+    } else {
+        "Int"
+    };
+    make_int(n, ty).ok_or(SalFault::Overflow)
+}
+
+pub(super) fn float_literal(n: f64, raw: &str, hint: Option<&TypeExpr>) -> Eval {
+    match hint.map(type_name) {
+        Some("Decimal") => decimal_result(Decimal128::parse_str(raw)),
+        Some("Float32") => raw
+            .parse::<f32>()
+            .map(Value::Float32)
+            .map_err(|_| runtime("invalid Float32 literal")),
+        _ => Ok(Value::Float64(n)),
+    }
+}
+
+fn decimal_result(result: Result<Decimal128, sal_core::ArithError>) -> Eval {
+    result
+        .map(|v| Value::Decimal(v.mantissa(), v.scale()))
+        .map_err(|_| SalFault::Overflow)
+}
+
+pub(super) fn integer_constant(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::IntLit(n, _) => Some(*n),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => integer_constant(expr)?.checked_neg(),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            integer_op(*op, integer_constant(lhs)?, integer_constant(rhs)?).ok()
+        }
+        _ => None,
+    }
+}
+
+fn integer_op(op: BinOp, a: i128, b: i128) -> Eval<i128> {
+    if b == 0 && matches!(op, BinOp::Div | BinOp::Rem) {
+        return Err(SalFault::DivByZero);
+    }
+    match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => a.checked_mul(b),
+        BinOp::Div => a.checked_div(b),
+        BinOp::Rem => a.checked_rem(b),
+        _ => return Err(runtime("expected integer arithmetic")),
+    }
+    .ok_or(SalFault::Overflow)
+}
+
+pub(super) fn negate(value: Value) -> Eval {
+    match value {
+        Value::Float32(n) => Ok(Value::Float32(-n)),
+        Value::Float64(n) => Ok(Value::Float64(-n)),
+        Value::Decimal(n, s) => n
+            .checked_neg()
+            .map(|n| Value::Decimal(n, s))
+            .ok_or(SalFault::Overflow),
+        _ => numeric(
+            BinOp::Sub,
+            &int_literal(0, type_of(&value).as_ref())?,
+            &value,
+        ),
+    }
+}
+
+fn compare(op: BinOp, ordering: Option<Ordering>) -> Option<Value> {
+    use Ordering::{Equal, Greater, Less};
+    Some(Value::Bool(match op {
+        BinOp::Eq => ordering == Some(Equal),
+        BinOp::Ne => ordering != Some(Equal),
+        BinOp::Lt => ordering == Some(Less),
+        BinOp::Le => matches!(ordering, Some(Less | Equal)),
+        BinOp::Gt => ordering == Some(Greater),
+        BinOp::Ge => matches!(ordering, Some(Greater | Equal)),
+        _ => return None,
+    }))
+}
+
+macro_rules! float_op {
+    ($op:expr, $a:expr, $b:expr, $width:ident) => {
+        match $op {
+            BinOp::Add => Ok(Value::$width($a + $b)),
+            BinOp::Sub => Ok(Value::$width($a - $b)),
+            BinOp::Mul => Ok(Value::$width($a * $b)),
+            BinOp::Div => Ok(Value::$width($a / $b)),
+            BinOp::Rem => Ok(Value::$width($a % $b)),
+            op => {
+                compare(op, (*$a).partial_cmp($b)).ok_or_else(|| runtime("invalid float operator"))
+            }
+        }
+    };
+}
+
+pub(super) fn numeric(op: BinOp, left: &Value, right: &Value) -> Eval {
+    if let (Some(a), Some(b)) = (left.integer(), right.integer()) {
+        if let Some(value) = compare(op, Some(a.cmp(&b))) {
+            return Ok(value);
+        }
+        let ty = type_of(left).ok_or_else(|| runtime("expected integer type"))?;
+        let name = type_name(&ty);
+        if op == BinOp::Rem
+            && b == -1
+            && sal_core::IntWidth::from_type_name(name)
+                .is_some_and(|w| w.is_signed() && a == w.min_val())
+        {
+            return Err(SalFault::Overflow);
+        }
+        return make_int(integer_op(op, a, b)?, name).ok_or(SalFault::Overflow);
+    }
+    match (left, right) {
+        (Value::Float32(a), Value::Float32(b)) => float_op!(op, a, b, Float32),
+        (Value::Float64(a), Value::Float64(b)) => float_op!(op, a, b, Float64),
+        (Value::Decimal(a, sa), Value::Decimal(b, sb)) => {
+            let a = BigDec::from_i128_scaled(*a, u32::from(*sa));
+            let b = BigDec::from_i128_scaled(*b, u32::from(*sb));
+            let result = match op {
+                BinOp::Add => a.add(&b),
+                BinOp::Sub => a.sub(&b),
+                BinOp::Mul => a.mul(&b),
+                op => {
+                    return compare(op, Some(a.cmp_val(&b)))
+                        .ok_or_else(|| runtime("unsupported exact decimal operation"));
+                }
+            };
+            result
+                .to_checked_dec128()
+                .map(|(n, s)| Value::Decimal(n, s))
+                .map_err(|_| SalFault::Overflow)
+        }
+        _ if op == BinOp::Eq => Ok(Value::Bool(left == right)),
+        _ if op == BinOp::Ne => Ok(Value::Bool(left != right)),
+        _ => Err(runtime(format!("invalid operands for {op}"))),
+    }
+}
+
+// Rust truncates finite float-to-integer casts toward zero. Checking the
+// truncated value against the integer width also accepts inputs in (-1, 0)
+// for unsigned targets and avoids rounded floating-point integer bounds.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+pub(super) fn cast(value: Value, ty: &TypeExpr) -> Eval {
+    let name = type_name(ty);
+    if name == "Int" && matches!(value, Value::PoolHandle { .. }) {
+        return Ok(value);
+    }
+    if sal_core::IntWidth::from_type_name(name).is_some() {
+        let n = match &value {
+            Value::Float32(n) if n.is_finite() => Some(*n as i128),
+            Value::Float64(n) if n.is_finite() => Some(*n as i128),
+            Value::Decimal(n, scale) => 10_i128
+                .checked_pow(u32::from(*scale))
+                .map(|divisor| n / divisor),
+            _ => value.integer(),
+        };
+        return n
+            .and_then(|n| make_int(n, name))
+            .ok_or(SalFault::CastOverflow);
+    }
+    if name == "Decimal" {
+        let decimal = match value {
+            Value::Float32(n) => Decimal128::from_f64(f64::from(n)),
+            Value::Float64(n) => Decimal128::from_f64(n),
+            Value::Decimal(..) => return Ok(value),
+            _ => Decimal128::from_scaled(value.integer().ok_or(SalFault::CastOverflow)?, 0),
+        };
+        return decimal_result(decimal).map_err(|_| SalFault::CastOverflow);
+    }
+    if matches!(name, "Float32" | "Float") {
+        let number = match value {
+            Value::Float32(n) => f64::from(n),
+            Value::Float64(n) => n,
+            Value::Decimal(n, scale) => Decimal128::from_scaled(n, scale)
+                .map_err(|_| SalFault::CastOverflow)?
+                .to_f64(),
+            _ => {
+                let n = value.integer().ok_or(SalFault::CastOverflow)?;
+                return Ok(if name == "Float32" {
+                    Value::Float32(n as f32)
+                } else {
+                    Value::Float64(n as f64)
+                });
+            }
+        };
+        return Ok(if name == "Float32" {
+            Value::Float32(number as f32)
+        } else {
+            Value::Float64(number)
+        });
+    }
+    Ok(value)
+}
+
+pub(super) fn decimal_builtin(name: &str, args: &[Value]) -> Eval {
+    match (name, args) {
+        ("decimalFromInt", [Value::Int(n)]) => {
+            decimal_result(Decimal128::from_scaled(i128::from(*n), 0))
+        }
+        ("decimalFromScaled", [Value::Int(n), Value::Int(scale)]) => {
+            let scale = u8::try_from(*scale).map_err(|_| SalFault::Overflow)?;
+            decimal_result(Decimal128::from_scaled(i128::from(*n), scale))
+        }
+        ("decimalMantissa", [Value::Decimal(n, _)]) => i64::try_from(*n)
+            .map(Value::Int)
+            .map_err(|_| SalFault::Overflow),
+        ("decimalScale", [Value::Decimal(_, scale)]) => Ok(Value::Int(i64::from(*scale))),
+        ("decimalAdd", [left, right]) => numeric(BinOp::Add, left, right),
+        ("decimalSub", [left, right]) => numeric(BinOp::Sub, left, right),
+        ("decimalMul", [left, right]) => numeric(BinOp::Mul, left, right),
+        ("decimalEquals", [left, right]) => numeric(BinOp::Eq, left, right),
+        ("decimalLessThan", [left, right]) => numeric(BinOp::Lt, left, right),
+        _ => Err(runtime(format!("unbound decimal operation {name}"))),
+    }
+}

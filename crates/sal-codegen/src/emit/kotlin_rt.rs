@@ -1,13 +1,13 @@
 use crate::emit::{EmitContext, module_uses_decimal};
-use sal_core::ast::{Expr, Item, Module, Stmt, TypeExpr};
+use sal_core::ast::{Expr, Item, Stmt, TypeExpr};
 
-pub fn kt_module_needs_dec(module: &Module, ctx: &EmitContext) -> bool {
-    if module_uses_decimal(module, ctx) {
+pub fn kt_module_needs_dec(items: &[&Item], ctx: &EmitContext) -> bool {
+    if module_uses_decimal(items, ctx) {
         return true;
     }
     let mut stmt_stack: Vec<&Stmt> = Vec::new();
     let mut expr_stack: Vec<&Expr> = Vec::new();
-    for item in &module.items {
+    for &item in items {
         if let Item::Fn(f) = item {
             stmt_stack.extend(f.body.iter());
         }

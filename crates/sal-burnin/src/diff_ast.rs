@@ -1,11 +1,16 @@
 //! Differential runner for recursive random Rich-SAL ASTs and random WGSL GPU kernels.
 
+#[path = "diff_lean.rs"]
+mod diff_lean;
+
+pub use diff_lean::run_lean_numeric_parity_sample;
+
 use crate::diff::{
     DiffConfig, JitCallOutcome, classify_jit_outcome, classify_wasm_outcome, map_jit_result,
     verify_leak_clean,
 };
 use crate::diff_emit::{
-    EmitCheckKind, validate_wgsl_source, verify_emitted_host_targets,
+    EmitCheckKind, validate_wgsl_parity, verify_emitted_host_targets,
     verify_scalar_edit_emit_targets,
 };
 use crate::diff_exec::{
@@ -20,6 +25,7 @@ use crate::gen_ast::{AstProgram, generate_ast_program, render_ast_program};
 use crate::gen_ast_eval::eval_ast_program;
 use crate::gen_wgsl_ast::{generate_wgsl_ast_case, generate_wgsl_illegal_ast};
 use crate::rng::Rng;
+use crate::sal_interp::{EvalOutcome, EvalValue, SalFault, eval_sal_int_entry};
 use crate::shrink::BugRegistry;
 use crate::telemetry::Telemetry;
 use sal_codegen::runtime::{sal_rt_dec_mark, sal_rt_live_allocations};
@@ -235,6 +241,16 @@ pub fn run_ast_batch(
             let _ = bugs.record_non_source_bug("diff", "ast_gen_check_fail", &format!("{e}"), prog.seed, &src);
             continue;
         }
+        let oracle = eval_sal_int_entry(&src);
+        let agrees = match &oracle {
+            Ok(EvalOutcome::Value(EvalValue::Int(value))) => expected == Some(*value),
+            Ok(EvalOutcome::Fault(SalFault::Overflow | SalFault::DivByZero | SalFault::CastOverflow)) => expected.is_none(),
+            _ => false,
+        };
+        if !agrees {
+            let detail = format!("generated oracle={expected:?}, SAL interpreter={oracle:?}");
+            let _ = bugs.record_non_source_bug("diff", "ast_interpreter_mismatch", &detail, prog.seed, &src);
+        }
         let Some(jit_val) = eval_ast_jit(&m, prog, &src, expected, cfg, bugs) else {
             continue;
         };
@@ -349,7 +365,9 @@ pub fn verify_wgsl_ast_module(module: &Module, expected_fns: &[String]) -> Resul
             return Err(("emit_wgsl_ast_missing_fn".to_string(), format!("WGSL missing `{needle}`")));
         }
     }
-    validate_wgsl_source(&code, true, "wgsl_ast")?;
+    if let Some(entry) = expected_fns.last() {
+        validate_wgsl_parity(module, &code, entry, true, "wgsl_ast")?;
+    }
     Ok(1)
 }
 

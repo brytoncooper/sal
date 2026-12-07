@@ -99,8 +99,9 @@ fn mock_wgsl_runner_pass_fault_mismatch_timeout_and_honest_counter() {
     let wgsl = emit_module(&module, EmitTarget::Wgsl).expect("emit wgsl");
 
     let ok_runner = write_mock_script(&tmp.0, "runner_ok", "test -f \"$1\" && echo 'RESULT=42 FAULT=0'");
-    execute_wgsl_with_tool(&wgsl, Some("kernelEval"), Some(42), &ok_runner, SUBPROCESS_TIMEOUT, "wgsl_ok", Some(&telemetry))
+    let readback = execute_wgsl_with_tool(&wgsl, Some("kernelEval"), Some(42), &ok_runner, SUBPROCESS_TIMEOUT, "wgsl_ok", Some(&telemetry))
         .expect("mock wgsl runner should pass");
+    assert_eq!(readback, (42, 0));
     assert_eq!(telemetry.snapshot().wgsl_executed, 1);
 
     let fault_runner = write_mock_script(&tmp.0, "runner_fault", "echo 'RESULT=0 FAULT=1'; exit 1");
@@ -113,6 +114,26 @@ fn mock_wgsl_runner_pass_fault_mismatch_timeout_and_honest_counter() {
     let (msig, _) = execute_wgsl_with_tool(&wgsl, Some("kernelEval"), Some(42), &mismatch_runner, SUBPROCESS_TIMEOUT, "wgsl_mis", Some(&telemetry))
         .expect_err("mismatching wgsl runner should fail");
     assert_eq!(msig, "emit_wgsl_exec_mismatch");
+    assert_eq!(telemetry.snapshot().wgsl_executed, 1);
+
+    let wide_runner = write_mock_script(
+        &tmp.0,
+        "runner_wide",
+        "test \"$#\" -eq 1 && echo 'RESULT=2147483647 FAULT=0'",
+    );
+    let wide_expected = i64::from(i32::MIN) - 1;
+    let (sig, detail) = execute_wgsl_with_tool(
+        &wgsl,
+        None,
+        Some(wide_expected),
+        &wide_runner,
+        SUBPROCESS_TIMEOUT,
+        "wgsl_wide",
+        Some(&telemetry),
+    )
+    .expect_err("a wide oracle must not wrap to the GPU result");
+    assert_eq!(sig, "emit_wgsl_exec_mismatch");
+    assert!(detail.contains(&wide_expected.to_string()), "{detail}");
     assert_eq!(telemetry.snapshot().wgsl_executed, 1);
 
     let hang_runner = write_mock_script(&tmp.0, "runner_hang", "exec sleep 10");
@@ -228,15 +249,15 @@ fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
     fs::create_dir_all(&bin_dir).expect("bin dir");
     fs::create_dir_all(&c_dir).expect("matiec C dir");
     fs::write(lib_dir.join("ieclib.txt"), b"(* mock ieclib *)\n").expect("ieclib.txt");
-    fs::write(c_dir.join("iec_std_lib.h"), b"typedef int BOOL;\ntypedef long long LINT;\ntypedef struct { int s; int ns; } TIME;\nextern TIME __CURRENT_TIME;\n").expect("iec_std_lib.h");
+    fs::write(c_dir.join("iec_std_lib.h"), b"typedef int BOOL;\ntypedef int DINT;\ntypedef long long LINT;\ntypedef struct { int s; int ns; } TIME;\nextern TIME __CURRENT_TIME;\n").expect("iec_std_lib.h");
 
     fs::write(c_dir.join("accessor.h"), b"#define MOCK_ACCESSOR_H\n").expect("accessor.h");
     let mock_iec2c = write_mock_script(&bin_dir, "iec2c",
-        "out=''; inc=''\n\
-         while [ $# -gt 0 ]; do case \"$1\" in -T) shift; out=\"$1\" ;; -I) shift; inc=\"$1\" ;; -*) ;; esac; shift; done\n\
+        "out=''; inc=''; fault=0\n\
+         while [ $# -gt 0 ]; do case \"$1\" in -T) shift; out=\"$1\" ;; -I) shift; inc=\"$1\" ;; -*) ;; *) grep -q FAULT_CASE \"$1\" && fault=1 ;; esac; shift; done\n\
          test -f \"$inc/ieclib.txt\" || { echo 'missing -I lib dir' >&2; exit 2; }\n\
-         printf '#ifndef MOCK_ACCESSOR_H\\n#error accessor.h must precede POUS.h\\n#endif\\nLINT ENTRY(BOOL EN, BOOL *__ENO);\\n' > \"$out/POUS.h\"\n\
-         printf 'LINT ENTRY(BOOL EN, BOOL *__ENO) { (void)EN; (void)__ENO; return 777LL; }\\n' > \"$out/POUS.c\"\n");
+         printf '#ifndef MOCK_ACCESSOR_H\\n#error accessor.h must precede POUS.h\\n#endif\\nstatic DINT ___ENTRY(\\n  BOOL EN, BOOL *__ENO, BOOL *__SAL_FAULT, DINT *__SAL_FAULT_CODE);\\n' > \"$out/POUS.h\"\n\
+         printf 'static DINT ___ENTRY(BOOL EN, BOOL *__ENO, BOOL *__SAL_FAULT, DINT *__SAL_FAULT_CODE) { if (*__SAL_FAULT || *__SAL_FAULT_CODE) return -1; *__SAL_FAULT = %s; *__SAL_FAULT_CODE = 2; return 777; }\\n' \"$fault\" > \"$out/POUS.c\"\n");
     validate_and_run_st_with_tool("FUNCTION entry : LINT\nentry := 777;\nEND_FUNCTION\n", 777, StToolKind::Iec2c, &mock_iec2c, SUBPROCESS_TIMEOUT, "st_c_ok", Some(&telemetry))
         .expect("ST C compile+run should pass");
     assert_eq!(telemetry.snapshot().st_validated, 1);
@@ -245,7 +266,10 @@ fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
     let (msig, _) = validate_and_run_st_with_tool("FUNCTION entry : LINT\nentry := 777;\nEND_FUNCTION\n", 778, StToolKind::Iec2c, &mock_iec2c, SUBPROCESS_TIMEOUT, "st_c_mis", Some(&telemetry))
         .expect_err("ST C mismatch must fail");
     assert_eq!(msig, "emit_st_value_mismatch");
-    assert_eq!(telemetry.snapshot().st_validated, 2);
+    let fault = validate_and_run_st_with_tool("(* FAULT_CASE *)", 777, StToolKind::Iec2c, &mock_iec2c, SUBPROCESS_TIMEOUT, "st_c_fault", Some(&telemetry))
+        .expect_err("fault must trap even when entry returns the expected value");
+    assert_eq!(fault, ("emit_st_fault".to_string(), "ST trapped with SAL_FAULT_CODE=2".to_string()));
+    assert_eq!(telemetry.snapshot().st_validated, 3);
     assert_eq!(telemetry.snapshot().st_executed, 1);
 
     let bad_c_iec2c = write_mock_script(&bin_dir, "iec2c_badc",
@@ -256,6 +280,78 @@ fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
         .expect_err("broken ST C must fail compile");
     assert_eq!(csig, "emit_st_c_compile");
     assert_eq!(telemetry.snapshot().st_executed, 1);
+
+    // A substring match for ENTRY( used to match another function's name and
+    // leave the harness calling an undefined ENTRY.
+    let variants = [
+        (
+            "renamed",
+            "LINT Entry__LINT (\n    BOOL EN, BOOL *__ENO, ...);",
+            "LINT OTHER_ENTRY(BOOL EN, BOOL *__ENO) { return 0; }\n\
+             LINT Entry__LINT (BOOL EN, BOOL *__ENO, ...) { return 777LL; }",
+            None,
+        ),
+        (
+            "definition_only",
+            "",
+            "LINT entry (BOOL EN, BOOL *__ENO) { return 777LL; }",
+            None,
+        ),
+        (
+            "missing",
+            "",
+            "LINT OTHER_ENTRY(BOOL EN, BOOL *__ENO) { return 0; }",
+            Some("emit_st_c_entry"),
+        ),
+        (
+            "required_input",
+            "LINT ENTRY(BOOL EN, BOOL *__ENO, LINT ARG);",
+            "LINT ENTRY(BOOL EN, BOOL *__ENO, LINT ARG) { return ARG; }",
+            Some("emit_st_c_entry"),
+        ),
+    ];
+    for (name, header, definition, expected_error) in variants {
+        let compiler = write_mock_script(
+            &bin_dir,
+            name,
+            &format!(
+                "out=''\nwhile [ $# -gt 0 ]; do \
+                 case \"$1\" in -T) shift; out=\"$1\" ;; esac; shift; done\n\
+                 cat > \"$out/POUS.h\" <<'HEADER'\n{header}\nHEADER\n\
+                 cat > \"$out/POUS.c\" <<'SOURCE'\n{definition}\nSOURCE"
+            ),
+        );
+        let result = validate_and_run_st_with_tool(
+            "FUNCTION entry : LINT\nentry := 777;\nEND_FUNCTION\n",
+            777,
+            StToolKind::Iec2c,
+            &compiler,
+            SUBPROCESS_TIMEOUT,
+            name,
+            Some(&telemetry),
+        );
+        if let Some(signature) = expected_error {
+            let (actual, detail) = result.expect_err(name);
+            assert_eq!(actual, signature, "{detail}");
+            assert!(detail.contains("entry"), "{detail}");
+        } else {
+            result.expect(name);
+        }
+    }
+    let no_output = write_mock_script(&bin_dir, "empty_iec2c", "exit 0");
+    let (signature, detail) = validate_and_run_st_with_tool(
+        "FUNCTION entry : LINT\nentry := 777;\nEND_FUNCTION\n",
+        777,
+        StToolKind::Iec2c,
+        &no_output,
+        SUBPROCESS_TIMEOUT,
+        "st_c_missing_output",
+        Some(&telemetry),
+    )
+    .expect_err("successful iec2c with no generated C must fail entry execution");
+    assert_eq!(signature, "emit_st_c_entry");
+    assert!(detail.contains("POUS.c"), "{detail}");
+    assert_eq!(telemetry.snapshot().st_executed, 3);
 }
 
 #[test]
@@ -315,7 +411,7 @@ fn burnin_cli_env_overrides_and_honest_zero_counters() {
     let tmp = make_test_dir("cli_env");
 
     let mock_naga = write_mock_script(&tmp.0, "naga", "if [ \"$1\" = '--version' ]; then echo 'naga 0.1'; exit 0; fi; test -f \"$1\"");
-    let mock_wgsl_runner = write_mock_script(&tmp.0, "sal-wgsl-runner", "if [ \"$1\" = '--version' ]; then echo 'sal-wgsl-runner 0.1'; exit 0; fi; test -f \"$1\" && echo 'RESULT=0 FAULT=0'");
+    let mock_wgsl_runner = write_mock_script(&tmp.0, "sal-wgsl-runner", "if [ \"$1\" = '--version' ]; then echo 'sal-wgsl-runner 0.1'; exit 0; fi; test -f \"$1\" || exit 1; r=0; while [ $# -gt 0 ]; do [ \"$1\" = '--expect-i32' ] && r=$2; shift; done; echo \"RESULT=$r FAULT=0\"");
     let mock_iec2c = write_mock_script(&tmp.0, "iec2c", "if [ \"$1\" = '-v' ]; then echo 'matiec 0.1'; exit 0; fi; exit 0");
 
     let out_enabled = tmp.0.join("out_enabled");

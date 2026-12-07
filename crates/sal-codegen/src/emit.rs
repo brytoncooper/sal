@@ -2,6 +2,7 @@ mod c;
 mod common;
 mod js;
 mod kotlin;
+mod order;
 mod rust;
 mod st;
 mod swift;
@@ -69,14 +70,16 @@ impl fmt::Display for EmitError {
 impl std::error::Error for EmitError {}
 
 pub fn emit_module(module: &Module, target: EmitTarget) -> Result<String, EmitError> {
-    let ctx = EmitContext::from_module(module);
+    // @sace-calls canonical_items
+    let items = crate::canonical_items(module);
+    let ctx = EmitContext::from_module(&items);
     match target {
-        EmitTarget::C => c::emit(module, &ctx),
-        EmitTarget::Rust => rust::emit(module, &ctx),
-        EmitTarget::Swift => swift::emit(module, &ctx),
-        EmitTarget::Kotlin => kotlin::emit(module, &ctx),
-        EmitTarget::Js => js::emit(module, &ctx),
-        EmitTarget::St => st::emit(module, &ctx),
-        EmitTarget::Wgsl => wgsl::emit(module, &ctx),
+        EmitTarget::C => c::emit(&items, &ctx),
+        EmitTarget::Rust => rust::emit(&items, &ctx),
+        EmitTarget::Swift => swift::emit(&items, &ctx),
+        EmitTarget::Kotlin => kotlin::emit(&items, &ctx),
+        EmitTarget::Js => js::emit(&items, &ctx),
+        EmitTarget::St => st::emit(&items, &ctx),
+        EmitTarget::Wgsl => wgsl::emit(&items, &ctx),
     }
 }
