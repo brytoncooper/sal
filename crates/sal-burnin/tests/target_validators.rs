@@ -230,11 +230,12 @@ fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
     fs::write(lib_dir.join("ieclib.txt"), b"(* mock ieclib *)\n").expect("ieclib.txt");
     fs::write(c_dir.join("iec_std_lib.h"), b"typedef int BOOL;\ntypedef long long LINT;\ntypedef struct { int s; int ns; } TIME;\nextern TIME __CURRENT_TIME;\n").expect("iec_std_lib.h");
 
+    fs::write(c_dir.join("accessor.h"), b"#define MOCK_ACCESSOR_H\n").expect("accessor.h");
     let mock_iec2c = write_mock_script(&bin_dir, "iec2c",
         "out=''; inc=''\n\
          while [ $# -gt 0 ]; do case \"$1\" in -T) shift; out=\"$1\" ;; -I) shift; inc=\"$1\" ;; -*) ;; esac; shift; done\n\
          test -f \"$inc/ieclib.txt\" || { echo 'missing -I lib dir' >&2; exit 2; }\n\
-         printf 'LINT ENTRY(BOOL EN, BOOL *__ENO);\\n' > \"$out/POUS.h\"\n\
+         printf '#ifndef MOCK_ACCESSOR_H\\n#error accessor.h must precede POUS.h\\n#endif\\nLINT ENTRY(BOOL EN, BOOL *__ENO);\\n' > \"$out/POUS.h\"\n\
          printf 'LINT ENTRY(BOOL EN, BOOL *__ENO) { (void)EN; (void)__ENO; return 777LL; }\\n' > \"$out/POUS.c\"\n");
     validate_and_run_st_with_tool("FUNCTION entry : LINT\nentry := 777;\nEND_FUNCTION\n", 777, StToolKind::Iec2c, &mock_iec2c, SUBPROCESS_TIMEOUT, "st_c_ok", Some(&telemetry))
         .expect("ST C compile+run should pass");

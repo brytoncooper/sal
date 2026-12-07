@@ -305,8 +305,13 @@ fn compile_and_run_st_c(
     let dbg_var = if pous_c_src.contains("__DEBUG") || pous_h_src.contains("__DEBUG") { "BOOL __DEBUG = 0;\n" } else { "" };
     let main_c = out_dir.join("main.c");
     let exe_path = out_dir.join("st_runner");
+    let accessor_include = if c_inc_dir.join("accessor.h").is_file() {
+        "#include \"accessor.h\"\n"
+    } else {
+        ""
+    };
     let harness = format!(
-        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include \"iec_std_lib.h\"\n#include \"POUS.h\"\n#include \"POUS.c\"\n{cur_time}{dbg_var}int main(void) {{\n    printf(\"%lld\\n\", (long long)ENTRY(1, NULL));\n    return 0;\n}}\n"
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include \"iec_std_lib.h\"\n{accessor_include}#include \"POUS.h\"\n#include \"POUS.c\"\n{cur_time}{dbg_var}int main(void) {{\n    printf(\"%lld\\n\", (long long)ENTRY(1, NULL));\n    return 0;\n}}\n"
     );
     fs::write(&main_c, harness.as_bytes())
         .map_err(|e| ("emit_st_io".to_string(), format!("write ST C harness: {e}")))?;
