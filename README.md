@@ -12,6 +12,7 @@
 [![10 compilation targets](https://img.shields.io/badge/targets-10-D86036?style=flat-square)](#how-one-core-reaches-10-targets)
 [![Phase 0 live](https://img.shields.io/badge/Phase_0-live-477F91?style=flat-square)](docs/ROADMAP.md#phase-0-foundation-and-verification)
 [![Lean 4 and Apalache](https://img.shields.io/badge/verified-Lean_4_%2B_Apalache-C99536?style=flat-square)](#verified-by-numbers)
+[![AWS Run 4 burn-in across 10 live targets](https://img.shields.io/badge/AWS_Run_4-0_bugs_%C2%B7_10_live_targets-D86036?style=flat-square)](docs/explanation/FORMAL_VERIFICATION.md#aws-run-4)
 [![MIT License](https://img.shields.io/badge/license-MIT-171B20?style=flat-square)](LICENSE)
 
 [Quick start](#quick-start) · [Architecture](#how-one-core-reaches-10-targets) · [Scorecard](#verified-by-numbers) · [Docs](docs/README.md) · [Roadmap](docs/ROADMAP.md)
@@ -107,18 +108,20 @@ WGSL covers a compute subset. Managed hosts such as the JVM and JavaScript engin
 
 ## Verified by numbers
 
-The Phase 0 scorecard records proof suites, bounded model checks, and observed results. The workload counts include a 96-core AWS `c8id.24xlarge` burn-in. [Verification evidence](docs/explanation/FORMAL_VERIFICATION.md)
+**AWS Run 4** tested commit `2c93bfc` on a `c8id.24xlarge` (96 vCPU, 192 GB RAM). It took **20m 34s**, cost **about $1.82**, and used stable Rust throughout. The harness recorded **`unique_bugs: 0` across all 10 live targets**. [Run details and scope](docs/explanation/FORMAL_VERIFICATION.md#aws-run-4)
 
-| Evidence | Observed result |
+| Evidence | Result |
 | --- | --- |
-| Lean 4 | 12 proof suites, zero `sorry`, zero `admit`, zero custom axioms. The native batch oracle answered 10,003 queries in 22 ms. |
-| Quint and Apalache | 7/7 models, 38/38 named-invariant checks returned `NoError`. Quint ran 1.12M traces and caught 12/12 planted bugs. |
-| Stress and hostile input | 207.9M concurrent operations and 5.76M hostile parser, checker, and IR inputs. |
-| Decimal and execution | 385,812 Decimal128 operations, 33,682 JIT programs, 21,611 WASM runs, and 1,531 live Vulkan WGSL shaders. |
-| Host emitters and PLC | 1,129 each for AOT, C11, Rust, and Swift. 544 each for Kotlin and JavaScript. 226 `iec2c` Structured Text translations. A separate live fault run observed 28/28 expected `iec2c` traps. [Fault parity test](crates/sal-burnin/tests/cross_target_parity.rs) |
-| Reproducibility | 8/8 emitted targets byte-identical under reversed SACE insertion order. 128/128 formatter round trips with parity. |
+| Runtime and hostile inputs | **687,291,018** concurrent ops with zero races or leaks. **20,295,547** parser, checker, and IR inputs with zero crashes. |
+| Arithmetic and compiled execution | **1,629,936** Decimal128 oracle ops. **142,296** JIT programs, **92,386** WASM runs, and **5,049** native AOT binaries. |
+| Host emitters | **4,380 each** for C11, Rust, and Swift 6. **2,192** Kotlin/JVM and **2,019** JS/V8 runs. |
+| GPU and PLC | **12,936/12,936** live WGSL shaders on Mesa LavaPipe Vulkan with full-`i64` oracle value parity. **842/842** live Structured Text binaries with `SAL_FAULT` propagation. |
+| Symbol graph | **34,541** edits on 50k-symbol SACE graphs. **35.9 ms p50**, **65.6 ms p99**. |
+| Stable integration | **37/37** Phase 0 tests passed across **15/15** active non-nightly toolchains. |
+| Lean 4 | **12/12** proof suites and **21/21** oracle checks in 27 s, with zero `sorry`, `admit`, or custom axioms. Compiled batch oracle handled **10,003 queries in 22 ms**. |
+| Quint and Apalache | **7/7** models, **1.12M** simulation traces, and **12/12** planted bugs caught. **38/38** bounded checks returned `NoError` across verified runs, including **37/38** within Run 4's cap. |
 
-The four-layer execution oracle compares [checked AST interpretation](crates/sal-burnin/src/sal_interp.rs), the [Lean 4 executable specification](proofs/SAL/BatchOracleMain.lean), independent Python Decimal128 and 10-target parity checks, and [metamorphic checks](crates/sal-burnin/src/metamorphic.rs).
+The execution oracle compares checked AST interpretation, an executable Lean specification, independent Decimal128 arithmetic and target results, and metamorphic checks. [Oracle design](docs/explanation/FORMAL_VERIFICATION.md#four-layers-compare-execution)
 
 ## Quick start
 
