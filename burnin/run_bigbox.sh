@@ -9,16 +9,24 @@ QUINT_SAMPLES="${QUINT_SAMPLES:-10000}"
 QUINT_SHARDS="${QUINT_SHARDS:-16}"
 QUINT_VERSION="${QUINT_VERSION:-0.35.0}"
 KOTLIN_VERSION="${KOTLIN_VERSION:-2.1.20}"
+SWIFT_VERSION="${SWIFT_VERSION:-6.1.3}"
 INSTALL_DEPS="${INSTALL_DEPS:-1}"
 INSTALL_APALACHE="${INSTALL_APALACHE:-1}"
 INSTALL_SWIFT="${INSTALL_SWIFT:-1}"
 INSTALL_KOTLIN="${INSTALL_KOTLIN:-1}"
 INSTALL_ST="${INSTALL_ST:-1}"
+INSTALL_WGSL_EXEC="${INSTALL_WGSL_EXEC:-1}"
+RUN_SANITIZERS="${RUN_SANITIZERS:-1}"
+RUN_LIBFUZZER="${RUN_LIBFUZZER:-1}"
+FUZZ_SECS="${FUZZ_SECS:-30}"
 OUT="${OUT:-${REPO_ROOT}/burnin-results}"
 TARBALL="${TARBALL:-${REPO_ROOT}/burnin-results.tar.gz}"
 
 SUDO=""
 if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+
+# shellcheck source=install_extra.sh
+source "${REPO_ROOT}/burnin/install_extra.sh"
 
 setup_nvme() {
   local mp="/mnt/nvme" disks name dtype model dev kids holders mounts fstype
@@ -56,7 +64,11 @@ setup_nvme() {
     echo "[bigbox] no safe instance NVMe found; falling back to TMPDIR=${TMPDIR}"
   fi
 }
+
 ensure_java() {
+  if [[ -d "${HOME}/.local/jdk-21/bin" ]]; then
+    export PATH="${HOME}/.local/jdk-21/bin:${PATH}"
+  fi
   command -v java >/dev/null 2>&1 && return 0
   if command -v apt-get >/dev/null 2>&1; then
     echo "[bigbox] installing openjdk-21-jre-headless"
@@ -69,6 +81,7 @@ bootstrap_apalache() {
   [[ "${INSTALL_APALACHE}" == "1" ]] || return 0
   ensure_java
   if command -v apalache-mc >/dev/null 2>&1 || [[ -n "${APALACHE_HOME:-}" ]] \
+    || compgen -G "${HOME}/.quint/apalache-dist-*/apalache/bin/apalache-mc" >/dev/null 2>&1 \
     || compgen -G "${HOME}/.quint/apalache-dist-*/bin/apalache-mc" >/dev/null 2>&1; then
     echo "[bigbox] apalache-mc already present"
     return 0
@@ -87,7 +100,9 @@ bootstrap_apalache() {
     quint verify "${probe}" --invariant=Inv --max-steps=1 >/dev/null 2>&1 || rc="$?"
   fi
   rm -f "${probe}"
-  if [[ "${rc}" -eq 0 ]] || compgen -G "${HOME}/.quint/apalache-dist-*/bin/apalache-mc" >/dev/null 2>&1; then
+  if [[ "${rc}" -eq 0 ]] \
+    || compgen -G "${HOME}/.quint/apalache-dist-*/apalache/bin/apalache-mc" >/dev/null 2>&1 \
+    || compgen -G "${HOME}/.quint/apalache-dist-*/bin/apalache-mc" >/dev/null 2>&1; then
     echo "[bigbox] Apalache bootstrap complete"
   else
     echo "[bigbox] warning: Apalache bootstrap failed (rc=${rc}); continuing fail-soft"
@@ -117,51 +132,13 @@ install_kotlin() {
   rm -f "${tmpzip}"
 }
 
-install_swift() {
-  [[ "${INSTALL_SWIFT}" == "1" ]] || return 0
-  export PATH="${HOME}/.local/share/swiftly/bin:${PATH}"
-  command -v swiftc >/dev/null 2>&1 && return 0
-  if ! command -v swiftly >/dev/null 2>&1; then
-    echo "[bigbox] installing swiftly for swiftc"
-    curl -fsSL https://download.swift.org/swiftly/linux/swiftly-install.sh \
-      | bash -s -- -y --quiet-shell-followup || true
-    export PATH="${HOME}/.local/share/swiftly/bin:${PATH}"
-  fi
-  if command -v swiftly >/dev/null 2>&1 && ! command -v swiftc >/dev/null 2>&1; then
-    echo "[bigbox] installing latest Swift toolchain via swiftly"
-    swiftly install latest --use || swiftly install latest || true
-    export PATH="${HOME}/.local/share/swiftly/bin:${PATH}"
-  fi
-}
-
-install_matiec() {
-  [[ "${INSTALL_ST}" == "1" ]] || return 0
-  command -v iec2c >/dev/null 2>&1 && return 0
-  if command -v apt-get >/dev/null 2>&1; then
-    ${SUDO} apt-get update -qq || true
-    ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq autoconf automake flex bison || true
-  fi
-  local build_dir="${TMPDIR:-/tmp}/matiec-build-$$"
-  echo "[bigbox] building matiec (iec2c) into ${HOME}/.local"
-  rm -rf "${build_dir}"
-  mkdir -p "${HOME}/.local/bin"
-  if git clone --depth 1 https://github.com/beremiz/matiec.git "${build_dir}" \
-    && (cd "${build_dir}" && autoreconf -i && ./configure --prefix="${HOME}/.local" \
-      && make -j"$(nproc 2>/dev/null || echo 4)" && make install); then
-    echo "[bigbox] iec2c installed at $(command -v iec2c || echo "${HOME}/.local/bin/iec2c")"
-  else
-    echo "[bigbox] warning: matiec (iec2c) build failed (continuing fail-soft)"
-  fi
-  rm -rf "${build_dir}"
-}
-
 install_toolchains() {
   [[ "${INSTALL_DEPS}" == "1" ]] || return 0
   if command -v apt-get >/dev/null 2>&1 && { ! command -v cc >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; }; then
     ${SUDO} apt-get update -qq
     ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential curl git pkg-config ca-certificates unzip
   fi
-  export PATH="${HOME}/.local/bin:${HOME}/.local/share/swiftly/bin:${HOME}/.cargo/bin:${HOME}/.elan/bin:${PATH}"
+  export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.elan/bin:${PATH}"
   if ! command -v cargo >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
     export PATH="${HOME}/.cargo/bin:${PATH}"
@@ -185,20 +162,43 @@ install_toolchains() {
   install_kotlin
   install_swift
   install_matiec
+  install_wgsl_exec
+  install_nightly_and_fuzz
 }
 
 print_toolchain_matrix() {
-  local st_cc st_node st_rustc st_swiftc st_kotlinc st_iec2c st_naga st_lake st_quint st_apalache
+  local st_cc st_node st_rustc st_swiftc st_kotlinc st_iec2c st_st_exec st_naga st_wgsl_exec
+  local st_san st_fuzz st_lake st_quint st_apalache has_nightly=0
   st_cc="$(command -v cc >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   st_node="$(command -v node >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   st_rustc="$(command -v rustc >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   st_swiftc="$(command -v swiftc >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   st_kotlinc="$(command -v kotlinc >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   st_iec2c="$(command -v iec2c >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
+  if command -v iec2c >/dev/null 2>&1 && command -v cc >/dev/null 2>&1 \
+    && { [[ -f "${MATIEC_INCLUDE_PATH:-}/ieclib.txt" ]] || [[ -f "${HOME}/.local/share/matiec/lib/ieclib.txt" ]]; }; then
+    st_st_exec='[ACTIVE]'
+  else
+    st_st_exec='[MISSING]'
+  fi
   st_naga="$(command -v naga >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
+  if command -v sal-wgsl-runner >/dev/null 2>&1 \
+    && { [[ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]] || [[ -n "${VK_ICD_FILENAMES:-}" ]]; }; then
+    st_wgsl_exec='[ACTIVE]'
+  else
+    st_wgsl_exec='[MISSING]'
+  fi
+  if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
+    has_nightly=1
+  fi
+  st_san="$([[ "${RUN_SANITIZERS}" == "1" && "${has_nightly}" -eq 1 ]] && echo '[ACTIVE]' || echo '[MISSING]')"
+  st_fuzz="$([[ "${RUN_LIBFUZZER}" == "1" && "${has_nightly}" -eq 1 ]] && command -v cargo-fuzz >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   st_lake="$(command -v lake >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   st_quint="$(command -v quint >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
-  if command -v java >/dev/null 2>&1 && { command -v apalache-mc >/dev/null 2>&1 || [[ -n "${APALACHE_HOME:-}" ]] || compgen -G "${HOME}/.quint/apalache-dist-*/bin/apalache-mc" >/dev/null 2>&1 || command -v quint >/dev/null 2>&1; }; then
+  if command -v java >/dev/null 2>&1 && { command -v apalache-mc >/dev/null 2>&1 || [[ -n "${APALACHE_HOME:-}" ]] \
+    || compgen -G "${HOME}/.quint/apalache-dist-*/apalache/bin/apalache-mc" >/dev/null 2>&1 \
+    || compgen -G "${HOME}/.quint/apalache-dist-*/bin/apalache-mc" >/dev/null 2>&1 \
+    || command -v quint >/dev/null 2>&1; }; then
     st_apalache='[ACTIVE]'
   else
     st_apalache='[MISSING]'
@@ -214,7 +214,11 @@ print_toolchain_matrix() {
     printf '  %-16s %s\n' 'Swift/swiftc' "${st_swiftc}"
     printf '  %-16s %s\n' 'Kotlin/kotlinc' "${st_kotlinc}"
     printf '  %-16s %s\n' 'PLC ST/iec2c' "${st_iec2c}"
+    printf '  %-16s %s\n' 'ST/exec' "${st_st_exec}"
     printf '  %-16s %s\n' 'WGSL/naga' "${st_naga}"
+    printf '  %-16s %s\n' 'WGSL/exec' "${st_wgsl_exec}"
+    printf '  %-16s %s\n' 'ASan/TSan' "${st_san}"
+    printf '  %-16s %s\n' 'libFuzzer' "${st_fuzz}"
     printf '  %-16s %s\n' 'Lean/lake' "${st_lake}"
     printf '  %-16s %s\n' 'Quint/quint' "${st_quint}"
     printf '  %-16s %s\n' 'Apalache/java' "${st_apalache}"
@@ -225,12 +229,18 @@ print_toolchain_matrix() {
 mkdir -p "${OUT}"
 setup_nvme
 install_toolchains
-export PATH="${HOME}/.local/bin:${HOME}/.local/share/swiftly/bin:${HOME}/.cargo/bin:${HOME}/.elan/bin:${PATH}"
+export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.elan/bin:${PATH}"
+if [[ -d "${HOME}/.local/jdk-21/bin" ]]; then
+  export PATH="${HOME}/.local/jdk-21/bin:${PATH}"
+fi
+if [[ -f "${HOME}/.local/share/matiec/lib/ieclib.txt" ]]; then
+  export MATIEC_INCLUDE_PATH="${HOME}/.local/share/matiec/lib"
+fi
 cd "${REPO_ROOT}"
 cargo build --release -p sal-burnin
 print_toolchain_matrix
 
-LEAN_PID="" QUINT_PID=""
+LEAN_PID="" QUINT_PID="" SAN_PID="" FUZZ_PID=""
 if command -v lake >/dev/null 2>&1; then
   OUT="${OUT}" bash "${REPO_ROOT}/burnin/lean_verify.sh" >"${OUT}/lean_runner.log" 2>&1 &
   LEAN_PID="$!"
@@ -243,6 +253,14 @@ if command -v quint >/dev/null 2>&1; then
     bash "${REPO_ROOT}/burnin/quint_burnin.sh" >"${OUT}/quint_runner.log" 2>&1 &
   QUINT_PID="$!"
 fi
+if [[ "${RUN_SANITIZERS}" == "1" ]]; then
+  OUT="${OUT}" bash "${REPO_ROOT}/burnin/sanitizers.sh" >"${OUT}/sanitizers_runner.log" 2>&1 &
+  SAN_PID="$!"
+fi
+if [[ "${RUN_LIBFUZZER}" == "1" ]]; then
+  (run_libfuzzer_suite) >"${OUT}/libfuzzer_runner.log" 2>&1 &
+  FUZZ_PID="$!"
+fi
 
 BIN="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/release/sal-burnin"
 BURNIN_RC=0
@@ -254,9 +272,11 @@ else
     --sace-symbols "${SACE_SYMBOLS}" --out "${OUT}" || BURNIN_RC="$?"
 fi
 
-LEAN_RC=0 QUINT_RC=0
+LEAN_RC=0 QUINT_RC=0 SAN_RC=0 FUZZ_RC=0
 if [[ -n "${LEAN_PID}" ]]; then wait "${LEAN_PID}" || LEAN_RC="$?"; fi
 if [[ -n "${QUINT_PID}" ]]; then wait "${QUINT_PID}" || QUINT_RC="$?"; fi
+if [[ -n "${SAN_PID}" ]]; then wait "${SAN_PID}" || SAN_RC="$?"; fi
+if [[ -n "${FUZZ_PID}" ]]; then wait "${FUZZ_PID}" || FUZZ_RC="$?"; fi
 tar -czf "${TARBALL}" -C "$(dirname -- "${OUT}")" "$(basename -- "${OUT}")"
-echo "[bigbox] DONE burnin_rc=${BURNIN_RC} lean_rc=${LEAN_RC} quint_rc=${QUINT_RC} archive=${TARBALL}"
-[[ "${BURNIN_RC}" -eq 0 && "${LEAN_RC}" -eq 0 && "${QUINT_RC}" -eq 0 ]]
+echo "[bigbox] DONE burnin_rc=${BURNIN_RC} lean_rc=${LEAN_RC} quint_rc=${QUINT_RC} san_rc=${SAN_RC} fuzz_rc=${FUZZ_RC} archive=${TARBALL}"
+[[ "${BURNIN_RC}" -eq 0 && "${LEAN_RC}" -eq 0 && "${QUINT_RC}" -eq 0 && "${SAN_RC}" -eq 0 && "${FUZZ_RC}" -eq 0 ]]

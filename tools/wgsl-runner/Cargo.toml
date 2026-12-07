@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "sal-wgsl-runner"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "sal-wgsl-runner"
+path = "src/main.rs"
+
+[dependencies]
+wgpu = "24"
+pollster = "0.4"

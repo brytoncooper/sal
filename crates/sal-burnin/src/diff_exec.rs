@@ -26,6 +26,7 @@ static HAS_CC: OnceLock<bool> = OnceLock::new();
 static HAS_RUSTC: OnceLock<bool> = OnceLock::new();
 static SWIFTC_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
 static NAGA_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+static WGSL_RUNNER_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
 static KOTLIN_BINS: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
 static ST_TOOL: OnceLock<Option<(StToolKind, PathBuf)>> = OnceLock::new();
 
@@ -38,9 +39,7 @@ fn aot_err(sig: &'static str, detail: impl Into<String>) -> AotVerifyError {
 
 pub(crate) struct TempDirGuard(pub(crate) PathBuf);
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
-}
+impl Drop for TempDirGuard { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
 pub(crate) fn new_scratch_dir(tag: &str) -> Result<TempDirGuard, String> {
     let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -185,6 +184,14 @@ fn probe_tool(cmd: &str, arg: &str) -> bool {
     probe_tool_args(Path::new(cmd), &[arg], Duration::from_secs(5))
 }
 
+fn home_local_cands(name: &str) -> Vec<PathBuf> {
+    let mut cands = vec![PathBuf::from(name)];
+    if let Ok(home) = std::env::var("HOME") {
+        cands.push(PathBuf::from(home).join(".local/bin").join(name));
+    }
+    cands
+}
+
 fn resolve_env_tool(env_var: &str, defaults: &[PathBuf], probe_args: &[&str], timeout: Duration) -> Option<PathBuf> {
     if let Ok(raw) = std::env::var(env_var) {
         let trimmed = raw.trim();
@@ -195,36 +202,32 @@ fn resolve_env_tool(env_var: &str, defaults: &[PathBuf], probe_args: &[&str], ti
     defaults.iter().find(|cand| probe_tool_args(cand, probe_args, timeout)).cloned()
 }
 
-#[must_use]
-pub fn node_available() -> bool { *HAS_NODE.get_or_init(|| probe_tool("node", "--version")) }
-
-#[must_use]
-pub fn cc_available() -> bool { *HAS_CC.get_or_init(|| probe_tool("cc", "--version")) }
-
-#[must_use]
-pub fn rustc_available() -> bool { *HAS_RUSTC.get_or_init(|| probe_tool("rustc", "--version")) }
+#[must_use] pub fn node_available() -> bool { *HAS_NODE.get_or_init(|| probe_tool("node", "--version")) }
+#[must_use] pub fn cc_available() -> bool { *HAS_CC.get_or_init(|| probe_tool("cc", "--version")) }
+#[must_use] pub fn rustc_available() -> bool { *HAS_RUSTC.get_or_init(|| probe_tool("rustc", "--version")) }
 
 #[must_use]
 pub fn swiftc_bin() -> Option<&'static Path> {
-    SWIFTC_BIN.get_or_init(|| {
-        let mut cands = vec![PathBuf::from("swiftc")];
-        if let Ok(home) = std::env::var("HOME") { cands.push(PathBuf::from(home).join(".local/bin/swiftc")); }
-        resolve_env_tool("SAL_SWIFTC_BIN", &cands, &["--version"], Duration::from_secs(5))
-    }).as_deref()
+    SWIFTC_BIN.get_or_init(|| resolve_env_tool("SAL_SWIFTC_BIN", &home_local_cands("swiftc"), &["--version"], Duration::from_secs(5))).as_deref()
 }
 
-#[must_use]
-pub fn swiftc_available() -> bool { swiftc_bin().is_some() }
+#[must_use] pub fn swiftc_available() -> bool { swiftc_bin().is_some() }
 
 #[must_use]
 pub fn naga_bin() -> Option<&'static Path> {
-    NAGA_BIN.get_or_init(|| {
-        resolve_env_tool("SAL_NAGA_BIN", &[PathBuf::from("naga")], &["--version"], Duration::from_secs(5))
+    NAGA_BIN.get_or_init(|| resolve_env_tool("SAL_NAGA_BIN", &home_local_cands("naga"), &["--version"], Duration::from_secs(5))).as_deref()
+}
+
+#[must_use] pub fn naga_available() -> bool { naga_bin().is_some() }
+
+#[must_use]
+pub fn wgsl_runner_bin() -> Option<&'static Path> {
+    WGSL_RUNNER_BIN.get_or_init(|| {
+        resolve_env_tool("SAL_WGSL_RUNNER_BIN", &home_local_cands("sal-wgsl-runner"), &["--version"], Duration::from_secs(5))
     }).as_deref()
 }
 
-#[must_use]
-pub fn naga_available() -> bool { naga_bin().is_some() }
+#[must_use] pub fn wgsl_runner_available() -> bool { wgsl_runner_bin().is_some() }
 
 #[must_use]
 pub fn kotlin_bins() -> Option<(&'static Path, &'static Path)> {
@@ -235,8 +238,7 @@ pub fn kotlin_bins() -> Option<(&'static Path, &'static Path)> {
     }).as_ref().map(|(k, j)| (k.as_path(), j.as_path()))
 }
 
-#[must_use]
-pub fn kotlin_available() -> bool { kotlin_bins().is_some() }
+#[must_use] pub fn kotlin_available() -> bool { kotlin_bins().is_some() }
 
 #[must_use]
 pub fn st_validator_tool() -> Option<(StToolKind, &'static Path)> {
@@ -249,27 +251,26 @@ pub fn st_validator_tool() -> Option<(StToolKind, &'static Path)> {
             let ok = probe_tool_args(&p, &["-v"], t) || probe_tool_args(&p, &["--version"], t);
             return ok.then_some((StToolKind::Iec2c, p));
         }
-        let iec = PathBuf::from("iec2c");
-        if probe_tool_args(&iec, &["-v"], t) || probe_tool_args(&iec, &["-h"], t) { return Some((StToolKind::Iec2c, iec)); }
+        for iec in home_local_cands("iec2c") {
+            if probe_tool_args(&iec, &["-v"], t) || probe_tool_args(&iec, &["-h"], t) {
+                return Some((StToolKind::Iec2c, iec));
+            }
+        }
         let plc = PathBuf::from("plc");
         probe_tool_args(&plc, &["--version"], t).then_some((StToolKind::Plc, plc))
     }).as_ref().map(|(k, p)| (*k, p.as_path()))
 }
 
-#[must_use]
-pub fn st_validator_available() -> bool { st_validator_tool().is_some() }
+#[must_use] pub fn st_validator_available() -> bool { st_validator_tool().is_some() }
 
 /// Lazily built, auto-cleaned per-worker `libsal_rt.a` cache for fast AOT `Decimal128` linking.
 pub struct AotRtCache { _dir: Option<TempDirGuard>, archive: Option<PathBuf>, flags: Vec<String> }
 
 impl AotRtCache {
-    #[must_use]
-    pub const fn new() -> Self { Self { _dir: None, archive: None, flags: Vec::new() } }
+    #[must_use] pub const fn new() -> Self { Self { _dir: None, archive: None, flags: Vec::new() } }
 }
 
-impl Default for AotRtCache {
-    fn default() -> Self { Self::new() }
-}
+impl Default for AotRtCache { fn default() -> Self { Self::new() } }
 
 fn ensure_rt_archive(rt_cache: &mut AotRtCache) -> Result<(&Path, &[String]), AotVerifyError> {
     if rt_cache.archive.is_none() {

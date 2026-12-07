@@ -4,18 +4,18 @@
 mod diff_validators;
 
 pub use diff_validators::{
-    compile_and_run_kotlin_with_tools, compile_and_run_swift_with_tool, validate_st_with_tool,
-    validate_wgsl_with_tool,
+    compile_and_run_kotlin_with_tools, compile_and_run_swift_with_tool, execute_wgsl_with_tool,
+    validate_and_run_st_with_tool, validate_st_with_tool, validate_wgsl_with_tool,
 };
 
 use crate::diff_exec::{
     JVM_COMPILE_TIMEOUT, SUBPROCESS_TIMEOUT, cc_available, kotlin_bins, naga_bin, node_available,
-    run_cmd_with_timeout, rustc_available, st_validator_tool, swiftc_bin,
+    run_cmd_with_timeout, rustc_available, st_validator_tool, swiftc_bin, wgsl_runner_bin,
 };
 use crate::telemetry::{TargetCounter, TelemetrySink, record_target_exec};
 use diff_validators::{
     NativeSpec, compile_and_run_kotlin_exec, compile_and_run_native, compile_and_run_swift_exec,
-    validate_st_exec, validate_wgsl_exec,
+    execute_wgsl_exec, validate_st_maybe_run, validate_wgsl_exec,
 };
 use sal_codegen::{EmitError, EmitTarget, emit_module};
 use sal_core::{Module, check_module, parse_module};
@@ -123,7 +123,7 @@ fn run_compiled_emit_checks(
         });
         let st_h = src.st.and_then(|st| {
             st_validator_tool().map(|(kind, bin)| {
-                s.spawn(move || validate_st_exec(st, kind, bin, SUBPROCESS_TIMEOUT, &format!("{tag}_st"), sink))
+                s.spawn(move || validate_st_maybe_run(st, Some(expected), kind, bin, SUBPROCESS_TIMEOUT, &format!("{tag}_st"), sink))
             })
         });
         for h in [c_h, js_h, rs_h, sw_h, kt_h, st_h].into_iter().flatten() {
@@ -306,22 +306,35 @@ pub fn classify_emit_failure(
     res.err().map(|(sig, _)| sig)
 }
 
-/// Validate already-emitted WGSL source with `naga` when `run_compilers && naga_available()`.
+/// Validate already-emitted WGSL source with `naga` and execute on `sal-wgsl-runner` when available.
 pub fn validate_wgsl_source(
     wgsl_code: &str,
     run_compilers: bool,
     tag: &str,
 ) -> Result<(), (String, String)> {
-    if run_compilers
-        && let Some(naga) = naga_bin()
-    {
+    if !run_compilers {
+        return Ok(());
+    }
+    if let Some(naga) = naga_bin() {
         validate_wgsl_exec(wgsl_code, naga, SUBPROCESS_TIMEOUT, tag, TelemetrySink::Global)?;
+    }
+    if let Some(runner) = wgsl_runner_bin() {
+        let entry = if wgsl_code.contains("fn entry(") {
+            Some("entry")
+        } else if wgsl_code.contains("fn kernelEval(") {
+            Some("kernelEval")
+        } else {
+            None
+        };
+        if entry.is_some() {
+            execute_wgsl_exec(wgsl_code, entry, None, runner, SUBPROCESS_TIMEOUT, tag, TelemetrySink::Global)?;
+        }
     }
     Ok(())
 }
 
 /// Emit a valid GPU-admissible kernel to `EmitTarget::Wgsl`, verify structural tokens, and
-/// when `run_compilers && naga_available()` validate the shader with `naga`.
+/// when `run_compilers` is true validate with `naga` and execute via `sal-wgsl-runner` if installed.
 pub fn verify_wgsl_target(module: &Module, run_compilers: bool, tag: &str) -> Result<u64, (String, String)> {
     let code = emit_module(module, EmitTarget::Wgsl)
         .map_err(|e| ("emit_wgsl_failed".to_string(), format!("{e}")))?;
@@ -337,7 +350,7 @@ pub fn verify_wgsl_target(module: &Module, run_compilers: bool, tag: &str) -> Re
     Ok(1)
 }
 
-/// Emit a valid GPU-admissible kernel to `EmitTarget::Wgsl` and validate via `naga` if installed.
+/// Emit a valid GPU-admissible kernel to `EmitTarget::Wgsl` and validate/execute if tools are installed.
 pub fn verify_wgsl_supported_target(module: &Module) -> Result<u64, (String, String)> {
     verify_wgsl_target(module, true, "wgsl")
 }

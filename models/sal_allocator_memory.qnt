@@ -65,8 +65,7 @@ module sal_allocator_memory {
     val keep = budget.frames.length() - depth
     val popped = budget.with("frames", budget.frames.slice(0, keep))
     // Visit the innermost frame and its last-declared local first.
-    val locals = exitingLocals(budget, depth)
-    range(0, locals.length()).foldl(popped, (remaining, offset) =>
-      release(remaining, locals[locals.length() - 1 - offset].block))
+    val reversed = exitingLocals(budget, depth).foldl([], (rev, local) => [local].concat(rev))
+    reversed.foldl(popped, (remaining, local) => release(remaining, local.block))
   }
 }

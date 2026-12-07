@@ -24,9 +24,11 @@ pub fn emit_kt_int_cast(inner: &str, sw: IntWidth, dw: IntWidth) -> String {
         return format!("({inner}).{to_m}()");
     }
     match (sw.is_signed(), dw.is_signed()) {
-        (true, true) => {
-            format!("salCheckSigned(({inner}).toLong(), {}L, {}L).{to_m}()", dw.min_val(), dw.max_val())
-        }
+        (true, true) => format!(
+            "salCheckSigned(({inner}).toLong(), {}, {}L).{to_m}()",
+            super::kotlin_expr::format_kt_int(IntWidth::Int64, dw.min_val()),
+            dw.max_val()
+        ),
         (true, false) if dw == IntWidth::UInt64 => format!("salSignedToU64(({inner}).toLong())"),
         (true, false) => format!("salCheckUnsigned(({inner}).toLong(), {}L).{to_m}()", dw.max_val()),
         (false, true) if sw == IntWidth::UInt64 => {
@@ -92,7 +94,12 @@ pub fn emit_kt_cast(
         }
         (_, Some(dw), "Decimal", _) => Ok(match dw {
             IntWidth::UInt64 => format!("salDecToU64({inner})"),
-            _ => format!("salDecToSigned(({inner}), {}L, {}L).{}()", dw.min_val(), dw.max_val(), kt_to_method(dw)),
+            _ => format!(
+                "salDecToSigned(({inner}), {}, {}L).{}()",
+                super::kotlin_expr::format_kt_int(IntWidth::Int64, dw.min_val()),
+                dw.max_val(),
+                kt_to_method(dw)
+            ),
         }),
         (Some(IntWidth::UInt64), _, _, "Decimal") => Ok(format!("salCheckDec(BigDecimal(({inner}).toString()))")),
         (Some(_), _, _, "Decimal") => Ok(format!("salCheckDec(BigDecimal.valueOf(({inner}).toLong()))")),

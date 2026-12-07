@@ -1,0 +1,36 @@
+[package]
+name = "sal-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sal-core = { path = "../crates/sal-core" }
+sal-codegen = { path = "../crates/sal-codegen" }
+
+[[bin]]
+name = "fuzz_parse_check"
+path = "fuzz_targets/fuzz_parse_check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wasm_encode"
+path = "fuzz_targets/fuzz_wasm_encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_emit_all"
+path = "fuzz_targets/fuzz_emit_all.rs"
+test = false
+doc = false
+bench = false

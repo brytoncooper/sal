@@ -182,25 +182,51 @@ pub fn run_tool_capture(tool: &OsStr, args: &[&OsStr]) -> Result<Vec<u8>, AotErr
     run_tool_capture_with_timeout(tool, args, TOOL_TIMEOUT)
 }
 
-fn find_sal_codegen_rlib() -> Result<(PathBuf, PathBuf), AotError> {
-    let exe = std::env::current_exe()
-        .map_err(|e| AotError::Io(format!("resolve current executable: {e}")))?;
-    let Some(exe_dir) = exe.parent() else {
-        return Err(AotError::Io(
-            "current executable has no parent directory".to_string(),
-        ));
+fn find_sal_codegen_rlib(
+    exe_override: Option<&Path>,
+    target_dir_override: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), AotError> {
+    let owned_exe = if exe_override.is_none() { std::env::current_exe().ok() } else { None };
+    let exe_path = exe_override.or(owned_exe.as_deref());
+    let owned_target = if target_dir_override.is_none() {
+        std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from)
+    } else {
+        None
     };
-    let candidates = [exe_dir.to_path_buf(), exe_dir.join("deps")];
+    let target_dir = target_dir_override.or(owned_target.as_deref());
+
+    let mut candidates = Vec::new();
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        candidates.push(exe_dir.join("deps"));
+        candidates.push(exe_dir.to_path_buf());
+        if let Some(parent) = exe_dir.parent() {
+            candidates.push(parent.join("deps"));
+        }
+    }
+    let profiles = if cfg!(debug_assertions) { ["debug", "release"] } else { ["release", "debug"] };
+    if let Some(td) = target_dir {
+        for prof in profiles {
+            candidates.push(td.join(prof).join("deps"));
+        }
+    }
+    if exe_override.is_none() && target_dir_override.is_none() {
+        if let Some(ws) = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent) {
+            for prof in profiles {
+                candidates.push(ws.join("target").join(prof).join("deps"));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            for prof in profiles {
+                candidates.push(cwd.join("target").join(prof).join("deps"));
+            }
+        }
+    }
     for dir in candidates {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
         let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-                continue;
-            };
+            let Some(name) = path.file_name().and_then(OsStr::to_str) else { continue };
             let is_match = name == "libsal_codegen.rlib"
                 || (name.starts_with("libsal_codegen-") && name.ends_with(".rlib"));
             if !is_match {
@@ -211,11 +237,7 @@ fn find_sal_codegen_rlib() -> Result<(PathBuf, PathBuf), AotError> {
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            let take = match &best {
-                Some((prev, _)) => modified >= *prev,
-                None => true,
-            };
-            if take {
+            if best.as_ref().is_none_or(|(prev, _)| modified >= *prev) {
                 best = Some((modified, path));
             }
         }
@@ -259,7 +281,7 @@ pub fn object_needs_sal_runtime(obj_path: &Path, c_main: &str) -> Result<bool, A
 /// Build a C-linkable static archive exporting all `sal_rt_*` runtime symbols and return
 /// the native OS linker flags required when linking it with `cc`.
 pub fn build_runtime_staticlib(archive_path: &Path) -> Result<Vec<String>, AotError> {
-    let (deps_dir, rlib_path) = find_sal_codegen_rlib()?;
+    let (deps_dir, rlib_path) = find_sal_codegen_rlib(None, None)?;
     let mut anchor_name = archive_path
         .file_name()
         .map(OsString::from)
@@ -386,6 +408,30 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
             assert!(!pid_is_alive(&pid_str), "descendant {pid_str} still alive");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn find_sal_codegen_rlib_discovers_cargo_target_dir_and_prefers_exe_deps() -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!("sal_rlib_lookup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let rel_deps = base.join("nvme_target/release/deps");
+        let exe_bin = base.join("isolated/sal-burnin");
+        fs::create_dir_all(&rel_deps).map_err(|e| e.to_string())?;
+        fs::create_dir_all(base.join("isolated")).map_err(|e| e.to_string())?;
+        let rel_rlib = rel_deps.join("libsal_codegen-deadbeef.rlib");
+        fs::write(&rel_rlib, b"").map_err(|e| e.to_string())?;
+        let (dir, rlib) = find_sal_codegen_rlib(Some(&exe_bin), Some(&base.join("nvme_target")))
+            .map_err(|e| e.to_string())?;
+        assert_eq!((dir, rlib), (rel_deps, rel_rlib));
+        let sib_deps = base.join("isolated/deps");
+        fs::create_dir_all(&sib_deps).map_err(|e| e.to_string())?;
+        let sib_rlib = sib_deps.join("libsal_codegen-11111111.rlib");
+        fs::write(&sib_rlib, b"").map_err(|e| e.to_string())?;
+        let (dir2, rlib2) = find_sal_codegen_rlib(Some(&exe_bin), Some(&base.join("nvme_target")))
+            .map_err(|e| e.to_string())?;
+        assert_eq!((dir2, rlib2), (sib_deps, sib_rlib));
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }

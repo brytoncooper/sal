@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const MAX_SHRINK_PROBES: usize = 120;
+pub const SHRINK_MAX_TIME: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct BugReport {
@@ -174,13 +176,21 @@ fn join_lines(lines: &[String]) -> String {
     out
 }
 
-fn delta_delete_lines<F>(lines: &mut Vec<String>, probes: &mut usize, reproduces: &F)
-where
+fn delta_delete_lines<F>(
+    lines: &mut Vec<String>,
+    probes: &mut usize,
+    started: Instant,
+    max_time: Duration,
+    reproduces: &F,
+) where
     F: Fn(&str) -> bool,
 {
     for chunk in [8usize, 4, 2, 1] {
+        if *probes >= MAX_SHRINK_PROBES || started.elapsed() >= max_time {
+            break;
+        }
         let mut idx = 0usize;
-        while idx < lines.len() && *probes < MAX_SHRINK_PROBES {
+        while idx < lines.len() && *probes < MAX_SHRINK_PROBES && started.elapsed() < max_time {
             let end = (idx + chunk).min(lines.len());
             if end <= idx || lines.len() <= 1 {
                 break;
@@ -231,17 +241,22 @@ fn simplify_statement_line(line: &str) -> Vec<String> {
     out
 }
 
-fn simplify_statements<F>(lines: &mut [String], probes: &mut usize, reproduces: &F)
-where
+fn simplify_statements<F>(
+    lines: &mut [String],
+    probes: &mut usize,
+    started: Instant,
+    max_time: Duration,
+    reproduces: &F,
+) where
     F: Fn(&str) -> bool,
 {
     for idx in 0..lines.len() {
-        if *probes >= MAX_SHRINK_PROBES {
+        if *probes >= MAX_SHRINK_PROBES || started.elapsed() >= max_time {
             break;
         }
         let alts = simplify_statement_line(&lines[idx]);
         for alt in alts {
-            if *probes >= MAX_SHRINK_PROBES {
+            if *probes >= MAX_SHRINK_PROBES || started.elapsed() >= max_time {
                 break;
             }
             let saved = std::mem::replace(&mut lines[idx], alt);
@@ -255,23 +270,37 @@ where
     }
 }
 
+/// Automatically shrink a failing SAL source within a wall-clock deadline while preserving
+/// the exact failure predicate, returning the best shrunk reproducer found so far.
+pub fn shrink_sal_source_with_budget<F>(source: &str, max_time: Duration, reproduces: &F) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    let started = Instant::now();
+    if !reproduces(source) {
+        return source.to_string();
+    }
+    let mut lines: Vec<String> = source.lines().map(ToString::to_string).collect();
+    if lines.len() <= 1 || started.elapsed() >= max_time {
+        return source.to_string();
+    }
+    let mut probes = 0usize;
+    delta_delete_lines(&mut lines, &mut probes, started, max_time, reproduces);
+    if started.elapsed() < max_time {
+        simplify_statements(&mut lines, &mut probes, started, max_time, reproduces);
+    }
+    if started.elapsed() < max_time {
+        delta_delete_lines(&mut lines, &mut probes, started, max_time, reproduces);
+    }
+    join_lines(&lines)
+}
+
 /// Automatically shrink a failing SAL source while preserving the exact failure predicate.
 pub fn shrink_sal_source<F>(source: &str, reproduces: &F) -> String
 where
     F: Fn(&str) -> bool,
 {
-    if !reproduces(source) {
-        return source.to_string();
-    }
-    let mut lines: Vec<String> = source.lines().map(ToString::to_string).collect();
-    if lines.len() <= 1 {
-        return source.to_string();
-    }
-    let mut probes = 0usize;
-    delta_delete_lines(&mut lines, &mut probes, reproduces);
-    simplify_statements(&mut lines, &mut probes, reproduces);
-    delta_delete_lines(&mut lines, &mut probes, reproduces);
-    join_lines(&lines)
+    shrink_sal_source_with_budget(source, SHRINK_MAX_TIME, reproduces)
 }
 
 /// Shrink `source` while requiring `classify(candidate)` to match `expected_sig` exactly.

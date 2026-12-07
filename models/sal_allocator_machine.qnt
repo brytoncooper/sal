@@ -99,7 +99,7 @@ module sal_allocator_machine {
     if (budget.frames.length() == 0) enterScope
     else {
       val slots = visibleSlots(budget)
-      nondet depth = 1.to(budget.frames.length()).oneOf()
+      nondet depth = 1.to(MAX_SCOPES).filter(d => d <= budget.frames.length()).oneOf()
       nondet mustConsume = Set(false, true).oneOf()
       any {
         enterScope, allocBlock(mustConsume), exitScope, earlyReturn(depth, omitFinalCleanup),

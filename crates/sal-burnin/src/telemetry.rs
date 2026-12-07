@@ -11,14 +11,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetCounter {
-    C,
-    Rust,
-    Js,
-    Wasm,
-    Swift,
-    Kotlin,
-    WgslNaga,
-    St,
+    C, Rust, Js, Wasm, Swift, Kotlin, WgslNaga, WgslExec, St, StExec,
 }
 
 #[derive(Clone, Copy)]
@@ -37,7 +30,9 @@ struct TargetTotals {
     swift_binaries: u64,
     kotlin_binaries: u64,
     wgsl_naga_validated: u64,
+    wgsl_executed: u64,
     st_validated: u64,
+    st_executed: u64,
 }
 
 struct GlobalTargetCounters {
@@ -48,7 +43,9 @@ struct GlobalTargetCounters {
     swift_binaries: AtomicU64,
     kotlin_binaries: AtomicU64,
     wgsl_naga_validated: AtomicU64,
+    wgsl_executed: AtomicU64,
     st_validated: AtomicU64,
+    st_executed: AtomicU64,
 }
 
 static GLOBAL_TARGETS: GlobalTargetCounters = GlobalTargetCounters {
@@ -59,7 +56,9 @@ static GLOBAL_TARGETS: GlobalTargetCounters = GlobalTargetCounters {
     swift_binaries: AtomicU64::new(0),
     kotlin_binaries: AtomicU64::new(0),
     wgsl_naga_validated: AtomicU64::new(0),
+    wgsl_executed: AtomicU64::new(0),
     st_validated: AtomicU64::new(0),
+    st_executed: AtomicU64::new(0),
 };
 
 /// Record a real, verified target toolchain execution into the chosen `TelemetrySink`.
@@ -78,7 +77,9 @@ pub fn record_target_exec(kind: TargetCounter, count: u64, sink: TelemetrySink<'
                 TargetCounter::Swift => &t.swift_binaries,
                 TargetCounter::Kotlin => &t.kotlin_binaries,
                 TargetCounter::WgslNaga => &t.wgsl_naga_validated,
+                TargetCounter::WgslExec => &t.wgsl_executed,
                 TargetCounter::St => &t.st_validated,
+                TargetCounter::StExec => &t.st_executed,
             };
             slot.fetch_add(count, Ordering::Relaxed);
         }
@@ -91,7 +92,9 @@ pub fn record_target_exec(kind: TargetCounter, count: u64, sink: TelemetrySink<'
                 TargetCounter::Swift => &GLOBAL_TARGETS.swift_binaries,
                 TargetCounter::Kotlin => &GLOBAL_TARGETS.kotlin_binaries,
                 TargetCounter::WgslNaga => &GLOBAL_TARGETS.wgsl_naga_validated,
+                TargetCounter::WgslExec => &GLOBAL_TARGETS.wgsl_executed,
                 TargetCounter::St => &GLOBAL_TARGETS.st_validated,
+                TargetCounter::StExec => &GLOBAL_TARGETS.st_executed,
             };
             slot.fetch_add(count, Ordering::Relaxed);
         }
@@ -111,7 +114,9 @@ pub struct CounterValues {
     pub swift_binaries: u64,
     pub kotlin_binaries: u64,
     pub wgsl_naga_validated: u64,
+    pub wgsl_executed: u64,
     pub st_validated: u64,
+    pub st_executed: u64,
     pub hostile_inputs: u64,
     pub concurrency_ops: u64,
     pub sace_edits: u64,
@@ -159,7 +164,9 @@ pub struct Telemetry {
     pub swift_binaries: AtomicU64,
     pub kotlin_binaries: AtomicU64,
     pub wgsl_naga_validated: AtomicU64,
+    pub wgsl_executed: AtomicU64,
     pub st_validated: AtomicU64,
+    pub st_executed: AtomicU64,
     pub hostile_inputs: AtomicU64,
     pub concurrency_ops: AtomicU64,
     pub sace_edits: AtomicU64,
@@ -181,7 +188,9 @@ impl Telemetry {
             swift_binaries: GLOBAL_TARGETS.swift_binaries.load(Ordering::Relaxed),
             kotlin_binaries: GLOBAL_TARGETS.kotlin_binaries.load(Ordering::Relaxed),
             wgsl_naga_validated: GLOBAL_TARGETS.wgsl_naga_validated.load(Ordering::Relaxed),
+            wgsl_executed: GLOBAL_TARGETS.wgsl_executed.load(Ordering::Relaxed),
             st_validated: GLOBAL_TARGETS.st_validated.load(Ordering::Relaxed),
+            st_executed: GLOBAL_TARGETS.st_executed.load(Ordering::Relaxed),
         };
         Ok(Self {
             started: Instant::now(),
@@ -200,7 +209,9 @@ impl Telemetry {
             swift_binaries: AtomicU64::new(0),
             kotlin_binaries: AtomicU64::new(0),
             wgsl_naga_validated: AtomicU64::new(0),
+            wgsl_executed: AtomicU64::new(0),
             st_validated: AtomicU64::new(0),
+            st_executed: AtomicU64::new(0),
             hostile_inputs: AtomicU64::new(0),
             concurrency_ops: AtomicU64::new(0),
             sace_edits: AtomicU64::new(0),
@@ -235,7 +246,9 @@ impl Telemetry {
                 swift_binaries: GLOBAL_TARGETS.swift_binaries.load(Ordering::Relaxed),
                 kotlin_binaries: GLOBAL_TARGETS.kotlin_binaries.load(Ordering::Relaxed),
                 wgsl_naga_validated: GLOBAL_TARGETS.wgsl_naga_validated.load(Ordering::Relaxed),
+                wgsl_executed: GLOBAL_TARGETS.wgsl_executed.load(Ordering::Relaxed),
                 st_validated: GLOBAL_TARGETS.st_validated.load(Ordering::Relaxed),
+                st_executed: GLOBAL_TARGETS.st_executed.load(Ordering::Relaxed),
             }
         } else {
             TargetTotals::default()
@@ -253,7 +266,9 @@ impl Telemetry {
             swift_binaries: self.swift_binaries.load(Ordering::Relaxed) + g.swift_binaries.saturating_sub(b.swift_binaries),
             kotlin_binaries: self.kotlin_binaries.load(Ordering::Relaxed) + g.kotlin_binaries.saturating_sub(b.kotlin_binaries),
             wgsl_naga_validated: self.wgsl_naga_validated.load(Ordering::Relaxed) + g.wgsl_naga_validated.saturating_sub(b.wgsl_naga_validated),
+            wgsl_executed: self.wgsl_executed.load(Ordering::Relaxed) + g.wgsl_executed.saturating_sub(b.wgsl_executed),
             st_validated: self.st_validated.load(Ordering::Relaxed) + g.st_validated.saturating_sub(b.st_validated),
+            st_executed: self.st_executed.load(Ordering::Relaxed) + g.st_executed.saturating_sub(b.st_executed),
             hostile_inputs: self.hostile_inputs.load(Ordering::Relaxed),
             concurrency_ops: self.concurrency_ops.load(Ordering::Relaxed),
             sace_edits: self.sace_edits.load(Ordering::Relaxed),
@@ -349,7 +364,9 @@ fn compute_rates(prev: CounterValues, cur: CounterValues, dt_ms: u64) -> Counter
         swift_binaries: rate_of(cur.swift_binaries.saturating_sub(prev.swift_binaries), dt_ms),
         kotlin_binaries: rate_of(cur.kotlin_binaries.saturating_sub(prev.kotlin_binaries), dt_ms),
         wgsl_naga_validated: rate_of(cur.wgsl_naga_validated.saturating_sub(prev.wgsl_naga_validated), dt_ms),
+        wgsl_executed: rate_of(cur.wgsl_executed.saturating_sub(prev.wgsl_executed), dt_ms),
         st_validated: rate_of(cur.st_validated.saturating_sub(prev.st_validated), dt_ms),
+        st_executed: rate_of(cur.st_executed.saturating_sub(prev.st_executed), dt_ms),
         hostile_inputs: rate_of(cur.hostile_inputs.saturating_sub(prev.hostile_inputs), dt_ms),
         concurrency_ops: rate_of(cur.concurrency_ops.saturating_sub(prev.concurrency_ops), dt_ms),
         sace_edits: rate_of(cur.sace_edits.saturating_sub(prev.sace_edits), dt_ms),
@@ -371,7 +388,7 @@ fn format_scoreboard_line(
 ) -> String {
     let tag = if finished { "FINAL" } else { "LIVE " };
     format!(
-        "[{tag} {} rem {}] diff={} ({}/s) dec={} ({}/s) aot={} ({}/s) emit={} ({}/s) targets[c={} rs={} js={} wasm={} swift={} kt={} wgsl={} st={}] hostile={} ({}/s) conc={} ({}/s) sace={} ({}/s p50={}us p99={}us) bugs={}",
+        "[{tag} {} rem {}] diff={} ({}/s) dec={} ({}/s) aot={} ({}/s) emit={} ({}/s) targets[c={} rs={} js={} wasm={} swift={} kt={} wgsl={} wgsl_exec={} st={} st_exec={}] hostile={} ({}/s) conc={} ({}/s) sace={} ({}/s p50={}us p99={}us) bugs={}",
         fmt_mmss(elapsed_secs),
         fmt_mmss(remaining_secs),
         totals.diff_programs,
@@ -389,7 +406,9 @@ fn format_scoreboard_line(
         totals.swift_binaries,
         totals.kotlin_binaries,
         totals.wgsl_naga_validated,
+        totals.wgsl_executed,
         totals.st_validated,
+        totals.st_executed,
         totals.hostile_inputs,
         rates.hostile_inputs,
         totals.concurrency_ops,

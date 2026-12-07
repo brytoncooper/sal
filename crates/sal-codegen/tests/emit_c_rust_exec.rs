@@ -338,3 +338,53 @@ fn main() {
     run_c_cases("ast_reg", sal, c_main, &["ok"], &[]);
     run_rs_cases("ast_reg", sal, rs_main, &["ok"], &[]);
 }
+
+#[test]
+fn c11_choice_match_dead_branch_compiles_cleanly_under_gcc_werror() {
+    let sal = r#"
+record Rec0
+  a: Int
+  b: Int
+end
+choice C1
+  C1V0
+  C1V1(p0: Rec0)
+  C1V2(p0: Int, p1: Int)
+end
+function matchFreshChoice(x: Int, y: Int, sel: Int) returns Int
+  effects none
+do
+  let mut acc: Int = 0
+  match C1V1(p0: Rec0(a: x, b: y))
+    case C1V0
+      acc = acc + 1
+    case C1V1(r)
+      acc = acc + r.a + r.b
+    case C1V2(p0, p1)
+      acc = acc + p0 + p1
+  end
+  let mut v: C1 = C1V0
+  if sel == 1
+    v = C1V1(p0: Rec0(a: x, b: y))
+  else if sel != 0
+    v = C1V2(p0: x, p1: y)
+  end
+  match v
+    case C1V0
+      return acc + 10
+    case C1V1(r)
+      return acc + r.a * 2 + r.b
+    case C1V2(p0, p1)
+      return acc + p0 - p1
+  end
+end
+"#;
+    let c_main = r#"
+int main(void) {
+    if (matchFreshChoice(3, 5, 0) != 18) return 1;
+    if (matchFreshChoice(3, 5, 1) != 19) return 2;
+    if (matchFreshChoice(3, 5, 2) != 6) return 3;
+    return 0;
+}"#;
+    run_c_cases("gcc_maybe_uninit_choice", sal, c_main, &["ok"], &[]);
+}

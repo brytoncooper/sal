@@ -315,3 +315,5 @@ pub mod diff_ast;
 pub mod gen_ast;
 pub mod gen_ast_eval;
 pub mod gen_wgsl_ast;
+pub mod diff_heap_ast;
+pub mod gen_heap_ast;

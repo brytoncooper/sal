@@ -337,6 +337,9 @@ pub fn emit_c_preamble(out: &mut String, uses: &CUses) {
          #endif\n\
          #if defined(__clang__)\n\
          #pragma clang diagnostic ignored \"-Wself-assign\"\n\
+         #endif\n\
+         #if defined(__GNUC__) && !defined(__clang__)\n\
+         #pragma GCC diagnostic ignored \"-Wmaybe-uninitialized\"\n\
          #endif\n",
     );
     if c_needs_stdlib(uses) {

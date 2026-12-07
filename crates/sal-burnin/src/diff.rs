@@ -346,6 +346,7 @@ pub fn run_diff_step(
     run_float_and_decimal_step(rng, cfg, rt_cache, telemetry, bugs, iter_num);
     run_rich_and_negative_step(rng, cfg, rt_cache, telemetry, bugs, iter_num);
     crate::diff_ast::run_ast_diff_step(rng, cfg, rt_cache, telemetry, bugs, iter_num);
+    crate::diff_heap_ast::run_heap_ast_step(rng, cfg, telemetry, bugs, iter_num);
     if cfg.run_emit {
         run_emit_step(rng, telemetry, bugs, iter_num.is_multiple_of(8));
     }

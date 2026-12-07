@@ -113,7 +113,7 @@ fn lower_bytes_lit_call(
         } else {
             let data_name = format!("__sal_str_{}", cache.str_data.len());
             let data_id = jit_module
-                .declare_data(&data_name, Linkage::Local, false, false)
+                .declare_data(&data_name, Linkage::Preemptible, false, false)
                 .map_err(|e| JitError::Module(format!("declare data `{data_name}`: {e}")))?;
             let mut desc = DataDescription::new();
             desc.define(text.as_bytes().to_vec().into_boxed_slice());

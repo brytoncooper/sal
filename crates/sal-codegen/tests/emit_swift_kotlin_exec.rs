@@ -313,6 +313,11 @@ do
   let b: Decimal = 0.2
   return (a + b) == 0.3
 end
+function decToInt(d: Decimal) returns Int
+  effects none
+do
+  return d as Int
+end
 "#;
     let module = parse_module(sal).expect("parse kotlin module");
     check_module(&module).expect("check kotlin module");
@@ -339,9 +344,11 @@ end
         "val t: Inner = __sal_m0.target.deepCopy()",
         "val d: Long = __sal_m0.delta",
         "((salDecAdd(a, b)).compareTo(salDecLit(\"0.3\")) == 0)",
+        "salDecToSigned((d), Long.MIN_VALUE, 9223372036854775807L).toLong()",
     ] {
         assert!(kt.contains(needle), "Kotlin output missing `{needle}`:\n{kt}");
     }
+    assert!(!kt.contains("-9223372036854775808L"), "Kotlin emitted out-of-range Long min:\n{kt}");
 
     let bank = parse_module(include_str!("../../../examples/bank.sal")).expect("parse bank");
     let bank_kt = emit_module(&bank, EmitTarget::Kotlin).expect("emit bank kotlin");

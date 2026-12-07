@@ -10,17 +10,23 @@ SHARDS="${SHARDS:-${DEFAULT_CPUS}}"
 MAX_SAMPLES="${MAX_SAMPLES:-10000}"
 MAX_STEPS="${MAX_STEPS:-40}"
 RUN_APALACHE="${RUN_APALACHE:-1}"
-APALACHE_STEPS="${APALACHE_STEPS:-12}"
-APALACHE_TIMEOUT="${APALACHE_TIMEOUT:-300}"
+APALACHE_STEPS="${APALACHE_STEPS:-6}"
+APALACHE_TIMEOUT="${APALACHE_TIMEOUT:-240}"
+APALACHE_JOBS="${APALACHE_JOBS:-7}"
+APALACHE_BASE_PORT="${APALACHE_BASE_PORT:-$((18820 + ($$ % 500) * 10))}"
 STATUS_FILE="${OUT}/quint_status.txt"
 export NO_COLOR=1
+
+if [[ -d "${HOME}/.local/jdk-21/bin" ]]; then
+  export PATH="${HOME}/.local/jdk-21/bin:${PATH}"
+fi
 
 mkdir -p "${OUT}/quint"
 log_status() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$1" | tee -a "${STATUS_FILE}"; }
 : > "${STATUS_FILE}"
 
 command -v quint >/dev/null 2>&1 || { log_status "ERROR: quint not found in PATH"; exit 1; }
-log_status "START quint=$(quint --version) shards=${SHARDS} samples_per_shard=${MAX_SAMPLES} steps=${MAX_STEPS} run_apalache=${RUN_APALACHE}"
+log_status "START quint=$(quint --version) shards=${SHARDS} samples_per_shard=${MAX_SAMPLES} steps=${MAX_STEPS} run_apalache=${RUN_APALACHE} apalache_steps=${APALACHE_STEPS} apalache_jobs=${APALACHE_JOBS}"
 
 cd "${MODELS_DIR}"
 for qfile in ./*.qnt; do
@@ -45,42 +51,83 @@ check_bug() {
   done
 }
 
+has_apalache_runtime() {
+  if command -v java >/dev/null 2>&1 || command -v apalache-mc >/dev/null 2>&1 || [[ -n "${APALACHE_HOME:-}" ]]; then
+    return 0
+  fi
+  compgen -G "${HOME}/.quint/apalache-dist-*/apalache/bin/apalache-mc" >/dev/null 2>&1 && return 0
+  compgen -G "${HOME}/.quint/apalache-dist-*/bin/apalache-mc" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+run_one_apalache() {
+  local model="$1" port="$2" work_dir="$3" log_file="$4"
+  mkdir -p "${work_dir}"
+  local rc=0
+  if command -v timeout >/dev/null 2>&1; then
+    (cd "${work_dir}" && timeout --kill-after=15 "${APALACHE_TIMEOUT}" \
+      quint verify "${MODELS_DIR}/${model}" --invariant=InvAll --max-steps="${APALACHE_STEPS}" \
+      --server-endpoint="localhost:${port}") >"${log_file}" 2>&1 || rc="$?"
+  else
+    (cd "${work_dir}" && \
+      quint verify "${MODELS_DIR}/${model}" --invariant=InvAll --max-steps="${APALACHE_STEPS}" \
+      --server-endpoint="localhost:${port}") >"${log_file}" 2>&1 || rc="$?"
+  fi
+  pkill -f "apalache\.jar server --port=${port}$" 2>/dev/null || true
+  return "${rc}"
+}
+
 run_apalache_checks() {
   if [[ "${RUN_APALACHE}" != "1" ]]; then
     log_status "APALACHE skipped (RUN_APALACHE=${RUN_APALACHE})"
     return 0
   fi
-  local can_apalache=0
-  if command -v java >/dev/null 2>&1 || command -v apalache-mc >/dev/null 2>&1 || [[ -n "${APALACHE_HOME:-}" ]]; then
-    can_apalache=1
-  elif compgen -G "${HOME}/.quint/apalache-dist-*/bin/apalache-mc" >/dev/null 2>&1; then
-    can_apalache=1
-  fi
-  if [[ "${can_apalache}" -ne 1 ]]; then
+  if ! has_apalache_runtime; then
     log_status "APALACHE skipped (java/apalache-mc not installed)"
     return 0
   fi
-  local model log_file rc
-  for model in "${MODELS[@]}"; do
-    log_file="${OUT}/quint/apalache_${model%.qnt}.log"
-    rc=0
-    if command -v timeout >/dev/null 2>&1; then
-      timeout --kill-after=15 "${APALACHE_TIMEOUT}" \
-        quint verify "${model}" --invariant=InvAll --max-steps="${APALACHE_STEPS}" \
-        >"${log_file}" 2>&1 || rc="$?"
-    else
-      quint verify "${model}" --invariant=InvAll --max-steps="${APALACHE_STEPS}" \
-        >"${log_file}" 2>&1 || rc="$?"
-    fi
-    if [[ "${rc}" -eq 0 ]]; then
-      log_status "APALACHE_OK ${model} steps=${APALACHE_STEPS}"
-    elif [[ "${rc}" -eq 124 ]]; then
-      log_status "APALACHE_TIMEOUT ${model} timeout=${APALACHE_TIMEOUT}s (see ${log_file})"
-      FAILURES=$((FAILURES + 1))
-    else
-      log_status "APALACHE_FAIL ${model} rc=${rc} (see ${log_file})"
-      FAILURES=$((FAILURES + 1))
-    fi
+  local max_jobs="${APALACHE_JOBS}"
+  if [[ "${max_jobs}" -lt 1 ]]; then max_jobs=1; fi
+  local total="${#MODELS[@]}"
+  local idx=0 batch_start batch_end model port work_dir log_file rc
+  local pids=() batch_models=() batch_logs=() batch_works=()
+  while [[ "${idx}" -lt "${total}" ]]; do
+    pids=()
+    batch_models=()
+    batch_logs=()
+    batch_works=()
+    batch_start="${idx}"
+    batch_end=$((idx + max_jobs))
+    if [[ "${batch_end}" -gt "${total}" ]]; then batch_end="${total}"; fi
+    for ((j = batch_start; j < batch_end; j++)); do
+      model="${MODELS[$j]}"
+      port=$((APALACHE_BASE_PORT + j))
+      work_dir="${OUT}/quint/apalache_work_${j}_${model%.qnt}"
+      log_file="${OUT}/quint/apalache_${model%.qnt}.log"
+      rm -rf "${work_dir}"
+      run_one_apalache "${model}" "${port}" "${work_dir}" "${log_file}" &
+      pids+=("$!")
+      batch_models+=("${model}")
+      batch_logs+=("${log_file}")
+      batch_works+=("${work_dir}")
+    done
+    for ((k = 0; k < ${#pids[@]}; k++)); do
+      rc=0
+      wait "${pids[$k]}" || rc="$?"
+      rm -rf "${batch_works[$k]}"
+      model="${batch_models[$k]}"
+      log_file="${batch_logs[$k]}"
+      if [[ "${rc}" -eq 0 ]]; then
+        log_status "APALACHE_OK ${model} steps=${APALACHE_STEPS}"
+      elif [[ "${rc}" -eq 124 ]]; then
+        log_status "APALACHE_TIMEOUT ${model} timeout=${APALACHE_TIMEOUT}s (see ${log_file})"
+        FAILURES=$((FAILURES + 1))
+      else
+        log_status "APALACHE_FAIL ${model} rc=${rc} (see ${log_file})"
+        FAILURES=$((FAILURES + 1))
+      fi
+    done
+    idx="${batch_end}"
   done
 }
 

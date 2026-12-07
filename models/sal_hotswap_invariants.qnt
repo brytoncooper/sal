@@ -67,11 +67,13 @@ module sal_hotswap_invariants {
 
   val InvLinearMustConserved = {
     val activeMusts = store.activeCalls.keys().map(callId => store.activeCalls.get(callId).mustId)
+    val allMusts = store.liveMusts.union(store.spentMusts)
     and {
       store.liveMusts == activeMusts,
       activeMusts.size() == store.activeCalls.keys().size(),
       store.liveMusts.intersect(store.spentMusts) == Set(),
-      store.liveMusts.union(store.spentMusts) == 0.to(store.nextCallId - 1),
+      allMusts.size() == store.nextCallId,
+      allMusts.forall(id => 0 <= id and id < store.nextCallId),
     }
   }
 
