@@ -3,7 +3,7 @@
 
 use crate::diff::{DiffConfig, verify_leak_clean};
 use crate::diff_emit::{
-    EmitCheckKind, classify_emit_failure, verify_emitted_host_targets,
+    EmitCheckKind, verify_emitted_host_targets,
     verify_emitted_targets, verify_scalar_edit_emit_targets,
 };
 use crate::diff_exec::{
@@ -131,7 +131,7 @@ pub fn run_emit_step(rng: &mut Rng, telemetry: &Telemetry, bugs: &BugRegistry, r
             }
             Err((sig, detail)) => {
                 let _ = bugs.record_classified_bug("emit", &sig, &detail, scase.seed, &scase.source, |c| {
-                    classify_emit_failure(c, scase.expected, run_compilers, EmitCheckKind::AllTargets)
+                    crate::diff_wave1::classify_live_emit_failure(c, run_compilers, EmitCheckKind::AllTargets)
                 });
             }
         }
@@ -148,7 +148,7 @@ pub fn run_emit_step(rng: &mut Rng, telemetry: &Telemetry, bugs: &BugRegistry, r
             }
             Err((sig, detail)) => {
                 let _ = bugs.record_classified_bug("emit", &sig, &detail, hcase.seed, &hcase.source, |c| {
-                    classify_emit_failure(c, hcase.expected, run_compilers, EmitCheckKind::HostTargets)
+                    crate::diff_wave1::classify_live_emit_failure(c, run_compilers, EmitCheckKind::HostTargets)
                 });
             }
         }
@@ -165,7 +165,7 @@ pub fn run_emit_step(rng: &mut Rng, telemetry: &Telemetry, bugs: &BugRegistry, r
             }
             Err((sig, detail)) => {
                 let _ = bugs.record_classified_bug("emit", &sig, &detail, ecase.seed, &ecase.source, |c| {
-                    classify_emit_failure(c, ecase.expected, run_compilers, EmitCheckKind::ScalarEditTargets)
+                    crate::diff_wave1::classify_live_emit_failure(c, run_compilers, EmitCheckKind::ScalarEditTargets)
                 });
             }
         }

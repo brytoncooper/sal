@@ -166,9 +166,13 @@ end\n";
         "sal_u32_to_i32(u)",
         "sal_f32_to_i32(f)",
         "sal_f32_to_u32(f)",
+        "let bits: u32 = bitcast<u32>(x);",
+        "(bits & 0x7f800000u) == 0x7f800000u || x < -2147483648.0 || x >= 2147483648.0",
+        "(bits & 0x7f800000u) == 0x7f800000u || x <= -1.0 || x >= 4294967296.0",
     ] {
         assert!(wgsl.contains(needle), "missing `{needle}` in:\n{wgsl}");
     }
+    assert!(!wgsl.contains("x != x"), "WGSL must use bitcast<u32> NaN guard, not x != x:\n{wgsl}");
 }
 
 #[test]

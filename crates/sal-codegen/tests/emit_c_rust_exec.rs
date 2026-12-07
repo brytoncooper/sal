@@ -286,3 +286,55 @@ int main(void) {
         Err(EmitError::Unsupported { target: "c", construct: "cyclic type".to_string() })
     );
 }
+
+#[test]
+fn ast_fuzzer_regressions_match_variant_edit_record_and_self_cmp_in_c11_and_rust() {
+    let sal = r#"
+record Rec0
+  f0: Int
+end
+choice Ch0
+  C0V0
+  C0V1(p0: Int)
+end
+function reset(edit r: Rec0) returns Unit
+  effects none
+do
+  r = Rec0(f0: 42)
+end
+function runAll(x: Int) returns Int
+  effects none
+do
+  let mut r = Rec0(f0: x)
+  reset(edit r)
+  let mut acc: Int = r.f0
+  acc = acc
+  if x > x
+    acc = acc + 100
+  end
+  if x == x
+    acc = acc + 1
+  end
+  match C0V1(p0: 7)
+    case C0V0
+      acc = acc + 200
+    case C0V1(v)
+      acc = acc + v
+  end
+  return acc
+end
+"#;
+    let c_main = r#"
+int main(void) {
+    if (runAll(9) != 50) return 1;
+    if (runAll(0) != 50) return 2;
+    return 0;
+}"#;
+    let rs_main = r#"
+fn main() {
+    assert_eq!(runAll(9), 50);
+    assert_eq!(runAll(0), 50);
+}"#;
+    run_c_cases("ast_reg", sal, c_main, &["ok"], &[]);
+    run_rs_cases("ast_reg", sal, rs_main, &["ok"], &[]);
+}

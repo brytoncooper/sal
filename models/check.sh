@@ -60,4 +60,17 @@ quint run sal_compiler_scheduler.qnt --invariant=InvAll --max-samples=2000 --max
 run_bug sal_compiler_scheduler_stale_bug.qnt 0x22 InvNoStalePublishedArtifact
 run_bug sal_compiler_scheduler_cycle_bug.qnt 0x22 InvCycleSafeNoDeadlock
 run_bug sal_compiler_dupwork_bug.qnt 0x22 InvZeroDuplicateWorkOnCacheHit
-printf '\nAll 5 Quint models and 10 nondeterministic planted negative bugs verified.\n'
+
+printf '\n=== 6. Decimal128 Handle Frame Scoping Model ===\n'
+quint test sal_decimal_scope.qnt --seed=0x5a1
+quint run sal_decimal_scope.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_decimal_scope_bug.qnt 0x22 InvNoUseAfterFree InvEditParamPreserved
+
+printf '\n=== 7. WGSL GPU Compute Shader Model ===\n'
+quint test sal_gpu_shader.qnt --seed=0x5a1
+quint run sal_gpu_shader.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_gpu_shader_bug.qnt 0x22 InvNoOutOfBoundsAccess
+
+printf '\nAll 7 Quint models and 12 nondeterministic planted negative bugs verified.\n'

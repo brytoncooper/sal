@@ -18,6 +18,7 @@ pub struct SwiftFnCtx<'a> {
     pub ctx: &'a EmitContext,
     pub fn_ret: &'a TypeExpr,
     pub locals: BTreeMap<String, TypeExpr>,
+    pub tmp_seq: usize,
 }
 
 pub fn swift_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
@@ -228,7 +229,18 @@ pub fn emit_swift_stmt(
             let tgt_ty = swift_expr::infer_swift_type(target, fc.ctx, &fc.locals);
             let lhs = swift_expr::emit_swift_expr(target, None, fc.ctx, &fc.locals)?;
             let rhs = swift_expr::emit_swift_expr(value, tgt_ty.as_ref(), fc.ctx, &fc.locals)?;
-            let _ = writeln!(out, "{pad}{lhs} = {rhs}");
+            if lhs == rhs {
+                let lhs_root = lhs.split(['.', '[']).next().unwrap_or(lhs.as_str());
+                let mut tmp = format!("__sal_sa_{}", fc.tmp_seq);
+                fc.tmp_seq += 1;
+                while fc.locals.contains_key(&tmp) || tmp == lhs || tmp == lhs_root {
+                    tmp = format!("__sal_sa_{}", fc.tmp_seq);
+                    fc.tmp_seq += 1;
+                }
+                let _ = writeln!(out, "{pad}do {{ let {tmp} = {lhs}; {lhs} = {tmp} }}");
+            } else {
+                let _ = writeln!(out, "{pad}{lhs} = {rhs}");
+            }
         }
         Stmt::If { cond, then_body, else_body, .. } => {
             emit_swift_if(out, cond, then_body, else_body, indent, false, fc)?;
@@ -279,6 +291,7 @@ pub fn emit_swift_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<
         ctx,
         fn_ret: &f.sig.ret,
         locals: BTreeMap::new(),
+        tmp_seq: 0,
     };
     let mut params = Vec::with_capacity(f.sig.params.len());
     for p in &f.sig.params {
@@ -310,7 +323,10 @@ pub fn emit(module: &Module, ctx: &EmitContext) -> Result<String, EmitError> {
         });
     if uses_dec {
         out.push_str("import Foundation\n\n");
-        if has_fn {
+    }
+    if has_fn {
+        swift_rt::emit_swift_int_rt(&mut out);
+        if uses_dec {
             swift_rt::emit_swift_decimal_rt(&mut out);
         }
     }

@@ -9,12 +9,109 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetCounter {
+    C,
+    Rust,
+    Js,
+    Wasm,
+    Swift,
+    Kotlin,
+    WgslNaga,
+    St,
+}
+
+#[derive(Clone, Copy)]
+pub enum TelemetrySink<'a> {
+    Global,
+    Direct(&'a Telemetry),
+    None,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TargetTotals {
+    c_binaries: u64,
+    rust_binaries: u64,
+    js_runs: u64,
+    wasm_runs: u64,
+    swift_binaries: u64,
+    kotlin_binaries: u64,
+    wgsl_naga_validated: u64,
+    st_validated: u64,
+}
+
+struct GlobalTargetCounters {
+    c_binaries: AtomicU64,
+    rust_binaries: AtomicU64,
+    js_runs: AtomicU64,
+    wasm_runs: AtomicU64,
+    swift_binaries: AtomicU64,
+    kotlin_binaries: AtomicU64,
+    wgsl_naga_validated: AtomicU64,
+    st_validated: AtomicU64,
+}
+
+static GLOBAL_TARGETS: GlobalTargetCounters = GlobalTargetCounters {
+    c_binaries: AtomicU64::new(0),
+    rust_binaries: AtomicU64::new(0),
+    js_runs: AtomicU64::new(0),
+    wasm_runs: AtomicU64::new(0),
+    swift_binaries: AtomicU64::new(0),
+    kotlin_binaries: AtomicU64::new(0),
+    wgsl_naga_validated: AtomicU64::new(0),
+    st_validated: AtomicU64::new(0),
+};
+
+/// Record a real, verified target toolchain execution into the chosen `TelemetrySink`.
+pub fn record_target_exec(kind: TargetCounter, count: u64, sink: TelemetrySink<'_>) {
+    if count == 0 {
+        return;
+    }
+    match sink {
+        TelemetrySink::None => {}
+        TelemetrySink::Direct(t) => {
+            let slot = match kind {
+                TargetCounter::C => &t.c_binaries,
+                TargetCounter::Rust => &t.rust_binaries,
+                TargetCounter::Js => &t.js_runs,
+                TargetCounter::Wasm => &t.wasm_runs,
+                TargetCounter::Swift => &t.swift_binaries,
+                TargetCounter::Kotlin => &t.kotlin_binaries,
+                TargetCounter::WgslNaga => &t.wgsl_naga_validated,
+                TargetCounter::St => &t.st_validated,
+            };
+            slot.fetch_add(count, Ordering::Relaxed);
+        }
+        TelemetrySink::Global => {
+            let slot = match kind {
+                TargetCounter::C => &GLOBAL_TARGETS.c_binaries,
+                TargetCounter::Rust => &GLOBAL_TARGETS.rust_binaries,
+                TargetCounter::Js => &GLOBAL_TARGETS.js_runs,
+                TargetCounter::Wasm => &GLOBAL_TARGETS.wasm_runs,
+                TargetCounter::Swift => &GLOBAL_TARGETS.swift_binaries,
+                TargetCounter::Kotlin => &GLOBAL_TARGETS.kotlin_binaries,
+                TargetCounter::WgslNaga => &GLOBAL_TARGETS.wgsl_naga_validated,
+                TargetCounter::St => &GLOBAL_TARGETS.st_validated,
+            };
+            slot.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct CounterValues {
     pub diff_programs: u64,
     pub decimal_ops: u64,
     pub aot_binaries: u64,
     pub emit_checks: u64,
+    pub c_binaries: u64,
+    pub rust_binaries: u64,
+    pub js_runs: u64,
+    pub wasm_runs: u64,
+    pub swift_binaries: u64,
+    pub kotlin_binaries: u64,
+    pub wgsl_naga_validated: u64,
+    pub st_validated: u64,
     pub hostile_inputs: u64,
     pub concurrency_ops: u64,
     pub sace_edits: u64,
@@ -49,10 +146,20 @@ pub struct Telemetry {
     started: Instant,
     duration_secs: u64,
     out_dir: PathBuf,
+    include_global: bool,
+    global_base: TargetTotals,
     pub diff_programs: AtomicU64,
     pub decimal_ops: AtomicU64,
     pub aot_binaries: AtomicU64,
     pub emit_checks: AtomicU64,
+    pub c_binaries: AtomicU64,
+    pub rust_binaries: AtomicU64,
+    pub js_runs: AtomicU64,
+    pub wasm_runs: AtomicU64,
+    pub swift_binaries: AtomicU64,
+    pub kotlin_binaries: AtomicU64,
+    pub wgsl_naga_validated: AtomicU64,
+    pub st_validated: AtomicU64,
     pub hostile_inputs: AtomicU64,
     pub concurrency_ops: AtomicU64,
     pub sace_edits: AtomicU64,
@@ -66,14 +173,34 @@ impl Telemetry {
     pub fn new(duration_secs: u64, out_dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&out_dir)
             .map_err(|e| format!("create output dir `{}`: {e}", out_dir.display()))?;
+        let global_base = TargetTotals {
+            c_binaries: GLOBAL_TARGETS.c_binaries.load(Ordering::Relaxed),
+            rust_binaries: GLOBAL_TARGETS.rust_binaries.load(Ordering::Relaxed),
+            js_runs: GLOBAL_TARGETS.js_runs.load(Ordering::Relaxed),
+            wasm_runs: GLOBAL_TARGETS.wasm_runs.load(Ordering::Relaxed),
+            swift_binaries: GLOBAL_TARGETS.swift_binaries.load(Ordering::Relaxed),
+            kotlin_binaries: GLOBAL_TARGETS.kotlin_binaries.load(Ordering::Relaxed),
+            wgsl_naga_validated: GLOBAL_TARGETS.wgsl_naga_validated.load(Ordering::Relaxed),
+            st_validated: GLOBAL_TARGETS.st_validated.load(Ordering::Relaxed),
+        };
         Ok(Self {
             started: Instant::now(),
             duration_secs,
             out_dir,
+            include_global: true,
+            global_base,
             diff_programs: AtomicU64::new(0),
             decimal_ops: AtomicU64::new(0),
             aot_binaries: AtomicU64::new(0),
             emit_checks: AtomicU64::new(0),
+            c_binaries: AtomicU64::new(0),
+            rust_binaries: AtomicU64::new(0),
+            js_runs: AtomicU64::new(0),
+            wasm_runs: AtomicU64::new(0),
+            swift_binaries: AtomicU64::new(0),
+            kotlin_binaries: AtomicU64::new(0),
+            wgsl_naga_validated: AtomicU64::new(0),
+            st_validated: AtomicU64::new(0),
             hostile_inputs: AtomicU64::new(0),
             concurrency_ops: AtomicU64::new(0),
             sace_edits: AtomicU64::new(0),
@@ -84,6 +211,14 @@ impl Telemetry {
         })
     }
 
+    /// Create an isolated `Telemetry` instance that ignores process-wide counters (for unit tests).
+    pub fn new_isolated(duration_secs: u64, out_dir: PathBuf) -> Result<Self, String> {
+        let mut tel = Self::new(duration_secs, out_dir)?;
+        tel.include_global = false;
+        tel.global_base = TargetTotals::default();
+        Ok(tel)
+    }
+
     #[must_use]
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
@@ -91,11 +226,34 @@ impl Telemetry {
 
     #[must_use]
     pub fn snapshot(&self) -> CounterValues {
+        let g = if self.include_global {
+            TargetTotals {
+                c_binaries: GLOBAL_TARGETS.c_binaries.load(Ordering::Relaxed),
+                rust_binaries: GLOBAL_TARGETS.rust_binaries.load(Ordering::Relaxed),
+                js_runs: GLOBAL_TARGETS.js_runs.load(Ordering::Relaxed),
+                wasm_runs: GLOBAL_TARGETS.wasm_runs.load(Ordering::Relaxed),
+                swift_binaries: GLOBAL_TARGETS.swift_binaries.load(Ordering::Relaxed),
+                kotlin_binaries: GLOBAL_TARGETS.kotlin_binaries.load(Ordering::Relaxed),
+                wgsl_naga_validated: GLOBAL_TARGETS.wgsl_naga_validated.load(Ordering::Relaxed),
+                st_validated: GLOBAL_TARGETS.st_validated.load(Ordering::Relaxed),
+            }
+        } else {
+            TargetTotals::default()
+        };
+        let b = self.global_base;
         CounterValues {
             diff_programs: self.diff_programs.load(Ordering::Relaxed),
             decimal_ops: self.decimal_ops.load(Ordering::Relaxed),
             aot_binaries: self.aot_binaries.load(Ordering::Relaxed),
             emit_checks: self.emit_checks.load(Ordering::Relaxed),
+            c_binaries: self.c_binaries.load(Ordering::Relaxed) + g.c_binaries.saturating_sub(b.c_binaries),
+            rust_binaries: self.rust_binaries.load(Ordering::Relaxed) + g.rust_binaries.saturating_sub(b.rust_binaries),
+            js_runs: self.js_runs.load(Ordering::Relaxed) + g.js_runs.saturating_sub(b.js_runs),
+            wasm_runs: self.wasm_runs.load(Ordering::Relaxed) + g.wasm_runs.saturating_sub(b.wasm_runs),
+            swift_binaries: self.swift_binaries.load(Ordering::Relaxed) + g.swift_binaries.saturating_sub(b.swift_binaries),
+            kotlin_binaries: self.kotlin_binaries.load(Ordering::Relaxed) + g.kotlin_binaries.saturating_sub(b.kotlin_binaries),
+            wgsl_naga_validated: self.wgsl_naga_validated.load(Ordering::Relaxed) + g.wgsl_naga_validated.saturating_sub(b.wgsl_naga_validated),
+            st_validated: self.st_validated.load(Ordering::Relaxed) + g.st_validated.saturating_sub(b.st_validated),
             hostile_inputs: self.hostile_inputs.load(Ordering::Relaxed),
             concurrency_ops: self.concurrency_ops.load(Ordering::Relaxed),
             sace_edits: self.sace_edits.load(Ordering::Relaxed),
@@ -126,11 +284,7 @@ impl Telemetry {
 
     fn append_event_locked(&self, kind: &str, detail: &str) {
         let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let rec = EventRecord {
-            elapsed_ms,
-            kind,
-            detail,
-        };
+        let rec = EventRecord { elapsed_ms, kind, detail };
         let Ok(line) = serde_json::to_string(&rec) else {
             return;
         };
@@ -188,11 +342,16 @@ fn compute_rates(prev: CounterValues, cur: CounterValues, dt_ms: u64) -> Counter
         decimal_ops: rate_of(cur.decimal_ops.saturating_sub(prev.decimal_ops), dt_ms),
         aot_binaries: rate_of(cur.aot_binaries.saturating_sub(prev.aot_binaries), dt_ms),
         emit_checks: rate_of(cur.emit_checks.saturating_sub(prev.emit_checks), dt_ms),
+        c_binaries: rate_of(cur.c_binaries.saturating_sub(prev.c_binaries), dt_ms),
+        rust_binaries: rate_of(cur.rust_binaries.saturating_sub(prev.rust_binaries), dt_ms),
+        js_runs: rate_of(cur.js_runs.saturating_sub(prev.js_runs), dt_ms),
+        wasm_runs: rate_of(cur.wasm_runs.saturating_sub(prev.wasm_runs), dt_ms),
+        swift_binaries: rate_of(cur.swift_binaries.saturating_sub(prev.swift_binaries), dt_ms),
+        kotlin_binaries: rate_of(cur.kotlin_binaries.saturating_sub(prev.kotlin_binaries), dt_ms),
+        wgsl_naga_validated: rate_of(cur.wgsl_naga_validated.saturating_sub(prev.wgsl_naga_validated), dt_ms),
+        st_validated: rate_of(cur.st_validated.saturating_sub(prev.st_validated), dt_ms),
         hostile_inputs: rate_of(cur.hostile_inputs.saturating_sub(prev.hostile_inputs), dt_ms),
-        concurrency_ops: rate_of(
-            cur.concurrency_ops.saturating_sub(prev.concurrency_ops),
-            dt_ms,
-        ),
+        concurrency_ops: rate_of(cur.concurrency_ops.saturating_sub(prev.concurrency_ops), dt_ms),
         sace_edits: rate_of(cur.sace_edits.saturating_sub(prev.sace_edits), dt_ms),
         unique_bugs: cur.unique_bugs.saturating_sub(prev.unique_bugs),
     }
@@ -212,7 +371,7 @@ fn format_scoreboard_line(
 ) -> String {
     let tag = if finished { "FINAL" } else { "LIVE " };
     format!(
-        "[{tag} {} rem {}] diff={} ({}/s) dec={} ({}/s) aot={} ({}/s) emit={} ({}/s) hostile={} ({}/s) conc={} ({}/s) sace={} ({}/s p50={}us p99={}us) bugs={}",
+        "[{tag} {} rem {}] diff={} ({}/s) dec={} ({}/s) aot={} ({}/s) emit={} ({}/s) targets[c={} rs={} js={} wasm={} swift={} kt={} wgsl={} st={}] hostile={} ({}/s) conc={} ({}/s) sace={} ({}/s p50={}us p99={}us) bugs={}",
         fmt_mmss(elapsed_secs),
         fmt_mmss(remaining_secs),
         totals.diff_programs,
@@ -223,6 +382,14 @@ fn format_scoreboard_line(
         rates.aot_binaries,
         totals.emit_checks,
         rates.emit_checks,
+        totals.c_binaries,
+        totals.rust_binaries,
+        totals.js_runs,
+        totals.wasm_runs,
+        totals.swift_binaries,
+        totals.kotlin_binaries,
+        totals.wgsl_naga_validated,
+        totals.st_validated,
         totals.hostile_inputs,
         rates.hostile_inputs,
         totals.concurrency_ops,

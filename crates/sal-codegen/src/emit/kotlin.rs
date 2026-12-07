@@ -12,7 +12,7 @@ use sal_core::ast::{
     ChoiceDecl, Expr, FnDecl, Item, MatchArm, Module, ParamMode, Pattern, RecordDecl, Stmt,
     TypeExpr,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 pub const TARGET: &str = "kotlin";
@@ -21,6 +21,7 @@ pub struct KtFnCtx<'a> {
     pub ctx: &'a EmitContext,
     pub fn_ret: &'a TypeExpr,
     pub locals: BTreeMap<String, TypeExpr>,
+    pub edit_records: BTreeSet<String>,
     pub match_seq: usize,
 }
 
@@ -76,10 +77,12 @@ pub fn emit_kt_if(
         let _ = writeln!(out, "{pad}if ({c}) {{");
     }
     let saved = fc.locals.clone();
+    let saved_e = fc.edit_records.clone();
     for s in then_body {
         emit_kt_stmt(out, s, indent + 4, fc)?;
     }
     fc.locals = saved.clone();
+    fc.edit_records = saved_e.clone();
     if else_body.len() == 1
         && let Stmt::If { cond: ec, then_body: et, else_body: ee, .. } = &else_body[0]
     {
@@ -91,6 +94,7 @@ pub fn emit_kt_if(
             emit_kt_stmt(out, s, indent + 4, fc)?;
         }
         fc.locals = saved;
+        fc.edit_records = saved_e;
     }
     let _ = writeln!(out, "{pad}}}");
     Ok(())
@@ -112,6 +116,7 @@ pub fn emit_kt_match(
     let _ = writeln!(out, "{pad}when ({tmp}) {{");
     for arm in arms {
         let saved = fc.locals.clone();
+        let saved_e = fc.edit_records.clone();
         match &arm.pattern {
             Pattern::Wildcard => {
                 let _ = writeln!(out, "{pad}    else -> {{");
@@ -157,6 +162,7 @@ pub fn emit_kt_match(
                             };
                             let _ = writeln!(out, "{pad}        val {b}: {fty} = {rhs}");
                             fc.locals.insert(b.clone(), f.ty.clone());
+                            fc.edit_records.remove(b.as_str());
                         }
                     }
                 }
@@ -167,6 +173,7 @@ pub fn emit_kt_match(
         }
         let _ = writeln!(out, "{pad}    }}");
         fc.locals = saved;
+        fc.edit_records = saved_e;
     }
     let _ = writeln!(out, "{pad}}}");
     Ok(())
@@ -203,17 +210,24 @@ pub fn emit_kt_stmt(
                 let kty = kt_type(&var_ty, fc.ctx)?;
                 let _ = writeln!(out, "{pad}{kw} {name}: {kty} = {rhs}");
                 fc.locals.insert(name.clone(), var_ty);
+                fc.edit_records.remove(name.as_str());
             }
         }
         Stmt::Assign { target, value, .. } => {
             let tgt_ty = kotlin_expr::resolve_kt_expr_ty(target, fc.ctx, &fc.locals);
-            let lhs = kotlin_expr::emit_kt_expr(target, None, fc.ctx, &fc.locals)?;
             let raw = kotlin_expr::emit_kt_expr(value, tgt_ty.as_ref(), fc.ctx, &fc.locals)?;
-            let rhs = match tgt_ty.as_ref() {
-                Some(ty) => kotlin_call::kt_copy_if_record(value, ty, raw, fc.ctx),
-                None => raw,
-            };
-            let _ = writeln!(out, "{pad}{lhs} = {rhs}");
+            if let Expr::Var(v, _) = target
+                && fc.edit_records.contains(v.as_str())
+            {
+                let _ = writeln!(out, "{pad}{v}.assignFrom({raw})");
+            } else {
+                let lhs = kotlin_expr::emit_kt_expr(target, None, fc.ctx, &fc.locals)?;
+                let rhs = match tgt_ty.as_ref() {
+                    Some(ty) => kotlin_call::kt_copy_if_record(value, ty, raw, fc.ctx),
+                    None => raw,
+                };
+                let _ = writeln!(out, "{pad}{lhs} = {rhs}");
+            }
         }
         Stmt::If { cond, then_body, else_body, .. } => {
             emit_kt_if(out, cond, then_body, else_body, indent, false, fc)?;
@@ -222,10 +236,12 @@ pub fn emit_kt_stmt(
             let c = kotlin_expr::emit_kt_expr(cond, Some(&TypeExpr::named("Bool")), fc.ctx, &fc.locals)?;
             let _ = writeln!(out, "{pad}while ({c}) {{");
             let saved = fc.locals.clone();
+            let saved_e = fc.edit_records.clone();
             for s in body {
                 emit_kt_stmt(out, s, indent + 4, fc)?;
             }
             fc.locals = saved;
+            fc.edit_records = saved_e;
             let _ = writeln!(out, "{pad}}}");
         }
         Stmt::Match { scrutinee, arms, .. } => emit_kt_match(out, scrutinee, arms, indent, fc)?,
@@ -259,12 +275,16 @@ pub fn emit_kt_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(),
         ctx,
         fn_ret: &f.sig.ret,
         locals: BTreeMap::new(),
+        edit_records: BTreeSet::new(),
         match_seq: 0,
     };
     let mut params = Vec::with_capacity(f.sig.params.len());
     for p in &f.sig.params {
-        if p.mode == ParamMode::Edit && !ctx.is_record_type(&p.ty) {
-            return Err(unsupported(TARGET, format!("scalar `edit` parameter `{}`", p.name)));
+        if p.mode == ParamMode::Edit {
+            if !ctx.is_record_type(&p.ty) {
+                return Err(unsupported(TARGET, format!("scalar `edit` parameter `{}`", p.name)));
+            }
+            fc.edit_records.insert(p.name.clone());
         }
         let pt = kt_type(&p.ty, ctx)?;
         fc.locals.insert(p.name.clone(), p.ty.clone());
@@ -283,23 +303,33 @@ pub fn emit_kt_record(out: &mut String, r: &RecordDecl, ctx: &EmitContext) -> Re
     check_not_must(r, TARGET)?;
     let mut fields = Vec::with_capacity(r.fields.len());
     let mut nested = Vec::new();
+    let mut assigns = Vec::with_capacity(r.fields.len());
     for f in &r.fields {
         let ft = kt_type(&f.ty, ctx)?;
         fields.push(format!("    var {}: {ft}", f.name));
         if ctx.is_record_type(&f.ty) {
             nested.push(format!("{} = {}.deepCopy()", f.name, f.name));
+            assigns.push(format!("        this.{} = src.{}.deepCopy()", f.name, f.name));
+        } else {
+            assigns.push(format!("        this.{} = src.{}", f.name, f.name));
         }
     }
     if fields.is_empty() {
-        let _ = writeln!(out, "class {} {{\n    fun deepCopy(): {} = {}()\n}}\n", r.name, r.name, r.name);
+        let _ = writeln!(
+            out,
+            "class {} {{\n    fun deepCopy(): {} = {}()\n    fun assignFrom(src: {}) {{ if (src === this) return }}\n}}\n",
+            r.name, r.name, r.name, r.name
+        );
     } else {
         let _ = writeln!(
             out,
-            "data class {}(\n{}\n) {{\n    fun deepCopy(): {} = copy({})\n}}\n",
+            "data class {}(\n{}\n) {{\n    fun deepCopy(): {} = copy({})\n    fun assignFrom(src: {}) {{\n        if (src === this) return\n{}\n    }}\n}}\n",
             r.name,
             fields.join(",\n"),
             r.name,
-            nested.join(", ")
+            nested.join(", "),
+            r.name,
+            assigns.join("\n")
         );
     }
     Ok(())

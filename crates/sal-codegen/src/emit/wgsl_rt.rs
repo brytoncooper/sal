@@ -193,12 +193,14 @@ fn sal_u32_to_i32(a: u32) -> i32 {
 }\n\n",
             WgslHelper::F32ToI32 => "\
 fn sal_f32_to_i32(x: f32) -> i32 {
-    if (x != x || x < -2147483648.0 || x >= 2147483648.0) { sal_fault = 1u; return 0; }
+    let bits: u32 = bitcast<u32>(x);
+    if ((bits & 0x7f800000u) == 0x7f800000u || x < -2147483648.0 || x >= 2147483648.0) { sal_fault = 1u; return 0; }
     return i32(x);
 }\n\n",
             WgslHelper::F32ToU32 => "\
 fn sal_f32_to_u32(x: f32) -> u32 {
-    if (x != x || x <= -1.0 || x >= 4294967296.0) { sal_fault = 1u; return 0u; }
+    let bits: u32 = bitcast<u32>(x);
+    if ((bits & 0x7f800000u) == 0x7f800000u || x <= -1.0 || x >= 4294967296.0) { sal_fault = 1u; return 0u; }
     return u32(trunc(x));
 }\n\n",
         });

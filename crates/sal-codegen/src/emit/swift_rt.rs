@@ -55,6 +55,21 @@ pub fn swift_stmts_use_dec(stmts: &[Stmt], ctx: &EmitContext) -> bool {
     })
 }
 
+pub fn emit_swift_int_rt(out: &mut String) {
+    out.push_str(
+        "private func salDiv<T: FixedWidthInteger>(_ a: T, _ b: T) -> T {\n\
+         \x20   let r = a.dividedReportingOverflow(by: b)\n\
+         \x20   if r.overflow { preconditionFailure(\"SAL integer division overflow or division by zero\") }\n\
+         \x20   return r.partialValue\n\
+         }\n\
+         private func salRem<T: FixedWidthInteger>(_ a: T, _ b: T) -> T {\n\
+         \x20   let r = a.remainderReportingOverflow(dividingBy: b)\n\
+         \x20   if r.overflow { preconditionFailure(\"SAL integer remainder overflow or division by zero\") }\n\
+         \x20   return r.partialValue\n\
+         }\n\n",
+    );
+}
+
 pub fn emit_swift_decimal_rt(out: &mut String) {
     out.push_str(
         "private func salCheckDec(_ input: Decimal) -> Decimal {\n\

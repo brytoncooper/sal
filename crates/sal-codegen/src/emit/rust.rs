@@ -102,7 +102,11 @@ pub fn emit_rs_match(
     let scr_ty = rs_resolve_expr_ty(scrutinee, ctx, &st.locals)
         .ok_or_else(|| unsupported(TARGET, "match on unknown scrutinee type"))?;
     let scr_expr = emit_rs_expr(scrutinee, Some(&scr_ty), ctx, st, uses)?;
-    let _ = writeln!(out, "{pad}match {scr_expr} {{");
+    if scr_expr.contains('{') {
+        let _ = writeln!(out, "{pad}match ({scr_expr}) {{");
+    } else {
+        let _ = writeln!(out, "{pad}match {scr_expr} {{");
+    }
     for arm in arms {
         emit_rs_match_arm(out, arm, &scr_ty, indent + 4, ctx, st, uses)?;
     }
@@ -141,13 +145,16 @@ fn emit_rs_stmt(
         }
         Stmt::Assign { target, value, .. } => {
             let target_ty = rs_resolve_expr_ty(target, ctx, &st.locals);
-            let lhs = emit_rs_place(target, ctx, st, uses)?;
+            let lhs = match target {
+                Expr::Var(v, _) if st.ref_records.contains(v.as_str()) => format!("*{v}"),
+                _ => emit_rs_place(target, ctx, st, uses)?,
+            };
             let rhs = emit_rs_expr(value, target_ty.as_ref(), ctx, st, uses)?;
             let _ = writeln!(out, "{pad}{lhs} = {rhs};");
         }
         Stmt::If { cond, then_body, else_body, .. } => {
             let bt = TypeExpr::named("Bool");
-            let _ = writeln!(out, "{pad}if {} {{", emit_rs_expr(cond, Some(&bt), ctx, st, uses)?);
+            let _ = writeln!(out, "{pad}if ({}) {{", emit_rs_expr(cond, Some(&bt), ctx, st, uses)?);
             let saved_l = st.locals.clone();
             let saved_m = st.scalar_muts.clone();
             let saved_r = st.ref_records.clone();
@@ -170,7 +177,7 @@ fn emit_rs_stmt(
         }
         Stmt::While { cond, body, .. } => {
             let bt = TypeExpr::named("Bool");
-            let _ = writeln!(out, "{pad}while {} {{", emit_rs_expr(cond, Some(&bt), ctx, st, uses)?);
+            let _ = writeln!(out, "{pad}while ({}) {{", emit_rs_expr(cond, Some(&bt), ctx, st, uses)?);
             let saved_l = st.locals.clone();
             let saved_m = st.scalar_muts.clone();
             let saved_r = st.ref_records.clone();

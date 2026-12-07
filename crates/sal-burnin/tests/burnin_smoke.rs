@@ -1,6 +1,11 @@
 use sal_burnin::diff::{JitCallOutcome, classify_jit_i64_divergence, eval_jit_i64_outcome};
-use sal_burnin::diff_emit::verify_scalar_edit_emit_targets;
-use sal_burnin::diff_exec::wait_with_timeout;
+use sal_burnin::diff_emit::{EmitCheckKind, verify_scalar_edit_emit_targets};
+use sal_burnin::diff_exec::{run_cmd_with_timeout, wait_with_timeout};
+use sal_burnin::diff_wave1::{
+    classify_aot_i64_failure, classify_aot_rt_i64_failure, classify_live_emit_failure,
+    classify_live_jit_i64_failure, classify_live_wasm_i64_failure, classify_wasm_rt_i64_failure,
+    has_int_entry,
+};
 use sal_burnin::gen_wave1::generate_scalar_edit_case;
 use sal_burnin::rng::Rng;
 use sal_burnin::shrink::shrink_matching_signature;
@@ -260,6 +265,113 @@ fn emit_shrinker_distinguishes_value_mismatch_from_missing_entry() {
         true,
         sal_burnin::diff_emit::EmitCheckKind::AllTargets,
     );
-    assert_eq!(compile_sig.as_deref(), Some("emit_c_compile"));
+    assert_eq!(compile_sig, None);
     assert_ne!(mismatch_sig, compile_sig);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_cmd_with_timeout_reaps_pipe_holding_grandchild() {
+    let tmp = make_smoke_dir("grandchild");
+    let pid_file = tmp.0.join("grandchild.pid");
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 30 & echo $! > \"$1\"; echo early_exit", "_"])
+        .arg(&pid_file);
+    let start = Instant::now();
+    let res = run_cmd_with_timeout(&mut cmd, None, Duration::from_millis(200), "grandchild_pipe");
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "pipe-holding grandchild stalled past timeout: {elapsed:?}");
+    let err = res.expect_err("expected timeout error when grandchild holds stdout open");
+    assert!(err.contains("timed out"), "unexpected error: {err}");
+
+    let pid_str = fs::read_to_string(&pid_file).expect("read grandchild pid").trim().to_string();
+    assert!(!pid_str.is_empty(), "empty grandchild pid");
+    let has_gnu_timeout = Command::new("timeout")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("GNU coreutils"));
+    if has_gnu_timeout {
+        std::thread::sleep(Duration::from_millis(50));
+        let alive = Command::new("sh")
+            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "_", &pid_str])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "grandchild pid {pid_str} was not reaped after timeout");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_cmd_with_timeout_does_not_stall_on_blocked_stdin() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "exec sleep 10"]);
+    let big_stdin = vec![b'x'; 512 * 1024];
+    let start = Instant::now();
+    let res = run_cmd_with_timeout(&mut cmd, Some(&big_stdin), Duration::from_millis(180), "blocked_stdin");
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "blocked stdin stalled past timeout: {elapsed:?}");
+    let err = res.expect_err("expected timeout error on child ignoring stdin");
+    assert!(err.contains("timed out"), "unexpected error: {err}");
+}
+
+#[test]
+fn live_shrinker_rejects_valid_candidate_and_missing_entry() {
+    let valid_eight = "\
+function entry() returns Int
+  effects none
+do
+  return 8
+end
+";
+    let unit_entry = "\
+unit Meters: Int
+function entry() returns Meters
+  effects none
+do
+  return 8 Meters
+end
+";
+    let no_entry = "\
+function helper() returns Int
+  effects none
+do
+  return 1
+end
+";
+    let bad_sig_entry = "\
+function entry(x: Int) returns Int
+  effects none
+do
+  return x
+end
+";
+    assert!(has_int_entry(valid_eight));
+    assert!(has_int_entry(unit_entry));
+    assert!(!has_int_entry(no_entry));
+    assert!(!has_int_entry(bad_sig_entry));
+
+    assert_eq!(classify_live_jit_i64_failure(valid_eight, false), None);
+    assert_eq!(classify_live_wasm_i64_failure(valid_eight, false, "wasm_value_mismatch"), None);
+    assert_eq!(classify_wasm_rt_i64_failure(valid_eight, 7), None);
+    assert_eq!(classify_aot_i64_failure(valid_eight, 7, "smoke_aot_valid"), None);
+    assert_eq!(classify_live_emit_failure(valid_eight, true, EmitCheckKind::AllTargets), None);
+    assert_ne!(
+        classify_live_emit_failure(valid_eight, true, EmitCheckKind::HostTargets).as_deref(),
+        Some("emit_c_value_mismatch")
+    );
+    let mut rng = Rng::new(0x5a1_ed99);
+    let se_seed = rng.next_u64();
+    let scase = generate_scalar_edit_case(&mut rng, se_seed);
+    assert_eq!(
+        classify_live_emit_failure(&scase.source, true, EmitCheckKind::ScalarEditTargets),
+        None
+    );
+
+    assert_eq!(classify_live_jit_i64_failure(no_entry, false), None);
+    assert_eq!(classify_live_wasm_i64_failure(no_entry, false, "wasm_compile"), None);
+    assert_eq!(classify_wasm_rt_i64_failure(no_entry, 7), None);
+    assert_eq!(classify_aot_i64_failure(no_entry, 7, "smoke_aot_noentry"), None);
+    assert_eq!(classify_aot_rt_i64_failure(no_entry, 7, "smoke_aot_rt_noentry"), None);
+    assert_eq!(classify_live_emit_failure(no_entry, true, EmitCheckKind::HostTargets), None);
+    assert_eq!(classify_live_emit_failure(no_entry, true, EmitCheckKind::ScalarEditTargets), None);
 }

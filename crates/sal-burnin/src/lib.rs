@@ -310,3 +310,8 @@ pub fn run_cli() -> ExitCode {
         }
     }
 }
+
+pub mod diff_ast;
+pub mod gen_ast;
+pub mod gen_ast_eval;
+pub mod gen_wgsl_ast;

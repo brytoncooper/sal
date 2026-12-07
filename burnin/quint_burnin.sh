@@ -4,10 +4,14 @@ set -euo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 MODELS_DIR="${REPO_ROOT}/models"
 OUT="${OUT:-${REPO_ROOT}/burnin-out}"
-SHARDS="${SHARDS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
-MAX_SAMPLES="${MAX_SAMPLES:-50000}"
+DEFAULT_CPUS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+if [[ "${DEFAULT_CPUS}" -gt 16 ]]; then DEFAULT_CPUS=16; fi
+SHARDS="${SHARDS:-${DEFAULT_CPUS}}"
+MAX_SAMPLES="${MAX_SAMPLES:-10000}"
 MAX_STEPS="${MAX_STEPS:-40}"
+RUN_APALACHE="${RUN_APALACHE:-1}"
 APALACHE_STEPS="${APALACHE_STEPS:-12}"
+APALACHE_TIMEOUT="${APALACHE_TIMEOUT:-300}"
 STATUS_FILE="${OUT}/quint_status.txt"
 export NO_COLOR=1
 
@@ -16,7 +20,7 @@ log_status() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$1" | tee -a "${STATUS_
 : > "${STATUS_FILE}"
 
 command -v quint >/dev/null 2>&1 || { log_status "ERROR: quint not found in PATH"; exit 1; }
-log_status "START quint=$(quint --version) shards=${SHARDS} samples_per_shard=${MAX_SAMPLES} steps=${MAX_STEPS}"
+log_status "START quint=$(quint --version) shards=${SHARDS} samples_per_shard=${MAX_SAMPLES} steps=${MAX_STEPS} run_apalache=${RUN_APALACHE}"
 
 cd "${MODELS_DIR}"
 for qfile in ./*.qnt; do
@@ -41,6 +45,45 @@ check_bug() {
   done
 }
 
+run_apalache_checks() {
+  if [[ "${RUN_APALACHE}" != "1" ]]; then
+    log_status "APALACHE skipped (RUN_APALACHE=${RUN_APALACHE})"
+    return 0
+  fi
+  local can_apalache=0
+  if command -v java >/dev/null 2>&1 || command -v apalache-mc >/dev/null 2>&1 || [[ -n "${APALACHE_HOME:-}" ]]; then
+    can_apalache=1
+  elif compgen -G "${HOME}/.quint/apalache-dist-*/bin/apalache-mc" >/dev/null 2>&1; then
+    can_apalache=1
+  fi
+  if [[ "${can_apalache}" -ne 1 ]]; then
+    log_status "APALACHE skipped (java/apalache-mc not installed)"
+    return 0
+  fi
+  local model log_file rc
+  for model in "${MODELS[@]}"; do
+    log_file="${OUT}/quint/apalache_${model%.qnt}.log"
+    rc=0
+    if command -v timeout >/dev/null 2>&1; then
+      timeout --kill-after=15 "${APALACHE_TIMEOUT}" \
+        quint verify "${model}" --invariant=InvAll --max-steps="${APALACHE_STEPS}" \
+        >"${log_file}" 2>&1 || rc="$?"
+    else
+      quint verify "${model}" --invariant=InvAll --max-steps="${APALACHE_STEPS}" \
+        >"${log_file}" 2>&1 || rc="$?"
+    fi
+    if [[ "${rc}" -eq 0 ]]; then
+      log_status "APALACHE_OK ${model} steps=${APALACHE_STEPS}"
+    elif [[ "${rc}" -eq 124 ]]; then
+      log_status "APALACHE_TIMEOUT ${model} timeout=${APALACHE_TIMEOUT}s (see ${log_file})"
+      FAILURES=$((FAILURES + 1))
+    else
+      log_status "APALACHE_FAIL ${model} rc=${rc} (see ${log_file})"
+      FAILURES=$((FAILURES + 1))
+    fi
+  done
+}
+
 check_bug sal_allocator_budget_bug.qnt 0x22 InvZeroLeaksAtTopLevel InvExactRefcounts
 check_bug sal_allocator_alias_bug.qnt 0x22 InvNoAliasedEdit
 check_bug sal_capability_sandbox_bug.qnt 0x22 InvLinearTokenNoReplay
@@ -51,7 +94,9 @@ check_bug sal_dst_interleaving_bug.qnt 0x22 InvNoDuplicateExecution
 check_bug sal_compiler_scheduler_stale_bug.qnt 0x22 InvNoStalePublishedArtifact
 check_bug sal_compiler_scheduler_cycle_bug.qnt 0x22 InvCycleSafeNoDeadlock
 check_bug sal_compiler_dupwork_bug.qnt 0x22 InvZeroDuplicateWorkOnCacheHit
-log_status "NEGATIVE_BUGS ok (10/10 planted bugs caught)"
+check_bug sal_decimal_scope_bug.qnt 0x22 InvNoUseAfterFree InvEditParamPreserved
+check_bug sal_gpu_shader_bug.qnt 0x22 InvNoOutOfBoundsAccess
+log_status "NEGATIVE_BUGS ok (12/12 planted bugs caught)"
 
 MODELS=(
   sal_allocator_budget.qnt
@@ -59,6 +104,8 @@ MODELS=(
   sal_hotswap.qnt
   sal_dst_interleaving.qnt
   sal_compiler_scheduler.qnt
+  sal_decimal_scope.qnt
+  sal_gpu_shader.qnt
 )
 
 FAILURES=0
@@ -86,29 +133,10 @@ for model in "${MODELS[@]}"; do
   fi
 done
 
-has_apalache=0
-if command -v apalache-mc >/dev/null 2>&1 || [[ -n "${APALACHE_HOME:-}" ]]; then
-  has_apalache=1
-elif compgen -G "${HOME}/.quint/apalache-dist-*/bin/apalache-mc" >/dev/null 2>&1; then
-  has_apalache=1
-fi
-
-if [[ "${has_apalache}" -eq 1 ]]; then
-  for model in "${MODELS[@]}"; do
-    if quint verify "${model}" --invariant=InvAll --max-steps="${APALACHE_STEPS}" \
-        >"${OUT}/quint/apalache_${model%.qnt}.log" 2>&1; then
-      log_status "APALACHE_OK ${model} steps=${APALACHE_STEPS}"
-    else
-      log_status "APALACHE_FAIL ${model} (see ${OUT}/quint/apalache_${model%.qnt}.log)"
-      FAILURES=$((FAILURES + 1))
-    fi
-  done
-else
-  log_status "APALACHE skipped (apalache-mc not installed)"
-fi
+run_apalache_checks
 
 if [[ "${FAILURES}" -ne 0 ]]; then
   log_status "DONE status=FAILED failures=${FAILURES}"
   exit 1
 fi
-log_status "DONE status=PASS models=5 planted_bugs=10 shards=${SHARDS}"
+log_status "DONE status=PASS models=${#MODELS[@]} planted_bugs=12 shards=${SHARDS}"

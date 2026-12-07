@@ -283,6 +283,17 @@ pub fn emit_swift_binary(
             _ => {}
         }
     }
+    if matches!(op, BinOp::Div | BinOp::Rem)
+        && !op_ty.as_ref().is_some_and(|t| {
+            matches!(
+                ctx.resolve_base(t),
+                TypeExpr::Named(n) if matches!(n.as_str(), "Float" | "Float32" | "Float64")
+            )
+        })
+    {
+        let helper = if op == BinOp::Div { "salDiv" } else { "salRem" };
+        return Ok(format!("{helper}({l}, {r})"));
+    }
     let tok = match op {
         BinOp::Add => "+",
         BinOp::Sub => "-",

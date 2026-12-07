@@ -6,59 +6,168 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn run_tool_capture(tool: &OsStr, args: &[&OsStr]) -> Result<Vec<u8>, AotError> {
+static HAS_GNU_TIMEOUT: OnceLock<bool> = OnceLock::new();
+
+fn has_gnu_timeout() -> bool {
+    *HAS_GNU_TIMEOUT.get_or_init(|| {
+        cfg!(unix)
+            && Command::new("timeout")
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .is_ok_and(|o| {
+                    o.status.success()
+                        && String::from_utf8_lossy(&o.stdout).contains("GNU coreutils")
+                })
+    })
+}
+
+fn reap_process_group(pgid: u32) {
+    if cfg!(unix) && pgid > 1 {
+        let _ = Command::new("sh")
+            .args([
+                "-c",
+                "reap() { for c in $(pgrep -P \"$1\" 2>/dev/null); do reap \"$c\"; done; kill -KILL \"$1\" 2>/dev/null || true; }; reap \"$1\"; kill -KILL -\"$1\" 2>/dev/null || true",
+                "_",
+                &pgid.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+fn drain_pipe(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Result<Vec<u8>, ()> {
+    match rx.try_recv() {
+        Ok(buf) => return Ok(buf),
+        Err(mpsc::TryRecvError::Disconnected) => return Ok(Vec::new()),
+        Err(mpsc::TryRecvError::Empty) => {}
+    }
+    let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(());
+    };
+    match rx.recv_timeout(wait) {
+        Ok(buf) => Ok(buf),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(()),
+    }
+}
+
+fn run_tool_capture_with_timeout(
+    tool: &OsStr,
+    args: &[&OsStr],
+    timeout: Duration,
+) -> Result<Vec<u8>, AotError> {
     let tool_name = tool.to_string_lossy().into_owned();
-    let mut child = Command::new(tool)
-        .args(args)
+    let use_timeout = has_gnu_timeout();
+    let mut cmd = if use_timeout {
+        let mut c = Command::new("timeout");
+        c.arg("--kill-after=1")
+            .arg("--")
+            .arg(format!("{:.3}s", timeout.as_secs_f64().max(0.001)))
+            .arg(tool)
+            .args(args);
+        c
+    } else {
+        let mut c = Command::new(tool);
+        c.args(args);
+        c
+    };
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| AotError::Io(format!("failed to spawn `{tool_name}`: {e}")))?;
-    let out_pipe = child.stdout.take();
-    let err_pipe = child.stderr.take();
-    let out_t = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = out_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_t = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = err_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let deadline = Instant::now() + TOOL_TIMEOUT;
+    let pgid = child.id();
+    let out_rx = spawn_pipe_reader(child.stdout.take());
+    let err_rx = spawn_pipe_reader(child.stderr.take());
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if Instant::now() >= deadline => {
+                reap_process_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(AotError::ToolFailed {
                     tool: tool_name,
-                    status: format!("timed out after {}s", TOOL_TIMEOUT.as_secs()),
+                    status: format!("timed out after {}ms", timeout.as_millis()),
                     stderr: String::new(),
                 });
             }
             Ok(None) => thread::sleep(Duration::from_millis(5)),
             Err(e) => {
+                reap_process_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(AotError::Io(format!("wait on `{tool_name}` failed: {e}")));
             }
         }
     };
-    let _ = out_t.join();
-    let stderr = err_t.join().unwrap_or_default();
+    if use_timeout
+        && (status.code() == Some(124)
+            || (status.code() == Some(137) && Instant::now() >= deadline))
+    {
+        reap_process_group(pgid);
+        return Err(AotError::ToolFailed {
+            tool: tool_name,
+            status: format!("timed out after {}ms", timeout.as_millis()),
+            stderr: String::new(),
+        });
+    }
+    if drain_pipe(&out_rx, deadline).is_err() {
+        reap_process_group(pgid);
+        return Err(AotError::ToolFailed {
+            tool: tool_name,
+            status: format!(
+                "timed out after {}ms waiting for stdout EOF",
+                timeout.as_millis()
+            ),
+            stderr: String::new(),
+        });
+    }
+    let Ok(stderr) = drain_pipe(&err_rx, deadline) else {
+        reap_process_group(pgid);
+        return Err(AotError::ToolFailed {
+            tool: tool_name,
+            status: format!(
+                "timed out after {}ms waiting for stderr EOF",
+                timeout.as_millis()
+            ),
+            stderr: String::new(),
+        });
+    };
+    if use_timeout
+        && matches!(status.code(), Some(126 | 127))
+        && stderr.starts_with(b"timeout: failed to run command")
+    {
+        return Err(AotError::Io(format!(
+            "failed to spawn `{tool_name}`: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )));
+    }
     if !status.success() {
         return Err(AotError::ToolFailed {
             tool: tool_name,
@@ -67,6 +176,10 @@ pub fn run_tool_capture(tool: &OsStr, args: &[&OsStr]) -> Result<Vec<u8>, AotErr
         });
     }
     Ok(stderr)
+}
+
+pub fn run_tool_capture(tool: &OsStr, args: &[&OsStr]) -> Result<Vec<u8>, AotError> {
+    run_tool_capture_with_timeout(tool, args, TOOL_TIMEOUT)
 }
 
 fn find_sal_codegen_rlib() -> Result<(PathBuf, PathBuf), AotError> {
@@ -187,4 +300,92 @@ pub extern \"C\" fn __sal_rt_link_anchor() -> usize {\n\
     let _ = fs::remove_file(&anchor_rs);
     let stderr = res?;
     Ok(parse_native_static_libs(&stderr))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn pid_is_alive(pid: &str) -> bool {
+        Command::new("sh")
+            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "_", pid])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn run_tool_capture_times_out_on_pipe_holding_grandchild_and_reaps() -> Result<(), String> {
+        let pid_file = std::env::temp_dir().join(format!(
+            "sal_link_grandchild_{}.pid",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&pid_file);
+        let start = Instant::now();
+        let res = run_tool_capture_with_timeout(
+            OsStr::new("sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new("sleep 30 & echo $! > \"$1\"; echo done"),
+                OsStr::new("_"),
+                pid_file.as_os_str(),
+            ],
+            Duration::from_millis(180),
+        );
+        let elapsed = start.elapsed();
+        let pid_str = fs::read_to_string(&pid_file)
+            .map_err(|e| format!("read pid file: {e}"))?
+            .trim()
+            .to_string();
+        let _ = fs::remove_file(&pid_file);
+        assert!(elapsed < Duration::from_secs(2), "exceeded deadline: {elapsed:?}");
+        match res {
+            Err(AotError::ToolFailed { status, .. }) => {
+                assert!(status.contains("timed out"), "expected timeout, got {status}");
+            }
+            other => return Err(format!("expected ToolFailed timeout, got {other:?}")),
+        }
+        if has_gnu_timeout() {
+            thread::sleep(Duration::from_millis(50));
+            assert!(!pid_is_alive(&pid_str), "grandchild {pid_str} still alive");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn run_tool_capture_reaps_descendants_on_timeout() -> Result<(), String> {
+        let pid_file = std::env::temp_dir().join(format!(
+            "sal_link_descendant_{}.pid",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&pid_file);
+        let start = Instant::now();
+        let res = run_tool_capture_with_timeout(
+            OsStr::new("sh"),
+            &[
+                OsStr::new("-c"),
+                OsStr::new("sleep 30 & echo $! > \"$1\"; wait"),
+                OsStr::new("_"),
+                pid_file.as_os_str(),
+            ],
+            Duration::from_millis(180),
+        );
+        let elapsed = start.elapsed();
+        let pid_str = fs::read_to_string(&pid_file)
+            .map_err(|e| format!("read pid file: {e}"))?
+            .trim()
+            .to_string();
+        let _ = fs::remove_file(&pid_file);
+        assert!(elapsed < Duration::from_secs(2), "exceeded deadline: {elapsed:?}");
+        match res {
+            Err(AotError::ToolFailed { status, .. }) => {
+                assert!(status.contains("timed out"), "expected timeout, got {status}");
+            }
+            other => return Err(format!("expected ToolFailed timeout, got {other:?}")),
+        }
+        if has_gnu_timeout() {
+            thread::sleep(Duration::from_millis(50));
+            assert!(!pid_is_alive(&pid_str), "descendant {pid_str} still alive");
+        }
+        Ok(())
+    }
 }

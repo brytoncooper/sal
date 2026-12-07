@@ -2,8 +2,8 @@
 //! scalar `edit` parity across Ref/JIT/WASM/AOT/C11/Rust/Swift, and WGSL GPU checks.
 
 use crate::diff::{
-    DiffConfig, JitCallOutcome, classify_jit_i64_divergence, classify_jit_outcome,
-    classify_wasm_i64_divergence, classify_wasm_outcome, map_jit_result, verify_leak_clean,
+    DiffConfig, JitCallOutcome, classify_jit_outcome, classify_wasm_outcome, map_jit_result,
+    verify_leak_clean,
 };
 use crate::diff_emit::{
     EmitCheckKind, classify_emit_failure, verify_scalar_edit_emit_targets,
@@ -24,59 +24,160 @@ use crate::telemetry::Telemetry;
 use sal_codegen::runtime::sal_rt_dec_mark;
 use sal_codegen::wasm::run_wasm_with_runtime;
 use sal_codegen::{
-    EmitError, EmitTarget, compile_module_native, compile_module_object, compile_module_wasm,
-    emit_module,
+    EmitError, EmitTarget, WasmError, compile_module_native, compile_module_object,
+    compile_module_wasm, emit_module,
 };
+use sal_core::ast::{Item, Module, TypeExpr};
 use sal_core::{check_module, parse_module};
 use std::sync::atomic::Ordering;
 
-pub fn classify_aot_i64_failure(src: &str, expected: i64, tag: &str) -> Option<String> {
-    let m = parse_module(src).ok()?;
-    check_module(&m).ok()?;
-    let Ok(art) = compile_module_object(&m) else { return Some("aot_compile_fail".to_string()) };
-    verify_aot_i64_binary(&art.object_bytes, expected, tag).err().map(|e| e.sig.to_string())
+fn is_int_type(m: &Module, ty: &TypeExpr) -> bool {
+    let mut cur = ty;
+    for _ in 0..8 {
+        match cur {
+            TypeExpr::Named(n) if n == "Int" => return true,
+            TypeExpr::Named(n) => {
+                let Some(next) = m.items.iter().find_map(|it| match it {
+                    Item::Unit(u) if u.name == *n => Some(&u.base),
+                    _ => None,
+                }) else { return false };
+                cur = next;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
-pub fn classify_aot_rt_i64_failure(src: &str, expected: i64, tag: &str) -> Option<String> {
+fn parse_checked_int_entry(src: &str) -> Option<Module> {
     let m = parse_module(src).ok()?;
     check_module(&m).ok()?;
-    let Ok(art) = compile_module_object(&m) else { return Some("aot_compile_fail".to_string()) };
-    let mut cache = AotRtCache::new();
-    verify_aot_i64_with_rt_binary(&art.object_bytes, expected, &mut cache, tag).err().map(|e| e.sig.to_string())
+    let ok = m.items.iter().any(|it| {
+        matches!(it, Item::Fn(f) if f.sig.name == "entry" && f.sig.params.is_empty() && is_int_type(&m, &f.sig.ret))
+    });
+    ok.then_some(m)
 }
 
-pub fn classify_decimal_jit_failure(src: &str, exp_m: i64, exp_s: i64, exp_lt: i64) -> Option<String> {
-    let m = parse_module(src).ok()?;
-    check_module(&m).ok()?;
+#[must_use]
+pub fn has_int_entry(src: &str) -> bool {
+    parse_checked_int_entry(src).is_some()
+}
+
+fn eval_live_jit_i64(m: &Module) -> Option<i64> {
+    compile_module_native(m).ok()?.call_i64("entry", &[]).ok()
+}
+
+#[must_use]
+pub fn classify_live_jit_i64_failure(src: &str, use_wasm_rt: bool) -> Option<String> {
+    let m = parse_checked_int_entry(src)?;
+    let Ok(jit) = compile_module_native(&m) else { return Some("jit_compile_fail".to_string()) };
+    let outcome = map_jit_result(jit.call_i64("entry", &[]));
+    match outcome {
+        JitCallOutcome::FunctionNotFound => return Some("jit_function_not_found".to_string()),
+        JitCallOutcome::OtherJitError => return Some("jit_call_error".to_string()),
+        JitCallOutcome::Value(_) | JitCallOutcome::RuntimeTrap => {}
+    }
+    if !node_available() { return None; }
+    let wasm = compile_module_wasm(&m).ok()?;
+    let wasm_oracle = if use_wasm_rt {
+        match run_wasm_with_runtime(&wasm.bytes, "entry", &[]) {
+            Ok(v) => Some(v),
+            Err(WasmError::Trap { .. }) => None,
+            Err(_) => return None,
+        }
+    } else {
+        *run_wasm_i64_batch(&[("c", "entry", wasm.bytes.as_slice())]).ok()?.get("c")?
+    };
+    classify_jit_outcome(outcome, wasm_oracle).map(ToString::to_string)
+}
+
+#[must_use]
+pub fn classify_live_wasm_i64_failure(src: &str, use_wasm_rt: bool, expected_sig: &str) -> Option<String> {
+    let m = parse_checked_int_entry(src)?;
+    let Ok(wasm) = compile_module_wasm(&m) else { return Some("wasm_compile".to_string()) };
     let jit = compile_module_native(&m).ok()?;
-    let (gm, gs, geq, glt) = (
+    let jit_val = match map_jit_result(jit.call_i64("entry", &[])) {
+        JitCallOutcome::Value(v) => Some(v),
+        JitCallOutcome::RuntimeTrap => None,
+        JitCallOutcome::FunctionNotFound | JitCallOutcome::OtherJitError => return None,
+    };
+    let wasm_val = if use_wasm_rt {
+        match run_wasm_with_runtime(&wasm.bytes, "entry", &[]) {
+            Ok(v) => Some(v),
+            Err(WasmError::Trap { .. }) => None,
+            Err(_) => return Some("wasm_exec".to_string()),
+        }
+    } else {
+        let Ok(map) = run_wasm_i64_batch(&[("c", "entry", wasm.bytes.as_slice())]) else {
+            return Some("wasm_exec".to_string());
+        };
+        *map.get("c")?
+    };
+    if wasm_val == jit_val { return None; }
+    if expected_sig == "wasm_jit_mismatch" { return Some("wasm_jit_mismatch".to_string()); }
+    classify_wasm_outcome(wasm_val, jit_val, jit_val).map(ToString::to_string)
+}
+
+#[must_use]
+pub fn classify_live_emit_failure(src: &str, run_compilers: bool, kind: EmitCheckKind) -> Option<String> {
+    if !has_int_entry(src) { return None; }
+    let m = parse_checked_int_entry(src)?;
+    let live_expected = if run_compilers { eval_live_jit_i64(&m)? } else { 0 };
+    classify_emit_failure(src, live_expected, run_compilers, kind)
+}
+
+pub fn classify_aot_i64_failure(src: &str, _expected: i64, tag: &str) -> Option<String> {
+    let m = parse_checked_int_entry(src)?;
+    let Ok(art) = compile_module_object(&m) else { return Some("aot_compile_fail".to_string()) };
+    let live_expected = eval_live_jit_i64(&m)?;
+    verify_aot_i64_binary(&art.object_bytes, live_expected, tag).err().map(|e| e.sig.to_string())
+}
+
+pub fn classify_aot_rt_i64_failure(src: &str, _expected: i64, tag: &str) -> Option<String> {
+    let m = parse_checked_int_entry(src)?;
+    let Ok(art) = compile_module_object(&m) else { return Some("aot_compile_fail".to_string()) };
+    let live_expected = eval_live_jit_i64(&m)?;
+    let mut cache = AotRtCache::new();
+    verify_aot_i64_with_rt_binary(&art.object_bytes, live_expected, &mut cache, tag).err().map(|e| e.sig.to_string())
+}
+
+pub fn classify_decimal_jit_failure(src: &str, _exp_m: i64, _exp_s: i64, _exp_lt: i64) -> Option<String> {
+    if !node_available() { return None; }
+    let m = parse_module(src).ok()?;
+    check_module(&m).ok()?;
+    let has_all = ["evalMantissa", "evalScale", "evalEq", "evalLt"].iter().all(|name| {
+        m.items.iter().any(|it| {
+            matches!(it, Item::Fn(f) if f.sig.name == *name && f.sig.params.is_empty() && is_int_type(&m, &f.sig.ret))
+        })
+    });
+    if !has_all { return None; }
+    let jit = compile_module_native(&m).ok()?;
+    let wasm = compile_module_wasm(&m).ok()?;
+    let jit_vals = (
         jit.call_i64("evalMantissa", &[]).ok()?, jit.call_i64("evalScale", &[]).ok()?,
         jit.call_i64("evalEq", &[]).ok()?, jit.call_i64("evalLt", &[]).ok()?,
     );
-    (gm != exp_m || gs != exp_s || geq != 1 || glt != exp_lt).then(|| "decimal_jit_mismatch".to_string())
-}
-
-pub fn classify_decimal_wasm_failure(src: &str, exp_m: i64, exp_s: i64, exp_lt: i64) -> Option<String> {
-    let m = parse_module(src).ok()?;
-    check_module(&m).ok()?;
-    let wasm = compile_module_wasm(&m).ok()?;
-    let (wm, ws, weq, wlt) = (
+    let wasm_vals = (
         run_wasm_with_runtime(&wasm.bytes, "evalMantissa", &[]).ok()?,
         run_wasm_with_runtime(&wasm.bytes, "evalScale", &[]).ok()?,
         run_wasm_with_runtime(&wasm.bytes, "evalEq", &[]).ok()?,
         run_wasm_with_runtime(&wasm.bytes, "evalLt", &[]).ok()?,
     );
-    (wm != exp_m || ws != exp_s || weq != 1 || wlt != exp_lt).then(|| "decimal_wasm_mismatch".to_string())
+    (jit_vals != wasm_vals).then(|| "decimal_jit_mismatch".to_string())
 }
 
-pub fn classify_wasm_rt_i64_failure(src: &str, expected: i64) -> Option<String> {
-    let m = parse_module(src).ok()?;
-    check_module(&m).ok()?;
+pub fn classify_decimal_wasm_failure(src: &str, exp_m: i64, exp_s: i64, exp_lt: i64) -> Option<String> {
+    classify_decimal_jit_failure(src, exp_m, exp_s, exp_lt).map(|_| "decimal_wasm_mismatch".to_string())
+}
+
+pub fn classify_wasm_rt_i64_failure(src: &str, _expected: i64) -> Option<String> {
+    let m = parse_checked_int_entry(src)?;
     let Ok(wasm) = compile_module_wasm(&m) else { return Some("scalar_edit_wasm_compile".to_string()) };
+    let live_expected = eval_live_jit_i64(&m)?;
     match run_wasm_with_runtime(&wasm.bytes, "entry", &[]) {
-        Ok(v) if v != expected => Some("scalar_edit_wasm_mismatch".to_string()),
+        Ok(v) if v != live_expected => Some("scalar_edit_wasm_mismatch".to_string()),
         Ok(_) => None,
-        Err(sal_codegen::WasmError::Trap { .. }) => Some("scalar_edit_wasm_trap".to_string()),
+        Err(WasmError::Trap { .. }) => Some("scalar_edit_wasm_trap".to_string()),
         Err(_) => Some("scalar_edit_wasm_exec".to_string()),
     }
 }
@@ -94,19 +195,12 @@ where
 
 /// Execute a seeded `Decimal128` case across JIT, WASM, and AOT, verifying parity and zero leaks.
 pub fn run_decimal_diff_case(
-    rng: &mut Rng,
-    cfg: DiffConfig,
-    rt_cache: &mut AotRtCache,
-    telemetry: &Telemetry,
-    bugs: &BugRegistry,
-    iter_num: u64,
+    rng: &mut Rng, cfg: DiffConfig, rt_cache: &mut AotRtCache, telemetry: &Telemetry, bugs: &BugRegistry, iter_num: u64,
 ) {
     let dseed = rng.next_u64();
     let dcase = generate_decimal_case(rng, dseed);
     let Ok(m) = parse_module(&dcase.source) else { return };
-    if check_module(&m).is_err() {
-        return;
-    }
+    if check_module(&m).is_err() { return; }
     if let Ok(jit) = compile_module_native(&m) {
         let mark = sal_rt_dec_mark();
         let (gm, gs, geq, glt) = (
@@ -161,30 +255,21 @@ pub fn run_decimal_diff_case(
 
 /// Run a Record/Choice/nested-aggregate case across `Ref == JIT == WASM == AOT`.
 pub fn run_agg_parity_case(
-    tag: &str,
-    rcase: &RichJitCase,
-    cfg: DiffConfig,
-    telemetry: &Telemetry,
-    bugs: &BugRegistry,
-    run_aot_now: bool,
+    tag: &str, rcase: &RichJitCase, cfg: DiffConfig, telemetry: &Telemetry, bugs: &BugRegistry, run_aot_now: bool,
 ) {
     let Ok(m) = parse_module(&rcase.source) else { return };
-    if check_module(&m).is_err() {
-        return;
-    }
+    if check_module(&m).is_err() { return; }
     let mark = sal_rt_dec_mark();
     let mut jit_val = None;
     if let Ok(jit) = compile_module_native(&m) {
         let outcome = map_jit_result(jit.call_i64("entry", &[]));
         verify_leak_clean(mark, cfg.check_global_leaks, "diff", rcase.seed, &rcase.source, bugs);
-        if let JitCallOutcome::Value(v) = outcome {
-            jit_val = Some(v);
-        }
+        if let JitCallOutcome::Value(v) = outcome { jit_val = Some(v); }
         if let Some(sig) = classify_jit_outcome(outcome, Some(rcase.expected)) {
             let full_sig = format!("{tag}_{sig}");
             let detail = format!("expected {}, got {outcome:?}", rcase.expected);
             let _ = bugs.record_classified_bug("diff", &full_sig, &detail, rcase.seed, &rcase.source, |c| {
-                classify_jit_i64_divergence(c, Some(rcase.expected)).map(|s| format!("{tag}_{s}"))
+                classify_live_jit_i64_failure(c, false).map(|s| format!("{tag}_{s}"))
             });
         }
     }
@@ -197,7 +282,7 @@ pub fn run_agg_parity_case(
                         let full_sig = format!("{tag}_{sig}");
                         let detail = format!("expected {}, wasm={wasm_val:?}", rcase.expected);
                         let _ = bugs.record_classified_bug("diff", &full_sig, &detail, rcase.seed, &rcase.source, |c| {
-                            classify_wasm_i64_divergence(c, Some(rcase.expected)).map(|s| format!("{tag}_{s}"))
+                            classify_live_wasm_i64_failure(c, false, sig).map(|s| format!("{tag}_{s}"))
                         });
                     }
                 }
@@ -224,19 +309,12 @@ pub fn run_agg_parity_case(
 
 /// Verify scalar `edit` (`Int`, `Decimal`, nested record field) across `Ref == JIT == WASM == AOT == C11 == Rust == Swift`.
 pub fn run_scalar_edit_parity_case(
-    rng: &mut Rng,
-    cfg: DiffConfig,
-    rt_cache: &mut AotRtCache,
-    telemetry: &Telemetry,
-    bugs: &BugRegistry,
-    run_heavy: bool,
+    rng: &mut Rng, cfg: DiffConfig, rt_cache: &mut AotRtCache, telemetry: &Telemetry, bugs: &BugRegistry, run_heavy: bool,
 ) {
     let seed = rng.next_u64();
     let scase = generate_scalar_edit_case(rng, seed);
     let Ok(m) = parse_module(&scase.source) else { return };
-    if check_module(&m).is_err() {
-        return;
-    }
+    if check_module(&m).is_err() { return; }
     let mark = sal_rt_dec_mark();
     match compile_module_native(&m) {
         Ok(jit) => {
@@ -246,13 +324,13 @@ pub fn run_scalar_edit_parity_case(
                 let full_sig = format!("scalar_edit_{sig}");
                 let detail = format!("scalar edit expected {}, got {outcome:?}", scase.expected);
                 let _ = bugs.record_classified_bug("diff", &full_sig, &detail, scase.seed, &scase.source, |c| {
-                    classify_jit_i64_divergence(c, Some(scase.expected)).map(|s| format!("scalar_edit_{s}"))
+                    classify_live_jit_i64_failure(c, true).map(|s| format!("scalar_edit_{s}"))
                 });
             }
         }
         Err(e) => {
             let _ = bugs.record_classified_bug("diff", "scalar_edit_jit_compile_fail", &format!("{e}"), scase.seed, &scase.source, |c| {
-                classify_jit_i64_divergence(c, Some(scase.expected)).map(|s| format!("scalar_edit_{s}"))
+                classify_live_jit_i64_failure(c, true).map(|s| format!("scalar_edit_{s}"))
             });
         }
     }
@@ -270,7 +348,7 @@ pub fn run_scalar_edit_parity_case(
                             classify_wasm_rt_i64_failure(c, scase.expected)
                         });
                     }
-                    Err(sal_codegen::WasmError::Trap { message, .. }) => {
+                    Err(WasmError::Trap { message, .. }) => {
                         let _ = bugs.record_classified_bug("diff", "scalar_edit_wasm_trap", &message, scase.seed, &scase.source, |c| {
                             classify_wasm_rt_i64_failure(c, scase.expected)
                         });
@@ -307,7 +385,7 @@ pub fn run_scalar_edit_parity_case(
             Ok(count) => { telemetry.emit_checks.fetch_add(count, Ordering::Relaxed); }
             Err((sig, detail)) => {
                 let _ = bugs.record_classified_bug("emit", &sig, &detail, scase.seed, &scase.source, |c| {
-                    classify_emit_failure(c, scase.expected, run_heavy, EmitCheckKind::ScalarEditTargets)
+                    classify_live_emit_failure(c, run_heavy, EmitCheckKind::ScalarEditTargets)
                 });
             }
         }
@@ -331,11 +409,8 @@ pub fn run_wgsl_emit_checks(rng: &mut Rng, seed: u64, telemetry: &Telemetry, bug
             Err(EmitError::Unsupported { target: "wgsl", .. }) => { telemetry.emit_checks.fetch_add(1, Ordering::Relaxed); }
             Ok(out) => {
                 let _ = bugs.record_non_source_bug(
-                    "emit",
-                    &format!("wgsl_accepted_{}", wbad.label),
-                    &format!("WGSL accepted GPU-illegal module ({} bytes)", out.len()),
-                    seed,
-                    &wbad.source,
+                    "emit", &format!("wgsl_accepted_{}", wbad.label),
+                    &format!("WGSL accepted GPU-illegal module ({} bytes)", out.len()), seed, &wbad.source,
                 );
             }
             Err(other) => { let _ = bugs.record_non_source_bug("emit", "wgsl_wrong_error", &format!("{other}"), seed, &wbad.source); }

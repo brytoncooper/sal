@@ -50,9 +50,26 @@ fn assert_swift_ok(tag: &str, sal_src: &str, driver_swift: &str, expected: &str)
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
 }
 
-fn assert_swift_traps(tag: &str, sal_src: &str, driver_swift: &str) {
-    let out = compile_and_run_swift(tag, sal_src, driver_swift);
-    assert!(!out.status.success(), "{tag}: expected trap, got ok stdout: {}", String::from_utf8_lossy(&out.stdout));
+fn run_swift_bin(tag: &str, sal_src: &str, driver_swift: &str, ok_case: (&str, &str), trap_cases: &[&str]) {
+    let swiftc = find_swiftc().expect("swiftc must be installed to execute Swift tests");
+    let module = parse_module(sal_src).unwrap_or_else(|e| panic!("{tag} parse failed: {e}"));
+    check_module(&module).unwrap_or_else(|e| panic!("{tag} check failed: {e}"));
+    let emitted = emit_module(&module, EmitTarget::Swift).unwrap_or_else(|e| panic!("{tag} emit swift failed: {e}"));
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sal-w1-emit-sk-{}-{tag}-{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create swift temp dir");
+    let (src_path, bin_path) = (dir.join("main.swift"), dir.join("main_bin"));
+    fs::write(&src_path, format!("{emitted}\n{driver_swift}\n")).expect("write swift source");
+    let comp = Command::new(&swiftc).args(["-O"]).arg(&src_path).arg("-o").arg(&bin_path).output().expect("spawn swiftc");
+    assert!(comp.status.success(), "{tag}: swiftc failed:\n{emitted}\n{}", String::from_utf8_lossy(&comp.stderr));
+    let ok = Command::new(&bin_path).arg(ok_case.0).output().expect("run swift ok");
+    assert!(ok.status.success(), "{tag} `{}` failed: {}", ok_case.0, String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), ok_case.1, "{tag} stdout mismatch");
+    for tc in trap_cases {
+        let out = Command::new(&bin_path).arg(tc).output().expect("run swift trap");
+        assert!(!out.status.success(), "{tag} `{tc}` should trap, got `{}`", String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -215,21 +232,38 @@ do
   return a * b
 end
 "#;
-    assert_swift_ok(
-        "checked_in_range",
+    let driver = r#"
+switch CommandLine.arguments[1] {
+case "ok": print("\(addI8(100, 27)),\(narrowToI8(-128)),\(floatToI8(3.9)),\(floatToI8(-12.7))")
+case "trap_i8_add": print(addI8(127, 1))
+case "trap_u8_sub": print(subU8(0, 1))
+case "trap_div_zero": print(divI64(10, 0))
+case "trap_min_div_neg1": print(divI64(Int64.min, -1))
+case "trap_narrow_i8": print(narrowToI8(200))
+case "trap_float_nan": print(floatToI8(Double.nan))
+case "trap_float_oor": print(floatToI8(200.0))
+case "trap_dec_ov": print(decAdd(Decimal(string: "9999999999999999999999999999999999")!, Decimal(1)))
+case "trap_dec_scale": print(decMul(Decimal(string: "0.0000000000000000000000000001")!, Decimal(string: "0.1")!))
+default: fatalError("unknown case")
+}
+"#;
+    run_swift_bin(
+        "checked_traps",
         trap_sal,
-        r#"print("\(addI8(100, 27)),\(narrowToI8(-128)),\(floatToI8(3.9)),\(floatToI8(-12.7))")"#,
-        "127,-128,3,-12",
+        driver,
+        ("ok", "127,-128,3,-12"),
+        &[
+            "trap_i8_add",
+            "trap_u8_sub",
+            "trap_div_zero",
+            "trap_min_div_neg1",
+            "trap_narrow_i8",
+            "trap_float_nan",
+            "trap_float_oor",
+            "trap_dec_ov",
+            "trap_dec_scale",
+        ],
     );
-    assert_swift_traps("trap_i8_add", trap_sal, "print(addI8(127, 1))");
-    assert_swift_traps("trap_u8_sub", trap_sal, "print(subU8(0, 1))");
-    assert_swift_traps("trap_div_zero", trap_sal, "print(divI64(10, 0))");
-    assert_swift_traps("trap_min_div_neg1", trap_sal, "print(divI64(Int64.min, -1))");
-    assert_swift_traps("trap_narrow_i8", trap_sal, "print(narrowToI8(200))");
-    assert_swift_traps("trap_float_nan", trap_sal, "print(floatToI8(Double.nan))");
-    assert_swift_traps("trap_float_oor", trap_sal, "print(floatToI8(200.0))");
-    assert_swift_traps("trap_dec_ov", trap_sal, r#"print(decAdd(Decimal(string: "9999999999999999999999999999999999")!, Decimal(1)))"#);
-    assert_swift_traps("trap_dec_scale", trap_sal, r#"print(decMul(Decimal(string: "0.0000000000000000000000000001")!, Decimal(string: "0.1")!))"#);
 }
 
 #[test]
@@ -376,4 +410,29 @@ fn swift_and_kotlin_fail_closed_on_unsupported_constructs() {
     for target in [EmitTarget::Swift, EmitTarget::Kotlin] {
         assert!(emit_module(&rec_alias, target).is_err());
     }
+}
+
+#[test]
+fn ast_fuzzer_regressions_swift_self_assign_div_guard_and_kotlin_edit_record() {
+    let sal = "\
+record Rec0\n  f0: Int\nend\n\
+choice Ch0\n  C0V0\n  C0V1(p0: Int)\nend\n\
+function reset(edit r: Rec0) returns Unit\n  effects none\ndo\n  r = r\n  r = Rec0(f0: 42)\nend\n\
+function runGuarded() returns Int\n  effects none\ndo\n\
+  let mut __sal_sa: Int = 1\n  let mut __sal_sa_0: Int = 2\n  __sal_sa = __sal_sa\n  __sal_sa_0 = __sal_sa_0\n\
+  let mut r = Rec0(f0: 5)\n  reset(edit r)\n  r.f0 = r.f0\n\
+  let mut x: Int = r.f0 + __sal_sa + __sal_sa_0\n  x = x\n  let d: Int = 0\n\
+  if (d != 0 and d != -1) and ((-32 / d) >= 0)\n    x = x + 100\n  end\n\
+  if (d != 0 and d != -1) and ((-32 % d) >= 0)\n    x = x + 200\n  end\n\
+  match C0V1(p0: 7)\n    case C0V0\n      x = x + 300\n    case C0V1(v)\n      x = x + v\n  end\n\
+  return x\nend\n\
+function remI64(a: Int, b: Int) returns Int\n  effects none\ndo\n  return a % b\nend\n";
+    let driver = "switch CommandLine.arguments[1] {\ncase \"ok\": print(runGuarded())\ncase \"rem_zero\": print(remI64(10, 0))\ncase \"rem_ov\": print(remI64(Int64.min, -1))\ndefault: fatalError()\n}\n";
+    run_swift_bin("ast_reg", sal, driver, ("ok", "52"), &["rem_zero", "rem_ov"]);
+    let m = parse_module(sal).expect("parse ast_reg");
+    check_module(&m).expect("check ast_reg");
+    let kt = emit_module(&m, EmitTarget::Kotlin).expect("emit ast_reg kotlin");
+    assert!(kt.contains("fun assignFrom(src: Rec0)"), "Kotlin missing assignFrom:\n{kt}");
+    assert!(kt.contains("r.assignFrom(Rec0(f0 = 42L))"), "Kotlin missing r.assignFrom:\n{kt}");
+    assert!(!kt.contains("    r = Rec0("), "Kotlin must not reassign val edit param:\n{kt}");
 }
