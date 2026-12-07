@@ -191,7 +191,7 @@ pub fn compile_and_run_kotlin_with_tools(
     compile_and_run_kotlin_exec(kt_code, expected, kotlinc_bin, java_bin, timeout, tag, sink)
 }
 
-fn find_matiec_lib_dir(bin: &Path) -> Option<PathBuf> {
+pub(super) fn find_matiec_lib_dir(bin: &Path) -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("MATIEC_INCLUDE_PATH") {
         let p = PathBuf::from(raw.trim());
         if !raw.trim().is_empty() && p.is_dir() {
@@ -219,19 +219,13 @@ fn find_matiec_lib_dir(bin: &Path) -> Option<PathBuf> {
 }
 
 fn find_matiec_c_inc_dir(lib_dir: Option<&Path>) -> Option<PathBuf> {
+    // A chosen library and its generated C headers must come from the same toolchain.
+    if let Some(dir) = lib_dir {
+        return [dir.join("C"), dir.to_path_buf()]
+            .into_iter()
+            .find(|path| path.join("iec_std_lib.h").is_file());
+    }
     let mut cands = Vec::new();
-    if let Some(d) = lib_dir {
-        cands.push(d.join("C"));
-        cands.push(d.to_path_buf());
-    }
-    if let Ok(raw) = std::env::var("MATIEC_INCLUDE_PATH") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            cands.push(p.join("C"));
-            cands.push(p);
-        }
-    }
     if let Ok(home) = std::env::var("HOME") {
         let base = PathBuf::from(home).join(".local/share/matiec/lib");
         cands.push(base.join("C"));
@@ -358,6 +352,14 @@ fn compile_and_run_st_c(
     Ok(())
 }
 
+pub(super) fn st_c_include_dir(kind: StToolKind, lib_dir: Option<&Path>) -> Option<PathBuf> {
+    if kind != StToolKind::Iec2c || !cc_available() {
+        return None;
+    }
+    find_matiec_c_inc_dir(lib_dir)
+}
+
+// @sace-calls st_c_include_dir
 fn validate_st(
     st_code: &str,
     expected: Option<StCheck>,
@@ -396,9 +398,8 @@ fn validate_st(
         return Err(("emit_st_compile".to_string(), format!("{label} failed on emitted ST: {}", stderr_or_stdout(&out))));
     }
     record_target_exec(TargetCounter::St, 1, sink);
-    if kind != StToolKind::Iec2c || !cc_available() { return Ok(false); }
     let Some(exp) = expected else { return Ok(false); };
-    let Some(c_inc_dir) = find_matiec_c_inc_dir(lib_dir.as_deref()) else { return Ok(false); };
+    let Some(c_inc_dir) = st_c_include_dir(kind, lib_dir.as_deref()) else { return Ok(false); };
     compile_and_run_st_c(&out_dir, &c_inc_dir, exp, timeout, sink)?;
     Ok(true)
 }

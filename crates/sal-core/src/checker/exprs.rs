@@ -1,6 +1,5 @@
 use super::const_eval::{
-    ConstInt, check_const_int_for_type, check_float_literal, check_int_literal, check_try_expr,
-    fold_const_int,
+    check_const_int_for_type, check_float_literal, check_int_literal, check_try_expr,
 };
 use super::table;
 use super::{FnChecker, MAX_CHECK_DEPTH};
@@ -174,19 +173,12 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         if let TypeExpr::Named(target_name) = ty {
-            if IntWidth::from_type_name(target_name).is_some() {
-                match fold_const_int(expr, 0) {
-                    ConstInt::Value(val) => return check_int_literal(self, val, span, Some(ty)),
-                    ConstInt::Overflow => {
-                        self.push(span, format!("constant integer expression overflows `{target_name}`"), None);
-                        return None;
-                    }
-                    ConstInt::DivByZero => {
-                        self.push(span, "constant integer division or remainder by zero", None);
-                        return None;
-                    }
-                    ConstInt::NotConst => {}
-                }
+            // The cast gives a literal its type. An arithmetic operand has its
+            // own type and must complete successfully before conversion.
+            if IntWidth::from_type_name(target_name).is_some()
+                && let Some(value) = expr.integer_literal()
+            {
+                return check_int_literal(self, value, span, Some(ty));
             }
             if target_name == "Decimal" {
                 let float_lit = match expr {

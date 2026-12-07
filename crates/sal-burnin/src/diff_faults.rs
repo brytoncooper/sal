@@ -194,3 +194,7 @@ fn check_st_fault(case: &FaultCase, verified: &mut impl FnMut(&'static str)) -> 
     }
     Ok(!observed)
 }
+
+#[cfg(test)]
+#[path = "../tests/constant_cast_cases/mod.rs"]
+mod constant_cast_cases;

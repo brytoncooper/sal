@@ -18,11 +18,14 @@ use sal_codegen::{EmitTarget, emit_module};
 use sal_core::{check_module, parse_module};
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+mod target_validator_support;
+
+use target_validator_support::rerun_without_matiec_include;
 
 static VAL_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -40,14 +43,6 @@ fn make_test_dir(tag: &str) -> TestDir {
     TestDir(dir)
 }
 
-fn write_mock_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    let script = format!("#!/bin/sh\n{body}\n");
-    fs::write(&path, script.as_bytes()).expect("write mock script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod mock script");
-    path
-}
-
 #[test]
 fn mock_naga_pass_fail_timeout_and_honest_counter() {
     let tmp = make_test_dir("naga");
@@ -63,17 +58,17 @@ fn mock_naga_pass_fail_timeout_and_honest_counter() {
     assert_eq!(telemetry.snapshot().wgsl_naga_validated, 0);
 
     let wgsl = emit_module(&module, EmitTarget::Wgsl).expect("emit wgsl");
-    let ok_naga = write_mock_script(&tmp.0, "naga_ok", "test -f \"$1\" && grep -q 'fn kernelEval' \"$1\"");
+    let ok_naga = target_validator_support::write_mock_script(&tmp.0, "naga_ok", "test -f \"$1\" && grep -q 'fn kernelEval' \"$1\"");
     validate_wgsl_with_tool(&wgsl, &ok_naga, SUBPROCESS_TIMEOUT, "naga_ok", Some(&telemetry)).expect("mock naga should pass");
     assert_eq!(telemetry.snapshot().wgsl_naga_validated, 1);
 
-    let bad_naga = write_mock_script(&tmp.0, "naga_bad", "echo 'wgsl type error on line 7' >&2; exit 1");
+    let bad_naga = target_validator_support::write_mock_script(&tmp.0, "naga_bad", "echo 'wgsl type error on line 7' >&2; exit 1");
     let (sig, detail) = validate_wgsl_with_tool(&wgsl, &bad_naga, SUBPROCESS_TIMEOUT, "naga_bad", Some(&telemetry)).expect_err("mock bad naga should fail");
     assert_eq!(sig, "emit_wgsl_naga_invalid");
     assert!(detail.contains("wgsl type error on line 7"), "detail: {detail}");
     assert_eq!(telemetry.snapshot().wgsl_naga_validated, 1);
 
-    let hang_naga = write_mock_script(&tmp.0, "naga_hang", "exec sleep 10");
+    let hang_naga = target_validator_support::write_mock_script(&tmp.0, "naga_hang", "exec sleep 10");
     let start = Instant::now();
     let (tsig, _) = validate_wgsl_with_tool(&wgsl, &hang_naga, Duration::from_millis(150), "naga_hang", Some(&telemetry)).expect_err("mock hanging naga should time out");
     assert_eq!(tsig, "emit_wgsl_naga_timeout");
@@ -98,25 +93,25 @@ fn mock_wgsl_runner_pass_fault_mismatch_timeout_and_honest_counter() {
     check_module(&module).expect("check wgsl case");
     let wgsl = emit_module(&module, EmitTarget::Wgsl).expect("emit wgsl");
 
-    let ok_runner = write_mock_script(&tmp.0, "runner_ok", "test -f \"$1\" && echo 'RESULT=42 FAULT=0'");
+    let ok_runner = target_validator_support::write_mock_script(&tmp.0, "runner_ok", "test -f \"$1\" && echo 'RESULT=42 FAULT=0'");
     let readback = execute_wgsl_with_tool(&wgsl, Some("kernelEval"), Some(42), &ok_runner, SUBPROCESS_TIMEOUT, "wgsl_ok", Some(&telemetry))
         .expect("mock wgsl runner should pass");
     assert_eq!(readback, (42, 0));
     assert_eq!(telemetry.snapshot().wgsl_executed, 1);
 
-    let fault_runner = write_mock_script(&tmp.0, "runner_fault", "echo 'RESULT=0 FAULT=1'; exit 1");
+    let fault_runner = target_validator_support::write_mock_script(&tmp.0, "runner_fault", "echo 'RESULT=0 FAULT=1'; exit 1");
     let (fsig, _) = execute_wgsl_with_tool(&wgsl, Some("kernelEval"), Some(0), &fault_runner, SUBPROCESS_TIMEOUT, "wgsl_fault", Some(&telemetry))
         .expect_err("faulting wgsl runner should fail");
     assert_eq!(fsig, "emit_wgsl_exec_fail");
     assert_eq!(telemetry.snapshot().wgsl_executed, 1);
 
-    let mismatch_runner = write_mock_script(&tmp.0, "runner_mis", "echo 'RESULT=99 FAULT=0'; echo 'mismatch' >&2; exit 1");
+    let mismatch_runner = target_validator_support::write_mock_script(&tmp.0, "runner_mis", "echo 'RESULT=99 FAULT=0'; echo 'mismatch' >&2; exit 1");
     let (msig, _) = execute_wgsl_with_tool(&wgsl, Some("kernelEval"), Some(42), &mismatch_runner, SUBPROCESS_TIMEOUT, "wgsl_mis", Some(&telemetry))
         .expect_err("mismatching wgsl runner should fail");
     assert_eq!(msig, "emit_wgsl_exec_mismatch");
     assert_eq!(telemetry.snapshot().wgsl_executed, 1);
 
-    let wide_runner = write_mock_script(
+    let wide_runner = target_validator_support::write_mock_script(
         &tmp.0,
         "runner_wide",
         "test \"$#\" -eq 1 && echo 'RESULT=2147483647 FAULT=0'",
@@ -136,7 +131,7 @@ fn mock_wgsl_runner_pass_fault_mismatch_timeout_and_honest_counter() {
     assert!(detail.contains(&wide_expected.to_string()), "{detail}");
     assert_eq!(telemetry.snapshot().wgsl_executed, 1);
 
-    let hang_runner = write_mock_script(&tmp.0, "runner_hang", "exec sleep 10");
+    let hang_runner = target_validator_support::write_mock_script(&tmp.0, "runner_hang", "exec sleep 10");
     let start = Instant::now();
     let (tsig, _) = execute_wgsl_with_tool(&wgsl, Some("kernelEval"), None, &hang_runner, Duration::from_millis(150), "wgsl_hang", Some(&telemetry))
         .expect_err("hanging wgsl runner should time out");
@@ -157,43 +152,43 @@ fn mock_kotlin_pass_mismatch_compile_fail_run_fail_and_timeout() {
     let kt_code = emit_module(&module, EmitTarget::Kotlin).expect("emit kotlin");
     assert!(kt_code.contains("fun entry()"), "kotlin missing entry():\n{kt_code}");
 
-    let mock_kotlinc = write_mock_script(&tmp.0, "kotlinc_ok",
+    let mock_kotlinc = target_validator_support::write_mock_script(&tmp.0, "kotlinc_ok",
         "src=\"$1\"; shift\n\
          test -f \"$src\" && grep -q 'fun main()' \"$src\" && grep -q 'println(entry())' \"$src\" || exit 2\n\
          out=''\n\
          while [ $# -gt 0 ]; do if [ \"$1\" = '-d' ]; then shift; out=\"$1\"; fi; shift; done\n\
          test -n \"$out\" || exit 3\n\
          printf 'FAKEJAR' > \"$out\"\n");
-    let mock_java_ok = write_mock_script(&tmp.0, "java_ok", &format!("test \"$1\" = '-jar' && test -f \"$2\" && printf '%s\\n' '{}'", scase.expected));
+    let mock_java_ok = target_validator_support::write_mock_script(&tmp.0, "java_ok", &format!("test \"$1\" = '-jar' && test -f \"$2\" && printf '%s\\n' '{}'", scase.expected));
     compile_and_run_kotlin_with_tools(&kt_code, scase.expected, &mock_kotlinc, &mock_java_ok, SUBPROCESS_TIMEOUT, "kt_ok", Some(&telemetry))
         .expect("mock kotlin compile+run should succeed");
     assert_eq!(telemetry.snapshot().kotlin_binaries, 1);
 
-    let mock_java_wrong = write_mock_script(&tmp.0, "java_wrong", &format!("printf '%s\\n' '{}'", scase.expected.wrapping_add(1)));
+    let mock_java_wrong = target_validator_support::write_mock_script(&tmp.0, "java_wrong", &format!("printf '%s\\n' '{}'", scase.expected.wrapping_add(1)));
     let (msig, _) = compile_and_run_kotlin_with_tools(&kt_code, scase.expected, &mock_kotlinc, &mock_java_wrong, SUBPROCESS_TIMEOUT, "kt_mismatch", Some(&telemetry))
         .expect_err("mock kotlin mismatch should fail");
     assert_eq!(msig, "emit_kotlin_value_mismatch");
     assert_eq!(telemetry.snapshot().kotlin_binaries, 1);
 
-    let mock_kotlinc_fail = write_mock_script(&tmp.0, "kotlinc_fail", "echo 'unresolved reference' >&2; exit 1");
+    let mock_kotlinc_fail = target_validator_support::write_mock_script(&tmp.0, "kotlinc_fail", "echo 'unresolved reference' >&2; exit 1");
     let (csig, cdetail) = compile_and_run_kotlin_with_tools(&kt_code, scase.expected, &mock_kotlinc_fail, &mock_java_ok, SUBPROCESS_TIMEOUT, "kt_cfail", Some(&telemetry))
         .expect_err("mock kotlinc failure should fail");
     assert_eq!(csig, "emit_kotlin_compile");
     assert!(cdetail.contains("unresolved reference"), "detail: {cdetail}");
     assert_eq!(telemetry.snapshot().kotlin_binaries, 1);
 
-    let mock_java_fail = write_mock_script(&tmp.0, "java_fail", "echo 'ArithmeticException' >&2; exit 1");
+    let mock_java_fail = target_validator_support::write_mock_script(&tmp.0, "java_fail", "echo 'ArithmeticException' >&2; exit 1");
     let (rsig, _) = compile_and_run_kotlin_with_tools(&kt_code, scase.expected, &mock_kotlinc, &mock_java_fail, SUBPROCESS_TIMEOUT, "kt_rfail", Some(&telemetry))
         .expect_err("mock java runtime failure should fail");
     assert_eq!(rsig, "emit_kotlin_run");
     assert_eq!(telemetry.snapshot().kotlin_binaries, 1);
 
-    let mock_kotlinc_hang = write_mock_script(&tmp.0, "kotlinc_hang", "exec sleep 10");
+    let mock_kotlinc_hang = target_validator_support::write_mock_script(&tmp.0, "kotlinc_hang", "exec sleep 10");
     let (ctsig, _) = compile_and_run_kotlin_with_tools(&kt_code, scase.expected, &mock_kotlinc_hang, &mock_java_ok, Duration::from_millis(150), "kt_ctimeout", Some(&telemetry))
         .expect_err("mock kotlinc hang should time out");
     assert_eq!(ctsig, "emit_kotlin_compile_timeout");
 
-    let mock_java_hang = write_mock_script(&tmp.0, "java_hang", "exec sleep 10");
+    let mock_java_hang = target_validator_support::write_mock_script(&tmp.0, "java_hang", "exec sleep 10");
     let (rtsig, _) = compile_and_run_kotlin_with_tools(&kt_code, scase.expected, &mock_kotlinc, &mock_java_hang, Duration::from_millis(150), "kt_rtimeout", Some(&telemetry))
         .expect_err("mock java hang should time out");
     assert_eq!(rtsig, "emit_kotlin_run_timeout");
@@ -212,7 +207,7 @@ fn mock_st_iec2c_and_plc_pass_fail_and_timeout() {
     let st_code = emit_module(&module, EmitTarget::St).expect("emit st");
     assert!(st_code.contains("FUNCTION entry"), "st missing entry:\n{st_code}");
 
-    let mock_iec2c = write_mock_script(&tmp.0, "iec2c_ok",
+    let mock_iec2c = target_validator_support::write_mock_script(&tmp.0, "iec2c_ok",
         "out=''; file=''\n\
          while [ $# -gt 0 ]; do case \"$1\" in -T) shift; out=\"$1\" ;; -I) shift ;; -*) ;; *) file=\"$1\" ;; esac; shift; done\n\
          test -d \"$out\" && test -f \"$file\" && grep -q 'END_FUNCTION' \"$file\"\n");
@@ -220,25 +215,28 @@ fn mock_st_iec2c_and_plc_pass_fail_and_timeout() {
     assert_eq!(telemetry.snapshot().st_validated, 1);
     assert_eq!(telemetry.snapshot().st_executed, 0);
 
-    let mock_iec2c_fail = write_mock_script(&tmp.0, "iec2c_fail", "echo 'invalid ST syntax at line 12' >&2; exit 1");
+    let mock_iec2c_fail = target_validator_support::write_mock_script(&tmp.0, "iec2c_fail", "echo 'invalid ST syntax at line 12' >&2; exit 1");
     let (fsig, fdetail) = validate_st_with_tool(&st_code, StToolKind::Iec2c, &mock_iec2c_fail, SUBPROCESS_TIMEOUT, "st_fail", Some(&telemetry)).expect_err("mock bad iec2c should fail");
     assert_eq!(fsig, "emit_st_compile");
     assert!(fdetail.contains("invalid ST syntax at line 12"), "detail: {fdetail}");
     assert_eq!(telemetry.snapshot().st_validated, 1);
 
-    let mock_iec2c_hang = write_mock_script(&tmp.0, "iec2c_hang", "exec sleep 10");
+    let mock_iec2c_hang = target_validator_support::write_mock_script(&tmp.0, "iec2c_hang", "exec sleep 10");
     let (tsig, _) = validate_st_with_tool(&st_code, StToolKind::Iec2c, &mock_iec2c_hang, Duration::from_millis(150), "st_hang", Some(&telemetry)).expect_err("mock hanging iec2c should time out");
     assert_eq!(tsig, "emit_st_compile_timeout");
     assert_eq!(telemetry.snapshot().st_validated, 1);
 
-    let mock_plc = write_mock_script(&tmp.0, "plc_ok", "test \"$1\" = '--ir' && test -f \"$2\" && test \"$3\" = '-o'\n");
+    let mock_plc = target_validator_support::write_mock_script(&tmp.0, "plc_ok", "test \"$1\" = '--ir' && test -f \"$2\" && test \"$3\" = '-o'\n");
     validate_st_with_tool(&st_code, StToolKind::Plc, &mock_plc, SUBPROCESS_TIMEOUT, "plc_ok", Some(&telemetry)).expect("mock plc should pass");
     assert_eq!(telemetry.snapshot().st_validated, 2);
 }
 
 #[test]
 fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
-    if !cc_available() {
+    // @sace-calls rerun_without_matiec_include
+    if !cc_available()
+        || rerun_without_matiec_include("mock_st_c_execution_honest_counter_and_matiec_include_discovery")
+    {
         return;
     }
     let tmp = make_test_dir("st_c_exec");
@@ -252,7 +250,7 @@ fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
     fs::write(c_dir.join("iec_std_lib.h"), b"typedef int BOOL;\ntypedef int DINT;\ntypedef long long LINT;\ntypedef struct { int s; int ns; } TIME;\nextern TIME __CURRENT_TIME;\n").expect("iec_std_lib.h");
 
     fs::write(c_dir.join("accessor.h"), b"#define MOCK_ACCESSOR_H\n").expect("accessor.h");
-    let mock_iec2c = write_mock_script(&bin_dir, "iec2c",
+    let mock_iec2c = target_validator_support::write_mock_script(&bin_dir, "iec2c",
         "out=''; inc=''; fault=0\n\
          while [ $# -gt 0 ]; do case \"$1\" in -T) shift; out=\"$1\" ;; -I) shift; inc=\"$1\" ;; -*) ;; *) grep -q FAULT_CASE \"$1\" && fault=1 ;; esac; shift; done\n\
          test -f \"$inc/ieclib.txt\" || { echo 'missing -I lib dir' >&2; exit 2; }\n\
@@ -272,7 +270,7 @@ fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
     assert_eq!(telemetry.snapshot().st_validated, 3);
     assert_eq!(telemetry.snapshot().st_executed, 1);
 
-    let bad_c_iec2c = write_mock_script(&bin_dir, "iec2c_badc",
+    let bad_c_iec2c = target_validator_support::write_mock_script(&bin_dir, "iec2c_badc",
         "out=''\nwhile [ $# -gt 0 ]; do case \"$1\" in -T) shift; out=\"$1\" ;; -I) shift ;; esac; shift; done\n\
          printf 'LINT ENTRY(BOOL EN, BOOL *__ENO);\\n' > \"$out/POUS.h\"\n\
          printf 'LINT ENTRY(BOOL EN, BOOL *__ENO) { syntax error here }\\n' > \"$out/POUS.c\"\n");
@@ -311,7 +309,7 @@ fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
         ),
     ];
     for (name, header, definition, expected_error) in variants {
-        let compiler = write_mock_script(
+        let compiler = target_validator_support::write_mock_script(
             &bin_dir,
             name,
             &format!(
@@ -338,7 +336,7 @@ fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
             result.expect(name);
         }
     }
-    let no_output = write_mock_script(&bin_dir, "empty_iec2c", "exit 0");
+    let no_output = target_validator_support::write_mock_script(&bin_dir, "empty_iec2c", "exit 0");
     let (signature, detail) = validate_and_run_st_with_tool(
         "FUNCTION entry : LINT\nentry := 777;\nEND_FUNCTION\n",
         777,
@@ -410,15 +408,15 @@ fn burnin_cli_env_overrides_and_honest_zero_counters() {
     let bin = env!("CARGO_BIN_EXE_sal-burnin");
     let tmp = make_test_dir("cli_env");
 
-    let mock_naga = write_mock_script(&tmp.0, "naga", "if [ \"$1\" = '--version' ]; then echo 'naga 0.1'; exit 0; fi; test -f \"$1\"");
-    let mock_wgsl_runner = write_mock_script(&tmp.0, "sal-wgsl-runner", "if [ \"$1\" = '--version' ]; then echo 'sal-wgsl-runner 0.1'; exit 0; fi; test -f \"$1\" || exit 1; r=0; while [ $# -gt 0 ]; do [ \"$1\" = '--expect-i32' ] && r=$2; shift; done; echo \"RESULT=$r FAULT=0\"");
-    let mock_iec2c = write_mock_script(&tmp.0, "iec2c", "if [ \"$1\" = '-v' ]; then echo 'matiec 0.1'; exit 0; fi; exit 0");
+    let mock_naga = target_validator_support::write_mock_script(&tmp.0, "naga", "if [ \"$1\" = '--version' ]; then echo 'naga 0.1'; exit 0; fi; test -f \"$1\"");
+    let mock_wgsl_runner = target_validator_support::write_mock_script(&tmp.0, "sal-wgsl-runner", "if [ \"$1\" = '--version' ]; then echo 'sal-wgsl-runner 0.1'; exit 0; fi; test -f \"$1\" || exit 1; r=0; while [ $# -gt 0 ]; do [ \"$1\" = '--expect-i32' ] && r=$2; shift; done; echo \"RESULT=$r FAULT=0\"");
+    let mock_iec2c = target_validator_support::write_mock_script(&tmp.0, "iec2c", "if [ \"$1\" = '-v' ]; then echo 'matiec 0.1'; exit 0; fi; exit 0");
 
     let out_enabled = tmp.0.join("out_enabled");
     let res_enabled = Command::new(bin)
         .args(["--mode", "emit", "--duration", "2", "--threads", "1", "--seed", "0x5a7", "--out"]).arg(&out_enabled)
         .env("SAL_NAGA_BIN", &mock_naga).env("SAL_WGSL_RUNNER_BIN", &mock_wgsl_runner)
-        .env("SAL_IEC2C_BIN", &mock_iec2c).env("SAL_KOTLINC_BIN", "").env("SAL_JAVA_BIN", "")
+        .env("SAL_IEC2C_BIN", &mock_iec2c).env("MATIEC_INCLUDE_PATH", &tmp.0).env("SAL_KOTLINC_BIN", "").env("SAL_JAVA_BIN", "")
         .output().expect("run sal-burnin emit with mock naga+wgsl-runner+iec2c");
     let stdout_en = String::from_utf8_lossy(&res_enabled.stdout);
     let stderr_en = String::from_utf8_lossy(&res_enabled.stderr);

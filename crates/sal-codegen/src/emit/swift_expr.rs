@@ -247,6 +247,14 @@ pub fn emit_swift_cast(
     }
 }
 
+fn emit_swift_checked_int(width: IntWidth, operation: &str) -> String {
+    let ty = swift_int_name(width);
+    format!(
+        "({{ (checked: (partialValue: {ty}, overflow: Bool)) in precondition(!checked.overflow, \"SAL integer overflow\"); return checked.partialValue }})({operation})"
+    )
+}
+
+// @sace-calls emit_swift_checked_int
 pub fn emit_swift_binary(
     op: BinOp,
     lhs: &Expr,
@@ -294,6 +302,21 @@ pub fn emit_swift_binary(
         let helper = if op == BinOp::Div { "salDiv" } else { "salRem" };
         return Ok(format!("{helper}({l}, {r})"));
     }
+    if let Some(TypeExpr::Named(name)) = op_ty.as_ref().map(|ty| ctx.resolve_base(ty))
+        && let Some(width) = IntWidth::from_type_name(name)
+    {
+        // Swift diagnoses a guaranteed overflow in a literal operator at compile
+        // time. Reporting overflow explicitly keeps SAL's runtime fault semantics.
+        let method = match op {
+            BinOp::Add => Some(format!("addingReportingOverflow({r})")),
+            BinOp::Sub => Some(format!("subtractingReportingOverflow({r})")),
+            BinOp::Mul => Some(format!("multipliedReportingOverflow(by: {r})")),
+            _ => None,
+        };
+        if let Some(method) = method {
+            return Ok(emit_swift_checked_int(width, &format!("({l}).{method}")));
+        }
+    }
     let tok = match op {
         BinOp::Add => "+",
         BinOp::Sub => "-",
@@ -312,6 +335,7 @@ pub fn emit_swift_binary(
     Ok(format!("(({l}) {tok} ({r}))"))
 }
 
+// @sace-calls emit_swift_checked_int
 pub fn emit_swift_expr(
     expr: &Expr,
     expected: Option<&TypeExpr>,
@@ -359,6 +383,14 @@ pub fn emit_swift_expr(
                 let inner = emit_swift_expr(expr, inner_ty.as_ref(), ctx, locals)?;
                 if inner_ty.as_ref().is_some_and(|t| swift_is_decimal(t, ctx)) {
                     Ok(format!("salCheckDec(-({inner}))"))
+                } else if let Some(TypeExpr::Named(name)) =
+                    inner_ty.as_ref().map(|ty| ctx.resolve_base(ty))
+                    && let Some(width) = IntWidth::from_type_name(name)
+                {
+                    Ok(emit_swift_checked_int(
+                        width,
+                        &format!("({inner}).multipliedReportingOverflow(by: -1)"),
+                    ))
                 } else {
                     Ok(format!("-({inner})"))
                 }

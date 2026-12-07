@@ -1,6 +1,6 @@
 use super::{Bindings, Exit, Flow, Frame, Interpreter, boolean};
 use crate::sal_interp::ops::{
-    cast, decimal_builtin, float_literal, int_literal, integer_constant, make_int, negate, numeric,
+    cast, decimal_builtin, float_literal, int_literal, make_int, negate, numeric,
     type_name, type_of,
 };
 use crate::sal_interp::{SalFault, Value, runtime};
@@ -15,7 +15,6 @@ impl<'a> Interpreter<'a> {
         // @sace-calls unit_base
         // @sace-calls cast
         // @sace-calls float_literal
-        // @sace-calls integer_constant
         // @sace-calls int_literal
         // @sace-calls make_int
         // @sace-calls negate
@@ -54,7 +53,7 @@ impl<'a> Interpreter<'a> {
                     }
                     _ => None,
                 };
-                if let Some(n) = integer_constant(expr)
+                if let Some(n) = expr.integer_literal()
                     && sal_core::IntWidth::from_type_name(type_name(&target)).is_some()
                 {
                     return Ok(make_int(n, type_name(&target)).ok_or(SalFault::CastOverflow)?);

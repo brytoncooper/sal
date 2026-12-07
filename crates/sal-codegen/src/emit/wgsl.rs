@@ -4,6 +4,9 @@ mod wgsl_edit;
 #[path = "wgsl_rt.rs"]
 mod wgsl_rt;
 
+#[path = "wgsl_wrappers.rs"]
+mod wgsl_wrappers;
+
 use super::common::const_int_literal;
 use super::order::{functions_in_dependency_order, types_in_dependency_order};
 use super::{EmitContext, EmitError, check_call_aliasing, check_not_must, unsupported};
@@ -19,14 +22,15 @@ use wgsl_rt::{
     wgsl_scalar_name, wgsl_scalar_of, wgsl_scalar_of_name, wgsl_scalar_sal_type,
 };
 
+use wgsl_wrappers::{Wrappers, emit_record_ctor};
+
 const TARGET: &str = "wgsl";
 
 struct WgslFnState<'a> {
     ptr_params: BTreeSet<&'a str>,
     locals: BTreeMap<String, TypeExpr>,
     ret_ty: &'a TypeExpr,
-    /// `edit record.field` call wrappers this function uses, by name.
-    edit_wrappers: RefCell<BTreeMap<String, String>>,
+    wrappers: &'a RefCell<Wrappers>,
 }
 
 fn wgsl_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
@@ -81,27 +85,9 @@ fn emit_wgsl_cast(expr: &Expr, ty: &TypeExpr, ctx: &EmitContext, st: &WgslFnStat
     Ok(wgsl_cast_expr(src, dst, &inner, helpers))
 }
 
-fn emit_wgsl_record_ctor(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>) -> Result<String, EmitError> {
-    let rec = ctx.records.get(callee).ok_or_else(|| unsupported(TARGET, format!("unknown record `{callee}`")))?;
-    check_not_must(rec, TARGET)?;
-    if args.len() != rec.fields.len() { return Err(unsupported(TARGET, format!("record `{callee}` field count mismatch"))); }
-    let mut rendered = Vec::with_capacity(args.len());
-    if args.iter().all(|a| a.name.is_some()) {
-        let by_name: BTreeMap<&str, &Expr> = args.iter().filter_map(|a| a.name.as_deref().map(|n| (n, &a.expr))).collect();
-        for f in &rec.fields {
-            let expr = by_name.get(f.name.as_str()).ok_or_else(|| unsupported(TARGET, format!("missing field `{}` on `{callee}`", f.name)))?;
-            rendered.push(emit_wgsl_expr(expr, Some(&f.ty), ctx, st, helpers)?);
-        }
-    } else if args.iter().all(|a| a.name.is_none()) {
-        for (a, f) in args.iter().zip(&rec.fields) { rendered.push(emit_wgsl_expr(&a.expr, Some(&f.ty), ctx, st, helpers)?); }
-    } else {
-        return Err(unsupported(TARGET, format!("mixed record args on `{callee}`")));
-    }
-    Ok(format!("{callee}({})", rendered.join(", ")))
-}
-
 // @sace-calls edit_place
 // @sace-calls edit_wrapper
+// @sace-calls emit_record_ctor
 fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>) -> Result<String, EmitError> {
     check_call_aliasing(args, TARGET)?;
     if callee == "arrayLength" && args.len() == 1 {
@@ -126,7 +112,7 @@ fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFn
         }
         return Err(unsupported(TARGET, "dynamic or out-of-bounds arrayGet"));
     }
-    if ctx.records.contains_key(callee) { return emit_wgsl_record_ctor(callee, args, ctx, st, helpers); }
+    if ctx.records.contains_key(callee) { return emit_record_ctor(callee, args, ctx, st, helpers); }
     let sig = ctx.functions.get(callee).ok_or_else(|| unsupported(TARGET, format!("call to `{callee}`")))?;
     let mut rendered = Vec::with_capacity(args.len());
     let mut fields = Vec::new();
@@ -260,12 +246,13 @@ fn emit_wgsl_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &EmitContex
     Ok(())
 }
 
-fn emit_wgsl_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext, helpers: &mut BTreeSet<WgslHelper>, wrappers: &mut BTreeSet<String>) -> Result<(), EmitError> {
+// @sace-calls emit_pending_wrappers
+fn emit_wgsl_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext, helpers: &mut BTreeSet<WgslHelper>, wrappers: &RefCell<Wrappers>) -> Result<(), EmitError> {
     if !f.sig.effects.is_pure() {
         return Err(unsupported(TARGET, format!("effectful function `{}` (effects {})", f.sig.name, f.sig.effects)));
     }
     let ret = if ctx.resolve_base(&f.sig.ret) == &TypeExpr::named("Unit") { String::new() } else { format!(" -> {}", wgsl_type(&f.sig.ret, ctx)?) };
-    let mut state = WgslFnState { ptr_params: BTreeSet::new(), locals: BTreeMap::new(), ret_ty: &f.sig.ret, edit_wrappers: RefCell::default() };
+    let mut state = WgslFnState { ptr_params: BTreeSet::new(), locals: BTreeMap::new(), ret_ty: &f.sig.ret, wrappers };
     let mut params = Vec::with_capacity(f.sig.params.len());
     for p in &f.sig.params {
         let pt = wgsl_type(&p.ty, ctx)?;
@@ -280,14 +267,13 @@ fn emit_wgsl_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext, helpers: &mut B
     let mut code = format!("fn {}({}){ret} {{\n", f.sig.name, params.join(", "));
     for s in &f.body { emit_wgsl_stmt(&mut code, s, 4, ctx, &mut state, helpers)?; }
     code.push_str("}\n\n");
-    // A wrapper follows its callee and precedes its first user, keeping dependency order.
-    for (name, wrapper) in state.edit_wrappers.into_inner() {
-        if wrappers.insert(name) { out.push_str(&wrapper); }
-    }
+    // Emit wrappers after dependencies and before their first user.
+    wrappers.borrow_mut().emit_pending_wrappers(out);
     out.push_str(&code);
     Ok(())
 }
 
+// @sace-calls for_module
 pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     // @sace-calls functions_in_dependency_order
     let functions = functions_in_dependency_order(items, TARGET)?;
@@ -301,7 +287,7 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     }
     let mut helpers = BTreeSet::new();
     let mut body = String::new();
-    let mut wrappers = BTreeSet::new();
+    let wrappers = RefCell::new(Wrappers::for_module(items));
     // @sace-calls types_in_dependency_order
     for item in types_in_dependency_order(items, TARGET)? {
         match item {
@@ -322,7 +308,7 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     }
     for item in functions {
         if let Item::Fn(f) = item {
-            emit_wgsl_fn(&mut body, f, ctx, &mut helpers, &mut wrappers)?;
+            emit_wgsl_fn(&mut body, f, ctx, &mut helpers, &wrappers)?;
         }
     }
     let mut out = String::from("// Generated by SAL Stage 0 — WebGPU Shading Language (WGSL) GPU compute subset\n\n");

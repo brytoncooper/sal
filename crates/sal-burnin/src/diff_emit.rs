@@ -8,6 +8,16 @@ pub use diff_validators::{
     validate_and_run_st_with_tool, validate_st_with_tool, validate_wgsl_with_tool,
 };
 
+/// Whether the selected ST toolchain can execute code and observe its fault parameters.
+#[must_use]
+pub fn st_fault_execution_available() -> bool {
+    // @sace-calls st_c_include_dir
+    st_validator_tool().is_some_and(|(kind, bin)| {
+        let lib_dir = diff_validators::find_matiec_lib_dir(bin);
+        diff_validators::st_c_include_dir(kind, lib_dir.as_deref()).is_some()
+    })
+}
+
 use crate::diff_exec::{
     JVM_COMPILE_TIMEOUT, SUBPROCESS_TIMEOUT, cc_available, kotlin_bins, naga_bin, node_available,
     run_cmd_with_timeout, rustc_available, st_validator_tool, swiftc_bin, wgsl_runner_bin,

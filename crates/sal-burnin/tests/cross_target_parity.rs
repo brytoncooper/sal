@@ -1,4 +1,4 @@
-use sal_burnin::diff_emit::verify_wgsl_value;
+use sal_burnin::diff_emit::{st_fault_execution_available, verify_wgsl_value};
 use sal_burnin::diff_exec::wgsl_runner_available;
 use sal_burnin::gen_wave1::generate_wgsl_supported_case;
 use sal_burnin::rng::Rng;
@@ -199,8 +199,13 @@ fn generated_checked_faults_trap_on_available_backends() {
     ] {
         assert_eq!(summary.backend_traps.get(backend), available.then_some(&count), "{backend}");
     }
-    // ST is never counted as trapping: see `FaultParitySummary::st_unobservable`.
-    assert_eq!(summary.backend_traps.get("st"), None);
-    assert!(summary.st_unobservable > 0);
+    // @sace-calls st_fault_execution_available
+    if st_fault_execution_available() {
+        assert_eq!(summary.backend_traps.get("st"), Some(&28));
+        assert_eq!(summary.st_unobservable, 0);
+    } else {
+        assert_eq!(summary.backend_traps.get("st"), None);
+        assert_eq!(summary.st_unobservable, 28);
+    }
     eprintln!("{summary:?}");
 }

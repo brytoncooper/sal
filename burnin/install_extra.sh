@@ -6,7 +6,7 @@ install_swift() {
   command -v swiftc >/dev/null 2>&1 && return 0
   if command -v apt-get >/dev/null 2>&1; then
     ${SUDO} apt-get update -qq || true
-    ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
       libcurl4 libpython3.12 libxml2 libz3-4 || true
   fi
   local ver="${SWIFT_VERSION:-6.1.3}"
@@ -38,7 +38,7 @@ install_matiec() {
   fi
   if command -v apt-get >/dev/null 2>&1; then
     ${SUDO} apt-get update -qq || true
-    ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq autoconf automake flex bison || true
+    ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq autoconf automake flex bison || true
   fi
   local build_dir="${TMPDIR:-/tmp}/matiec-build-$$"
   echo "[bigbox] building matiec (iec2c + ieclib.txt) into ${HOME}/.local"
@@ -61,7 +61,7 @@ install_wgsl_exec() {
   if [[ ! -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]] && command -v apt-get >/dev/null 2>&1; then
     echo "[bigbox] installing mesa-vulkan-drivers (LavaPipe software Vulkan ICD)"
     ${SUDO} apt-get update -qq || true
-    ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mesa-vulkan-drivers || true
+    ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mesa-vulkan-drivers || true
   fi
   local runner_manifest="${REPO_ROOT}/tools/wgsl-runner/Cargo.toml"
   if [[ -f "${runner_manifest}" ]] && command -v cargo >/dev/null 2>&1; then

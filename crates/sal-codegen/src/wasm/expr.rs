@@ -9,7 +9,7 @@ use super::encode::ValType;
 use super::lower::{MemLoc, WasmEmitter};
 use super::numeric::{WasmScalar, emit_checked_wasm_cast, emit_float_binop, wasm_val_type};
 use super::{RetShape, WasmError, WasmType};
-use crate::jit::checked::{is_float_lit_expr, is_pure_int_expr};
+use crate::jit::checked::is_float_lit_expr;
 use sal_core::ast::{BinOp, CallArg, Expr, Param, ParamMode, UnaryOp};
 use sal_core::numeric::IntWidth;
 
@@ -299,7 +299,7 @@ impl<'a> WasmEmitter<'a> {
                     return self.fail(format!("unsupported WASM cast target type `{ty}`"));
                 };
                 let use_direct_hint = match dst {
-                    WasmScalar::Int(_) => is_pure_int_expr(expr),
+                    WasmScalar::Int(width) => expr.integer_literal().is_some_and(|n| width.in_range(n)),
                     WasmScalar::F32 | WasmScalar::F64 => is_float_lit_expr(expr),
                     WasmScalar::Decimal => match expr.as_ref() {
                         Expr::IntLit(_, _) | Expr::FloatLit(_, _, _) => true,

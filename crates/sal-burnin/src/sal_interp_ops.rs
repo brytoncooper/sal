@@ -1,7 +1,7 @@
 use super::{Eval, EvalValue, SalFault, Value, runtime};
 use crate::bigdec::BigDec;
 use sal_core::checker::SymbolTable;
-use sal_core::{BinOp, Decimal128, Expr, TypeExpr, UnaryOp};
+use sal_core::{BinOp, Decimal128, TypeExpr};
 use std::cmp::Ordering;
 
 pub(super) fn type_name(ty: &TypeExpr) -> &str {
@@ -78,21 +78,6 @@ fn decimal_result(result: Result<Decimal128, sal_core::ArithError>) -> Eval {
     result
         .map(|v| Value::Decimal(v.mantissa(), v.scale()))
         .map_err(|_| SalFault::Overflow)
-}
-
-pub(super) fn integer_constant(expr: &Expr) -> Option<i128> {
-    match expr {
-        Expr::IntLit(n, _) => Some(*n),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-            ..
-        } => integer_constant(expr)?.checked_neg(),
-        Expr::Binary { op, lhs, rhs, .. } => {
-            integer_op(*op, integer_constant(lhs)?, integer_constant(rhs)?).ok()
-        }
-        _ => None,
-    }
 }
 
 fn integer_op(op: BinOp, a: i128, b: i128) -> Eval<i128> {

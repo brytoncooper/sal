@@ -337,9 +337,9 @@ fn lowers_edit_of_record_fields_through_whole_variable_wrappers() {
     );
     // Core WGSL rejects `&(c.v)` as an argument; the callee must receive a whole `var`.
     assert!(!wgsl.contains("&("), "{wgsl}");
-    assert_eq!(wgsl.matches("fn sal_edit_bump_0_4Cell_1v(x: ptr<function, Cell>) -> i32 {").count(), 1, "{wgsl}");
-    assert!(wgsl.contains("var sal_field0: i32 = (*x).v;"), "{wgsl}");
-    assert!(wgsl.contains("(*x).v = sal_field0;"), "{wgsl}");
+    assert_eq!(wgsl.matches("fn sal_edit_bump_0_4Cell_1v(sal_argument0: ptr<function, Cell>) -> i32 {").count(), 1, "{wgsl}");
+    assert!(wgsl.contains("var sal_field0: i32 = (*sal_argument0).v;"), "{wgsl}");
+    assert!(wgsl.contains("(*sal_argument0).v = sal_field0;"), "{wgsl}");
     assert!(wgsl.contains("sal_edit_bump_0_4Cell_1v(c)"), "edit parameter forwarded as the root pointer:\n{wgsl}");
     // Dependency order: callee, then the shared wrapper, then its first user.
     let at = |needle: &str| wgsl.find(needle).expect(needle);

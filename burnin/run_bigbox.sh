@@ -73,7 +73,7 @@ ensure_java() {
   if command -v apt-get >/dev/null 2>&1; then
     echo "[bigbox] installing openjdk-21-jre-headless"
     ${SUDO} apt-get update -qq || true
-    ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openjdk-21-jre-headless || true
+    ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openjdk-21-jre-headless || true
   fi
 }
 
@@ -115,7 +115,7 @@ install_kotlin() {
   command -v kotlinc >/dev/null 2>&1 && return 0
   if ! command -v unzip >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
     ${SUDO} apt-get update -qq || true
-    ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip || true
+    ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip || true
   fi
   local url="https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip"
   local tmpzip="${TMPDIR:-/tmp}/kotlin-compiler-${KOTLIN_VERSION}.zip"
@@ -136,7 +136,7 @@ install_toolchains() {
   [[ "${INSTALL_DEPS}" == "1" ]] || return 0
   if command -v apt-get >/dev/null 2>&1 && { ! command -v cc >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; }; then
     ${SUDO} apt-get update -qq
-    ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential curl git pkg-config ca-certificates unzip
+    ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential curl git pkg-config ca-certificates unzip
   fi
   export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.elan/bin:${PATH}"
   if ! command -v cargo >/dev/null 2>&1; then
@@ -148,7 +148,7 @@ install_toolchains() {
     export PATH="${HOME}/.elan/bin:${PATH}"
   fi
   if ! command -v node >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-    curl -fsSL https://deb.nodesource.com/setup_22.x | ${SUDO} -E bash -
+    curl -fsSL https://deb.nodesource.com/setup_22.x | ${SUDO} ${SUDO:+-E} bash -
     ${SUDO} apt-get install -y -qq nodejs
   fi
   if ! command -v quint >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
@@ -165,7 +165,7 @@ install_toolchains() {
   if [[ "${INSTALL_WGSL_EXEC}" == "1" ]] && command -v apt-get >/dev/null 2>&1 \
     && ! compgen -G "/usr/share/vulkan/icd.d/lvp_icd*.json" >/dev/null; then
     ${SUDO} apt-get update -qq
-    ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mesa-vulkan-drivers
+    ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mesa-vulkan-drivers
   fi
   if [[ "${ENABLE_NIGHTLY_SANITIZERS}" == "1" || "${ENABLE_NIGHTLY_FUZZ}" == "1" ]]; then
     RUN_SANITIZERS="${ENABLE_NIGHTLY_SANITIZERS}" RUN_LIBFUZZER="${ENABLE_NIGHTLY_FUZZ}" install_nightly_and_fuzz
@@ -294,6 +294,7 @@ echo "[bigbox] running stable Phase 0 tests (see ${OUT}/phase0_tests.log)"
 cargo test --release -p sal-burnin --no-fail-fast \
   --test sal_interp_oracle --test lean_batch_oracle --test cross_target_parity \
   --test phase0_quality_suites --test target_validators --test heap_ast_fuzzer \
+  --test wgsl_regressions --test bigbox_script \
   -- --nocapture >"${OUT}/phase0_tests.log" 2>&1 || PHASE0_RC="$?"
 "${BIN}" --mode quality --out "${OUT}/quality" >"${OUT}/quality_runner.log" 2>&1 || QUALITY_RC="$?"
 if command -v timeout >/dev/null 2>&1; then

@@ -30,8 +30,9 @@ command -v quint >/dev/null 2>&1 || { log_status "ERROR: quint not found in PATH
 log_status "START quint=$(quint --version) shards=${SHARDS} samples_per_shard=${MAX_SAMPLES} steps=${MAX_STEPS} run_apalache=${RUN_APALACHE} apalache_steps=${APALACHE_STEPS} apalache_jobs=${APALACHE_JOBS}"
 
 cd "${MODELS_DIR}"
-for qfile in ./*.qnt; do
-  quint typecheck "${qfile}" >"${OUT}/quint/tc_${qfile#./}.log" 2>&1
+for qfile in ./*.qnt ./bmc/*.qnt; do
+  name="${qfile#./}"
+  quint typecheck "${qfile}" >"${OUT}/quint/tc_${name//\//_}.log" 2>&1
 done
 log_status "TYPECHECK ok (all models)"
 
@@ -69,6 +70,15 @@ apalache_depth() {
   esac
 }
 
+# The finite encodings cover the default depths. Use the full models for deeper checks.
+apalache_model_dir() {
+  case "$1:$2" in
+    sal_allocator_budget.qnt:[1-5]|sal_compiler_scheduler.qnt:[1-4])
+      printf '%s\n' "${MODELS_DIR}/bmc" ;;
+    *) printf '%s\n' "${MODELS_DIR}" ;;
+  esac
+}
+
 apalache_invariants() {
   local source
   case "$1" in
@@ -80,7 +90,7 @@ apalache_invariants() {
     *) source="$1" ;;
   esac
   awk '/^[[:space:]]*val Inv[A-Za-z0-9_]+[[:space:]]*=/ && $2 != "InvAll" { print $2 }' \
-    "${MODELS_DIR}/${source}"
+    "$(apalache_model_dir "$1" "$2")/${source}"
 }
 
 apalache_job_limit() {
@@ -120,7 +130,7 @@ run_one_apalache() {
   local log_file="${OUT}/quint/apalache_${name}.log" work_dir
   work_dir="$(mktemp -d "${OUT}/quint/apalache_${name}.XXXXXXXX")" || return 1
   local rc=0 started="${SECONDS}"
-  local verify_cmd=(quint verify "${MODELS_DIR}/${model}" --invariant="${invariant}"
+  local verify_cmd=(quint verify "$(apalache_model_dir "${model}" "${steps}")/${model}" --invariant="${invariant}"
     --max-steps="${steps}" --server-endpoint="localhost:${port}")
   if command -v timeout >/dev/null 2>&1; then
     verify_cmd=(timeout --kill-after=15 "${APALACHE_TIMEOUT}" "${verify_cmd[@]}")
@@ -149,7 +159,7 @@ run_apalache_checks() {
   local task_models=() task_invariants=() task_depths=() pids=()
   for model in "${MODELS[@]}"; do
     steps="$(apalache_depth "${model}")"
-    names="$(apalache_invariants "${model}")"
+    names="$(apalache_invariants "${model}" "${steps}")"
     if [[ -z "${names}" ]]; then
       log_status "APALACHE_FAIL ${model} no named invariants found"
       FAILURES=$((FAILURES + 1))

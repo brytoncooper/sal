@@ -173,28 +173,15 @@ impl StExprCtx<'_, '_> {
         let (ctx, locals) = (self.ctx, self.locals);
         let _ = st_type(ty, ctx)?;
         let dst_base = ctx.resolve_base(ty);
-        if let Some(dw) = st_int_of(dst_base, ctx) {
-            let lit = match expr {
-                Expr::IntLit(n, _) => Some(*n),
-                Expr::Unary {
-                    op: UnaryOp::Neg,
-                    expr: inner,
-                    ..
-                } => match inner.as_ref() {
-                    Expr::IntLit(n, _) => n.checked_neg(),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(n) = lit
-                && dw.in_range(n)
-            {
-                return Ok(if n == i128::from(i64::MIN) {
-                    st_min_lit(IntWidth::Int64)
-                } else {
-                    n.to_string()
-                });
-            }
+        if let Some(dw) = st_int_of(dst_base, ctx)
+            && let Some(n) = expr.integer_literal()
+            && dw.in_range(n)
+        {
+            return Ok(if n == i128::from(i64::MIN) {
+                st_min_lit(IntWidth::Int64)
+            } else {
+                n.to_string()
+            });
         }
         let src_ty = st_infer_ty(expr, None, ctx, locals)
             .ok_or_else(|| unsupported(TARGET, format!("cast to `{ty}`")))?;

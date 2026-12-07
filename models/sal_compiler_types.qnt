@@ -1,14 +1,12 @@
 module sal_compiler_types {
   type SymId = S0 | S1 | S2
   type WorkerId = W0 | W1
-  type Refs = { s0: bool, s1: bool, s2: bool }
-  type SymbolDef = { bodyVer: int, contractVer: int, refs: Refs }
+  type SymbolDef = { bodyVer: int, contractVer: int, refs: Set[SymId] }
   type ContentKey = {
     symId: SymId,
     bodyVer: int,
     contractVer: int,
-    hasS0: bool, hasS1: bool, hasS2: bool,
-    versionS0: int, versionS1: int, versionS2: int,
+    calleeContracts: SymId -> int,
   }
   type Artifact = { symId: SymId, key: ContentKey, rev: int, codeHash: int }
   type CompileJob = { symId: SymId, key: ContentKey, startedRev: int }
@@ -26,8 +24,7 @@ module sal_compiler_types {
     rev: int,
     symbols: SymId -> SymbolDef,
     published: SymId -> Artifact,
-    cache: int -> Artifact,
-    cacheSize: int,
+    cache: ContentKey -> Artifact,
     workers: WorkerId -> WorkerState,
     pendingWork: Set[SymId],
     compileCount: int,
@@ -39,27 +36,15 @@ module sal_compiler_types {
   pure val ALL_SYMS: Set[SymId] = Set(S0, S1, S2)
   pure val WORKERS: Set[WorkerId] = Set(W0, W1)
 
-  // One slot per distinct compiled key, with no eviction. A new job reserves a slot.
-  pure val CACHE_CAPACITY = 6
-  pure val CACHE_SLOTS = Set(0, 1, 2, 3, 4, 5)
-  pure val emptyArtifact: Artifact = {
-    symId: S0, rev: 0, codeHash: 0,
-    key: {
-      symId: S0, bodyVer: 0, contractVer: 0,
-      hasS0: false, hasS1: false, hasS2: false, versionS0: 0, versionS1: 0, versionS2: 0,
-    },
-  }
-
   pure val initialScheduler: Scheduler = {
     rev: 0,
     symbols: Map(
-      S0 -> { bodyVer: 0, contractVer: 0, refs: { s0: false, s1: true, s2: false } },
-      S1 -> { bodyVer: 0, contractVer: 0, refs: { s0: false, s1: false, s2: true } },
-      S2 -> { bodyVer: 0, contractVer: 0, refs: { s0: false, s1: false, s2: false } }
+      S0 -> { bodyVer: 0, contractVer: 0, refs: Set(S1) },
+      S1 -> { bodyVer: 0, contractVer: 0, refs: Set(S2) },
+      S2 -> { bodyVer: 0, contractVer: 0, refs: Set() }
     ),
-    published: ALL_SYMS.mapBy(_ => emptyArtifact.with("rev", -1)),
-    cache: CACHE_SLOTS.mapBy(_ => emptyArtifact),
-    cacheSize: 0,
+    published: Map(),
+    cache: Map(),
     workers: Map(W0 -> Idle, W1 -> Idle),
     pendingWork: ALL_SYMS,
     compileCount: 0,
@@ -74,20 +59,18 @@ module sal_compiler_types {
     | S2 => 3
   }
 
-  pure def calleeHash(key: ContentKey): int =
-    (if (key.hasS0) 100 + key.versionS0 * 7 else 0) +
-    (if (key.hasS1) 200 + key.versionS1 * 14 else 0) +
-    (if (key.hasS2) 300 + key.versionS2 * 21 else 0)
+  pure def calleeHash(cc: SymId -> int): int =
+    ALL_SYMS.fold(0, (acc, s) =>
+      if (s.in(cc.keys())) acc + symTag(s) * 100 + cc.get(s) * (symTag(s) * 7) else acc
+    )
 
   pure def currentContentKey(syms: SymId -> SymbolDef, s: SymId): ContentKey = {
     val defn = syms.get(s)
-    val refs = defn.refs
     {
-      symId: s, bodyVer: defn.bodyVer, contractVer: defn.contractVer,
-      hasS0: refs.s0, hasS1: refs.s1, hasS2: refs.s2,
-      versionS0: if (refs.s0) syms.get(S0).contractVer else 0,
-      versionS1: if (refs.s1) syms.get(S1).contractVer else 0,
-      versionS2: if (refs.s2) syms.get(S2).contractVer else 0,
+      symId: s,
+      bodyVer: defn.bodyVer,
+      contractVer: defn.contractVer,
+      calleeContracts: defn.refs.mapBy(r => syms.get(r).contractVer),
     }
   }
 
@@ -96,8 +79,27 @@ module sal_compiler_types {
     key: key,
     rev: 0,
     codeHash: symTag(key.symId) * 10000 + key.bodyVer * 1000
-      + key.contractVer * 100 + calleeHash(key),
+      + key.contractVer * 100 + calleeHash(key.calleeContracts),
   }
+
+  pure def stepReach(syms: SymId -> SymbolDef, frontier: Set[SymId]): Set[SymId] =
+    frontier.fold(Set(), (acc, s) => acc.union(syms.get(s).refs))
+
+  pure def reachableFrom(syms: SymId -> SymbolDef, start: SymId): Set[SymId] = {
+    val h1 = syms.get(start).refs
+    val h2 = stepReach(syms, h1)
+    val h3 = stepReach(syms, h2)
+    h1.union(h2).union(h3)
+  }
+
+  pure def hasCycle(syms: SymId -> SymbolDef): bool =
+    ALL_SYMS.exists(s => s.in(reachableFrom(syms, s)))
+
+  pure def directCallers(syms: SymId -> SymbolDef, target: SymId): Set[SymId] =
+    ALL_SYMS.filter(c => target.in(syms.get(c).refs))
+
+  pure def readySymbols(state: Scheduler): Set[SymId] =
+    state.pendingWork.filter(s => state.symbols.get(s).refs.intersect(state.pendingWork) == Set())
 
   pure def inFlightSyms(state: Scheduler): Set[SymId] =
     WORKERS.fold(Set(), (acc, w) => match state.workers.get(w) {

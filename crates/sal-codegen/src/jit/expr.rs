@@ -233,7 +233,7 @@ impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
     fn lower_cast(&mut self, expr: &Expr, target: &TypeExpr) -> Result<(Value, ClifScalar), JitError> {
         let dst = scalar_of_type_expr(target, self.env.units);
         let use_direct_hint = match dst {
-            ClifScalar::Int(_) => is_pure_int_expr(expr),
+            ClifScalar::Int(width) => expr.integer_literal().is_some_and(|n| width.in_range(n)),
             ClifScalar::F32 | ClifScalar::F64 => is_float_lit_expr(expr),
             ClifScalar::Decimal => is_pure_int_expr(expr) || is_float_lit_expr(expr),
             _ => false,

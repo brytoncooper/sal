@@ -126,7 +126,7 @@ impl<'a, 'b, 'c> ObjectFnLowerer<'a, 'b, 'c> {
     pub fn emit_cast(&mut self, expr: &Expr, ty: &TypeExpr) -> Result<(Value, ClifScalar), AotError> {
         let dst = scalar_of_type_expr(ty, self.ctx.units);
         let use_direct_hint = match dst {
-            ClifScalar::Int(_) => is_pure_int_expr(expr),
+            ClifScalar::Int(width) => expr.integer_literal().is_some_and(|n| width.in_range(n)),
             ClifScalar::F32 | ClifScalar::F64 => is_float_lit_expr(expr),
             ClifScalar::Decimal => is_pure_int_expr(expr) || is_float_lit_expr(expr),
             _ => false,

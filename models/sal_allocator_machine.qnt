@@ -16,89 +16,90 @@ module sal_allocator_machine {
   action outOfMemory = record(budget.with("oomCount", budget.oomCount + 1), OutOfMemory)
 
   action enterScope = all {
-    budget.scopeCount < MAX_SCOPES,
-    update(budget.with("scopeCount", budget.scopeCount + 1)),
+    budget.frames.length() < MAX_SCOPES,
+    update(budget.with("frames", budget.frames.append([]))),
   }
 
   action allocBlock(mustConsume: bool): bool =
-    if (liveSlots(budget).size() == MAX_BLOCKS) outOfMemory
-    else if (budget.localCount == MAX_LOCALS) disabled
-    else update(allocate(budget, firstFree(budget), mustConsume))
+    if (budget.liveBlocks.keys().size() == MAX_BLOCKS) outOfMemory
+    else update(allocate(budget, mustConsume))
 
-  action cloneHandle(slot: int): bool =
-    if (budget.localCount == MAX_LOCALS or localAt(budget, slot).mustConsume) disabled
-    else update(cloneIntoTop(budget, localAt(budget, slot)))
-
-  action cowMutate(slot: int): bool = {
-    val local = localAt(budget, slot)
-    if (isReadBorrowed(budget, local.root)) disabled
-    else if (budget.blocks.get(local.block).rc == 1) update(mutateUnique(budget, slot))
-    else if (liveSlots(budget).size() == MAX_BLOCKS) outOfMemory
-    else update(mutateShared(budget, slot, firstFree(budget)))
+  action cloneHandle(slot: Slot): bool = all {
+    not(localAt(budget, slot).mustConsume),
+    update(cloneIntoTop(budget, localAt(budget, slot))),
   }
 
-  action takeMust(slot: int): bool = {
+  action cowMutate(slot: Slot): bool = {
+    val local = localAt(budget, slot)
+    val block = budget.liveBlocks.get(local.block)
+    if (isReadBorrowed(budget, local.root)) disabled
+    else if (block.rc > 1 and budget.liveBlocks.keys().size() == MAX_BLOCKS) outOfMemory
+    else update(mutate(budget, slot))
+  }
+
+  action takeMust(slot: Slot): bool = {
     val local = localAt(budget, slot)
     all {
-      local.mustConsume and not(isBorrowed(budget, local.root)),
+      local.mustConsume and not(local.root.in(borrowedRoots(budget))),
       update(release(removeLocal(budget, slot), local.block)),
     }
   }
 
-  action exitScope = all { canUnwind(budget, 1, -1), update(unwind(budget, 1, -1)) }
+  action exitScope = all { canUnwind(budget, 1), update(unwind(budget, 1)) }
 
   action earlyReturn(depth: int, omitFinalCleanup: bool): bool = all {
-    canUnwind(budget, depth, -1),
-    if (omitFinalCleanup and depth == budget.scopeCount)
-      update(dropFrames(budget, 0))
-    else update(unwind(budget, depth, -1)),
+    canUnwind(budget, depth),
+    if (omitFinalCleanup and depth == budget.frames.length())
+      update(budget.with("frames", []))
+    else update(unwind(budget, depth)),
   }
 
-  action returnValue(slot: int, depth: int): bool = {
-    val local = localAt(budget, slot)
-    val parent = budget.scopeCount - depth - 1
-    if (parent < 0 or local.frame <= parent) disabled
+  action returnValue(slot: Slot, depth: int): bool = {
+    val remaining = removeLocal(budget, slot)
+    val parent = budget.frames.length() - depth - 1
+    if (parent < 0 or slot.frame <= parent) disabled
     else all {
-      canUnwind(budget, depth, slot),
-      update(appendLocal(unwind(budget, depth, slot), local)),
+      canUnwind(remaining, depth),
+      update(appendLocal(unwind(remaining, depth), localAt(budget, slot))),
     }
   }
-  action moveToParent(slot: int): bool = returnValue(slot, 1)
 
-  action callWithBorrowsChecked(first: Borrow, second: Borrow, skipBorrowDisjointnessBug: bool): bool =
-    if (budget.borrowCount + 2 > MAX_BORROWS) disabled
-    else if (skipBorrowDisjointnessBug or compatibleBorrows(budget, first, second))
-      update(pushBorrows(budget, first, second))
+  action moveToParent(slot: Slot): bool = returnValue(slot, 1)
+
+  action callWithBorrowsChecked(first: Borrow, second: Borrow, skipBorrowDisjointnessBug: bool): bool = {
+    val borrows = budget.borrows.concat([first, second])
+    if (skipBorrowDisjointnessBug or disjointBorrows(borrows)) update(budget.with("borrows", borrows))
     else record(budget, AliasedBorrow)
+  }
   action callWithBorrows(first: Borrow, second: Borrow): bool = callWithBorrowsChecked(first, second, false)
 
   action endCall =
-    if (budget.borrowCount == 0) disabled else update(popBorrows(budget))
+    if (budget.borrows.length() == 0) disabled
+    else {
+      val keep = if (budget.borrows.length() >= 2) budget.borrows.length() - 2 else 0
+      update(budget.with("borrows", budget.borrows.slice(0, keep)))
+    }
 
-  action chooseBorrow(slot: int, slots: Set[int], skipBorrowDisjointnessBug: bool): bool = {
+  action chooseLocalAction(slots: Set[Slot], depth: int, skipBorrowDisjointnessBug: bool): bool = {
+    nondet slot = slots.oneOf()
     nondet other = slots.oneOf()
     nondet firstMode = Set(Read, Edit).oneOf()
     nondet secondMode = Set(Read, Edit).oneOf()
-    callWithBorrowsChecked({ root: localAt(budget, slot).root, mode: firstMode },
-      { root: localAt(budget, other).root, mode: secondMode }, skipBorrowDisjointnessBug)
-  }
-
-  action chooseLocalAction(slots: Set[int], depth: int, skipBorrowDisjointnessBug: bool): bool = {
-    nondet slot = slots.oneOf()
     any {
       cloneHandle(slot), cowMutate(slot), takeMust(slot),
-      returnValue(slot, depth),
-      if (budget.borrowCount + 2 <= MAX_BORROWS)
-        chooseBorrow(slot, slots, skipBorrowDisjointnessBug)
+      moveToParent(slot), returnValue(slot, depth),
+      if (budget.borrows.length() + 2 <= MAX_BORROWS)
+        callWithBorrowsChecked({ root: localAt(budget, slot).root, mode: firstMode },
+          { root: localAt(budget, other).root, mode: secondMode }, skipBorrowDisjointnessBug)
       else disabled,
     }
   }
 
   action stepWith(omitFinalCleanup: bool, skipBorrowDisjointnessBug: bool): bool =
-    if (budget.scopeCount == 0) enterScope
+    if (budget.frames.length() == 0) enterScope
     else {
       val slots = visibleSlots(budget)
-      nondet depth = Set(1, 2, 3, 4).filter(d => d <= budget.scopeCount).oneOf()
+      nondet depth = 1.to(MAX_SCOPES).filter(d => d <= budget.frames.length()).oneOf()
       nondet mustConsume = Set(false, true).oneOf()
       any {
         enterScope, allocBlock(mustConsume), exitScope, earlyReturn(depth, omitFinalCleanup),

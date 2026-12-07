@@ -137,6 +137,23 @@ impl Expr {
         }
     }
 
+    /// Value of a direct or negated integer literal, without evaluating arithmetic.
+    #[must_use]
+    pub fn integer_literal(&self) -> Option<i128> {
+        match self {
+            Self::IntLit(value, _) => Some(*value),
+            Self::Unary {
+                op: UnaryOp::Neg,
+                expr,
+                ..
+            } => match expr.as_ref() {
+                Self::IntLit(value, _) => value.checked_neg(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// True if this expression consists solely of untyped numeric literals and arithmetic.
     #[must_use]
     pub fn is_untyped_numeric(&self) -> bool {
