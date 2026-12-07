@@ -1,6 +1,6 @@
 # SAL (Symbol-Addressed Language) — Mandatory Agent Context
 
-Read `AGENTS.md`, `docs/SYMBOL_STORE_CONTRACT.md`, `docs/SPEC.md`, `docs/SAL_CHEATSHEET.md`, and `docs/FORMAL_VERIFICATION.md` before making changes.
+Read `AGENTS.md`, `docs/reference/SYMBOL_STORE_CONTRACT.md`, `docs/reference/SPEC.md`, `docs/reference/CHEATSHEET.md`, and `docs/explanation/FORMAL_VERIFICATION.md` before making changes.
 
 ## Non-Negotiable Core Identity
 1. **WE DO NOT USE FILES.** SAL is 100% symbol-addressed — NEVER a file-based language. Never add `import`, `mod`, `#include`, file-private visibility, directory-based module discovery, file-order dependence, or file-scanning fallback paths.
@@ -14,7 +14,7 @@ Read `AGENTS.md`, `docs/SYMBOL_STORE_CONTRACT.md`, `docs/SPEC.md`, `docs/SAL_CHE
 6. **Private repo:** SAL is 100% PRIVATE. Never mention `sal`, `sal-core`, `sal-sace`, or SAL paths inside the public `sace` repo.
 
 ## Workflow & Verification Rules
-- **Keep `docs/SAL_CHEATSHEET.md` accurate and up to date:** Any change to SAL syntax, keywords, types, parameter modes, effects, or verified guarantees MUST update `docs/SAL_CHEATSHEET.md` in the same commit or wave.
+- **Keep `docs/reference/CHEATSHEET.md` accurate and up to date:** Any change to SAL syntax, keywords, types, parameter modes, effects, or verified guarantees MUST update `docs/reference/CHEATSHEET.md` in the same commit or wave.
 - Edit strictly via `sgp --repo sal` on `main` (distinct `SACE_SGP_SESSION` per agent, no Git worktrees, small compiling slices).
 - Respect `sace.toml` hard caps (`max_container_lines = 450`, `max_symbol_lines = 120` — keep `.lean`/`.qnt`/`.sh`/text files <= 115 lines), `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`panic!()` in `src/`, deterministic `BTreeMap`/`BTreeSet`.
 - Spec-first verification: prove ideal laws in Lean 4 (`proofs/SAL/`, zero `sorry`/`admit`/custom axioms) and Quint (`models/`, nondeterministic planted negative bugs), and add failing-before regression tests for every bug fix.
