@@ -72,7 +72,7 @@ fn emit_add_sub_helper(out: &mut String, w: IntWidth, is_add: bool) {
     let name = if is_add { format!("SAL_ADD_{ty}") } else { format!("SAL_SUB_{ty}") };
     let min_l = st_min_lit(w);
     let max_l = w.max_val();
-    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR");
+    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
     if w.is_signed() {
         let cond = if is_add {
             format!("((b > 0) AND (a > ({max_l} - b))) OR ((b < 0) AND (a < ({min_l} - b)))")
@@ -95,7 +95,7 @@ fn emit_mul_helper(out: &mut String, w: IntWidth) {
     let name = format!("SAL_MUL_{ty}");
     let min_l = st_min_lit(w);
     let max_l = w.max_val();
-    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR");
+    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
     if w.is_signed() {
         let _ = writeln!(out, "    IF (a = 0) OR (b = 0) THEN\n        {name} := 0;\n        RETURN;\n    END_IF;");
         let _ = writeln!(out, "    IF ((a = {min_l}) AND (b = -1)) OR ((b = {min_l}) AND (a = -1)) THEN");
@@ -123,7 +123,7 @@ fn emit_div_mod_helper(out: &mut String, w: IntWidth, is_div: bool) {
     let ty = st_int_width(w);
     let name = if is_div { format!("SAL_DIV_{ty}") } else { format!("SAL_MOD_{ty}") };
     let min_l = st_min_lit(w);
-    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR");
+    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\n    b : {ty};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
     let _ = writeln!(out, "    IF b = 0 THEN");
     emit_fault_ret(out, &name, 2);
     let _ = writeln!(out, "    END_IF;");
@@ -139,7 +139,7 @@ fn emit_div_mod_helper(out: &mut String, w: IntWidth, is_div: bool) {
 fn emit_neg_helper(out: &mut String, w: IntWidth) {
     let ty = st_int_width(w);
     let name = format!("SAL_NEG_{ty}");
-    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\nEND_VAR");
+    let _ = writeln!(out, "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
     let _ = writeln!(out, "    IF a = {} THEN", st_min_lit(w));
     emit_fault_ret(out, &name, 1);
     let _ = writeln!(out, "    END_IF;\n    {name} := -a;\nEND_FUNCTION\n");
@@ -149,7 +149,7 @@ fn emit_int_cast_helper(out: &mut String, sw: IntWidth, dw: IntWidth) {
     let st = st_int_width(sw);
     let dt = st_int_width(dw);
     let name = format!("SAL_CAST_{st}_TO_{dt}");
-    let _ = writeln!(out, "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {st};\nEND_VAR");
+    let _ = writeln!(out, "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {st};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
     let cond = match (sw.is_signed(), dw.is_signed()) {
         (true, true) => format!("(v < {}) OR (v > {})", st_min_lit(dw), dw.max_val()),
         (false, _) => format!("v > {}", dw.max_val()),
@@ -176,7 +176,7 @@ fn emit_float_cast_helper(out: &mut String, is_f32: bool, dst: IntWidth) {
         IntWidth::UInt32 => (">", "-1.0", "4294967296.0"),
         IntWidth::UInt64 => (">", "-1.0", "18446744073709551616.0"),
     };
-    let _ = writeln!(out, "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {src};\nEND_VAR");
+    let _ = writeln!(out, "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {src};\nEND_VAR\nVAR\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0;\nEND_VAR");
     let _ = writeln!(out, "    IF NOT ((v {lo_op} {lo}) AND (v < {hi})) THEN");
     emit_fault_ret(out, &name, 3);
     let _ = writeln!(out, "    END_IF;\n    {name} := {src}_TO_{dt}(TRUNC(v));\nEND_FUNCTION\n");
@@ -186,9 +186,6 @@ pub fn emit_st_checked_helpers(out: &mut String, used: &BTreeSet<StHelper>) {
     if used.is_empty() {
         return;
     }
-    out.push_str(
-        "VAR_GLOBAL\n    SAL_FAULT : BOOL := FALSE;\n    SAL_FAULT_CODE : DINT := 0; (* 1=overflow, 2=div_by_zero, 3=out_of_range *)\nEND_VAR\n\n",
-    );
     for &helper in used {
         match helper {
             StHelper::Add(w) => emit_add_sub_helper(out, w, true),

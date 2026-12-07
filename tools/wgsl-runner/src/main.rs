@@ -88,7 +88,7 @@ fn find_entry_sig(src: &str, wanted: Option<&str>) -> Result<(String, String, bo
 }
 
 fn wrap_shader(src: &str, wanted_entry: Option<&str>) -> Result<String, String> {
-    if src.contains("fn __sal_main") {
+    if src.contains("fn sal_runner_main") {
         return Ok(src.to_string());
     }
     let (name, params_str, has_ret) = find_entry_sig(src, wanted_entry)?;
@@ -101,26 +101,26 @@ fn wrap_shader(src: &str, wanted_entry: Option<&str>) -> Result<String, String> 
         let ty = raw_ty.trim();
         if let Some(inner) = ty.strip_prefix("ptr<function,").and_then(|s| s.strip_suffix('>')) {
             let inner = inner.trim();
-            let _ = writeln!(decls, "    var __arg{idx}: {inner} = {inner}();");
-            call_args.push(format!("&__arg{idx}"));
+            let _ = writeln!(decls, "    var sal_arg{idx}: {inner} = {inner}();");
+            call_args.push(format!("&sal_arg{idx}"));
         } else {
-            let _ = writeln!(decls, "    var __arg{idx}: {ty} = {ty}();");
-            call_args.push(format!("__arg{idx}"));
+            let _ = writeln!(decls, "    var sal_arg{idx}: {ty} = {ty}();");
+            call_args.push(format!("sal_arg{idx}"));
         }
     }
     let fault_expr = if src.contains("var<private> sal_fault") { "i32(sal_fault)" } else { "0" };
     let call_line = if has_ret {
-        format!("    let __sal_r: i32 = i32({name}({}));", call_args.join(", "))
+        format!("    let sal_runner_res: i32 = i32({name}({}));", call_args.join(", "))
     } else {
-        format!("    {name}({});\n    let __sal_r: i32 = 0;", call_args.join(", "))
+        format!("    {name}({});\n    let sal_runner_res: i32 = 0;", call_args.join(", "))
     };
     Ok(format!(
-        "{src}\n@group(0) @binding(0) var<storage, read_write> __sal_out: array<i32, 2>;\n\n\
+        "{src}\n@group(0) @binding(0) var<storage, read_write> sal_runner_out: array<i32, 2>;\n\n\
          @compute @workgroup_size(1)\n\
-         fn __sal_main() {{\n\
+         fn sal_runner_main() {{\n\
          {decls}{call_line}\n\
-             __sal_out[0] = __sal_r;\n\
-             __sal_out[1] = {fault_expr};\n\
+             sal_runner_out[0] = sal_runner_res;\n\
+             sal_runner_out[1] = {fault_expr};\n\
          }}\n"
     ))
 }
@@ -165,7 +165,7 @@ async fn run_shader(wgsl: &str) -> Result<(i32, i32), String> {
         label: Some("sal-compute"),
         layout: None,
         module: &module,
-        entry_point: Some("__sal_main"),
+        entry_point: Some("sal_runner_main"),
         compilation_options: wgpu::PipelineCompilationOptions::default(),
         cache: None,
     });

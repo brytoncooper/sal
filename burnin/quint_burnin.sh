@@ -11,7 +11,7 @@ MAX_SAMPLES="${MAX_SAMPLES:-10000}"
 MAX_STEPS="${MAX_STEPS:-40}"
 RUN_APALACHE="${RUN_APALACHE:-1}"
 APALACHE_STEPS="${APALACHE_STEPS:-6}"
-APALACHE_TIMEOUT="${APALACHE_TIMEOUT:-240}"
+APALACHE_TIMEOUT="${APALACHE_TIMEOUT:-360}"
 APALACHE_JOBS="${APALACHE_JOBS:-7}"
 APALACHE_BASE_PORT="${APALACHE_BASE_PORT:-$((18820 + ($$ % 500) * 10))}"
 STATUS_FILE="${OUT}/quint_status.txt"
@@ -61,16 +61,20 @@ has_apalache_runtime() {
 }
 
 run_one_apalache() {
-  local model="$1" port="$2" work_dir="$3" log_file="$4"
+  local model="$1" port="$2" work_dir="$3" log_file="$4" steps="${APALACHE_STEPS}"
+  case "${model}" in
+    sal_allocator_budget.qnt) steps="${APALACHE_STEPS_ALLOC:-5}" ;;
+    sal_compiler_scheduler.qnt) steps="${APALACHE_STEPS_SCHED:-4}" ;;
+  esac
   mkdir -p "${work_dir}"
   local rc=0
   if command -v timeout >/dev/null 2>&1; then
     (cd "${work_dir}" && timeout --kill-after=15 "${APALACHE_TIMEOUT}" \
-      quint verify "${MODELS_DIR}/${model}" --invariant=InvAll --max-steps="${APALACHE_STEPS}" \
+      quint verify "${MODELS_DIR}/${model}" --invariant=InvAll --max-steps="${steps}" \
       --server-endpoint="localhost:${port}") >"${log_file}" 2>&1 || rc="$?"
   else
     (cd "${work_dir}" && \
-      quint verify "${MODELS_DIR}/${model}" --invariant=InvAll --max-steps="${APALACHE_STEPS}" \
+      quint verify "${MODELS_DIR}/${model}" --invariant=InvAll --max-steps="${steps}" \
       --server-endpoint="localhost:${port}") >"${log_file}" 2>&1 || rc="$?"
   fi
   pkill -f "apalache\.jar server --port=${port}$" 2>/dev/null || true

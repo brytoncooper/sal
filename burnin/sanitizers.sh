@@ -97,15 +97,15 @@ run_san_suite() {
 }
 
 # AddressSanitizer suites (sal-core, sal-sace, targeted sal-codegen runtime/JIT/WASM/emitter tests).
-run_san_suite asan sal-core "${SAN_TARGET_BASE}/asan" -p sal-core
-run_san_suite asan sal-sace "${SAN_TARGET_BASE}/asan" -p sal-sace
+run_san_suite asan sal-core "${SAN_TARGET_BASE}/asan" -p sal-core --lib --tests
+run_san_suite asan sal-sace "${SAN_TARGET_BASE}/asan" -p sal-sace --lib --tests
 run_san_suite asan sal-codegen "${SAN_TARGET_BASE}/asan" -p sal-codegen \
   --lib --test runtime_rt --test pool_cow_exec --test native_exec --test wasm_exec \
   --test backend_hardening --test emit_hardening
 
 # ThreadSanitizer suites (sal-core, sal-sace, targeted sal-codegen runtime/emitter tests).
-run_san_suite tsan sal-core "${SAN_TARGET_BASE}/tsan" -p sal-core
-run_san_suite tsan sal-sace "${SAN_TARGET_BASE}/tsan" -p sal-sace
+run_san_suite tsan sal-core "${SAN_TARGET_BASE}/tsan" -p sal-core --lib --tests
+run_san_suite tsan sal-sace "${SAN_TARGET_BASE}/tsan" -p sal-sace --lib --tests
 run_san_suite tsan sal-codegen "${SAN_TARGET_BASE}/tsan" -p sal-codegen \
   --lib --test runtime_rt --test backend_hardening --test emit_hardening
 

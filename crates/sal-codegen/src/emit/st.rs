@@ -334,7 +334,7 @@ pub fn emit(module: &Module, ctx: &EmitContext) -> Result<String, EmitError> {
             let ft = st_type(&f.ty, ctx)?;
             let _ = writeln!(out, "    {} : {ft};", f.name);
         }
-        out.push_str("END_STRUCT\nEND_TYPE\n\n");
+        out.push_str("END_STRUCT;\nEND_TYPE\n\n");
     }
 
     let mut trk = StModuleTracker { helpers: BTreeSet::new(), ctors: BTreeSet::new() };

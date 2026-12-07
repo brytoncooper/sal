@@ -183,7 +183,7 @@ print_toolchain_matrix() {
   fi
   st_naga="$(command -v naga >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   if command -v sal-wgsl-runner >/dev/null 2>&1 \
-    && { [[ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]] || [[ -n "${VK_ICD_FILENAMES:-}" ]]; }; then
+    && { compgen -G "/usr/share/vulkan/icd.d/lvp_icd*.json" >/dev/null 2>&1 || [[ -n "${VK_ICD_FILENAMES:-}" ]]; }; then
     st_wgsl_exec='[ACTIVE]'
   else
     st_wgsl_exec='[MISSING]'
