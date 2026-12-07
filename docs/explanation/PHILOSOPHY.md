@@ -27,9 +27,16 @@ This costs time up front. It makes failures attributable to a rule, a model, or 
 | `'a` lifetimes | `read`, exclusive `edit`, and ownership transfer with `take`. |
 | Tracing GC pauses in the SAL runtime | Scope-based drops, copy-on-write, and explicit pools. |
 | Hidden I/O | Checked effect budgets and explicit host interfaces. |
+| Proof claims across foreign calls | **Phase 1.1 (planned).** `effects [ffi]` marks unverified OS, C, and TLS code as a trust boundary. |
 | Silent integer overflow | Checked arithmetic with a target-defined fault path. |
 | File-order compilation and headers | Stable symbol IDs and resolved dependencies. |
 
-In **Phase 0**, nominal units keep dollars distinct from milliseconds, and `Decimal` gives supported arithmetic exact base-10 semantics within its range. The checker tracks `must` obligations and restricts covered secret flows. **Phase 1 (planned)** adds typed outcomes and practical libraries with explicit host effects. Generated programs on managed platforms still run under the host's memory manager.
+In **Phase 0**, nominal units keep dollars distinct from milliseconds, and `Decimal` gives supported arithmetic exact base-10 semantics within its range. The checker tracks `must` obligations and restricts covered secret flows. **Phase 1.1 (planned)** adds typed outcomes and practical libraries with explicit host effects. Generated programs on managed platforms still run under the host's memory manager.
+
+## Performance-verifiable core
+
+**Phase 3 (planned).** Decidable compile-time `guarantees` contracts let engineers and agents declare `alloc = 0`, `rc = 0`, `locks = 0`, or `no_recursion`. A change that breaks one of those promises fails the build.
+
+SAL rules out undecidable general `O(n)` provers, opaque global ILP cost solvers, whole-compiler CompCert-style proof requirements, and effect-polymorphic continuations and trait solvers. Phase 4+ can add targeted optimizations and proofs as workloads justify them. [Roadmap](../ROADMAP.md)
 
 [Try the ledger](../tutorials/FIRST_PROGRAM.md) · [Ownership and concurrency](CONCURRENCY.md)

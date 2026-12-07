@@ -5,7 +5,7 @@
 
 # Concurrency in SAL
 
-In **Phase 0 (live)**, a host can call compiled SAL on multiple OS threads when its backend and runtime contracts allow it. A host can hand each worker a different shard of input, give it independent writable outputs, and combine those outputs in a defined order. A WASM host can run separate instances on separate workers. **Phase 3 (planned)** brings scoped tasks, channels, and scheduling into SAL.
+In **Phase 0 (live)**, a host can call compiled SAL on multiple OS threads when its backend and runtime contracts allow it. A host can hand each worker a different shard of input, give it independent writable outputs, and combine those outputs in a defined order. A WASM host can run separate instances on separate workers. **Phase 3 (planned)** brings lightweight fibers, scoped tasks, and typed channels into SAL.
 
 ## Where data races come from
 
@@ -16,7 +16,7 @@ A data race occurs when two threads access the same memory, at least one access 
 | C / C++ | Conflicting non-atomic accesses can cause undefined behavior. | Locks, atomics, object lifetimes, and runtime race hunting. |
 | Go | Shared-memory races can compile. | Locks, channels, atomics, and a tracing GC. |
 | Rust | Safe Rust rules out data races with borrowing and thread-safety bounds. | Borrow splitting, lifetimes, `Send`/`Sync`, and synchronized sharing. |
-| **SAL** | The checked core rules out shared mutable aliases. | **`read` / `edit` / `take`**. |
+| **SAL** | Exclusive mutation in the checked core. | `read` / `edit` / `take`. |
 
 ## How values keep mutation local
 
@@ -28,7 +28,9 @@ Pure-by-default calls rule out hidden I/O and ambient mutable state in the check
 
 ## Structured concurrency and zero function coloring
 
-**Phase 3 (planned).** A parent scope owns each spawned task. The scope can exchange values through typed channels and joins every child before returning. On cancellation, it signals children and waits for cleanup before joining. Sending a linear `must` value with `take` moves the obligation too. Failed delivery or cancellation needs a defined owner for that obligation.
+**Phase 1.0 (planned).** Model cancellation in Quint and Lean 4 before implementing the runtime. Every live linear `must` handle has exactly one accountable owner across every transition, including failed delivery and asynchronous cancellation. A successful `take` transfers the obligation. Consumption discharges it.
+
+**Phase 3 (planned).** A parent scope owns its spawned tasks. Tasks exchange values through typed channels. On cancellation, the parent signals its children, waits for cleanup, and joins them before returning.
 
 ```mermaid
 flowchart TD
@@ -44,7 +46,7 @@ flowchart TD
     class joinChildren,scopeExit outcome
 ```
 
-Zero function coloring keeps ordinary call syntax when a function can wait. The planned scheduler suspends the current task at a supported wait and runs another task on that worker. The function's effect budget still declares what it may do, such as file or network I/O, and callers must permit those effects.
+Lightweight fibers suspend at supported I/O waits so another task can run on the same worker. The compiler derives a `may_suspend` bit and propagates it through calls. Call syntax stays uniform, with zero function coloring. Effect budgets still govern file and network I/O. Phase 4+ can use the bit to lower hot paths to stackless continuations.
 
 ## Replay schedules and pin live code
 
@@ -57,8 +59,8 @@ Epoch-pinned hot-swap lets an active call finish on the version it entered. Afte
 | Capability | Phase 0 (live) | Phase 3 (planned) |
 | --- | --- | --- |
 | Multicore execution | Host-owned workers. | Scoped SAL tasks and work stealing. |
-| Ownership | Checked parameter modes and effect budgets. | Typed channels and transfers across tasks. |
-| Waiting | Effect contracts and modeled transitions. | Cooperative waits, cancellation, and joins. |
+| Ownership | Checked parameter modes and effect budgets. | One accountable owner through transfer and cancellation. |
+| Waiting | Effect contracts and modeled transitions. | Fibers suspend at supported waits. |
 | Replay | Seeded models and stress harnesses. | Replay application tasks and injected effects. |
 | Hot-swap | Epoch model, proofs, and WASM harness. | Lock-free dispatch and epoch retirement in SACE. |
 
