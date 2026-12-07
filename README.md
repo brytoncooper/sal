@@ -43,7 +43,7 @@ SAL starts with checked values and a symbol graph. It specifies core laws in Lea
 
 ```mermaid
 flowchart LR
-    graph["Typed Symbol Graph<br/>(SACE / SalStore)"] --> core["Checked Core & Canonical IR"]
+    symGraph["Typed Symbol Graph<br/>(SACE / SalStore)"] --> core["Checked Core & Canonical IR"]
     core --> oracle["4-Layer Oracle<br/>sal-interp · Lean 4 · Python / 10-Target Parity · Metamorphic"]
     core -.-> models["Quint / Apalache<br/>Bounded model checking"]
     class models cream
@@ -53,7 +53,7 @@ flowchart LR
     classDef slate fill:#171B20,color:#F4EBD9,stroke:#477F91
     classDef teal fill:#477F91,color:#F8F7F4,stroke:#477F91
     classDef cream fill:#F4EBD9,color:#171B20,stroke:#C99536
-    class graph,core slate
+    class symGraph,core slate
     class oracle teal
     class native,hosts,compute cream
 ```
