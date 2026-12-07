@@ -1,18 +1,3 @@
-<div align="center">
-  <a href="../README.md">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="../assets/logo/sal-apollo-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="../assets/logo/sal-apollo-light.svg" />
-      <img alt="SAL — Symbol-Addressed Language" src="../assets/logo/sal-apollo-dark.svg" height="52" />
-    </picture>
-  </a>
-  <br />
-  <br />
-  <sub>[Home](../README.md) · [Cheat Sheet](SAL_CHEATSHEET.md) · [Spec](SPEC.md) · [Philosophy](PHILOSOPHY.md) · [Verification](FORMAL_VERIFICATION.md) · [Concurrency](CONCURRENCY.md) · [Roadmap](ROADMAP.md) · [Brand](BRAND.md)</sub>
-</div>
-
----
-
 # SAL roadmap
 
 SAL starts with checked semantics, a symbol graph, and a compiler that can exercise the same core across very different targets. The next phases turn those pieces into an application language, then a daily-driver workflow and a public release.

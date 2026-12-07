@@ -1,18 +1,3 @@
-<div align="center">
-  <a href="../README.md">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="../assets/logo/sal-apollo-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="../assets/logo/sal-apollo-light.svg" />
-      <img alt="SAL — Symbol-Addressed Language" src="../assets/logo/sal-apollo-dark.svg" height="52" />
-    </picture>
-  </a>
-  <br />
-  <br />
-  <sub>[Home](../README.md) · [Cheat Sheet](SAL_CHEATSHEET.md) · [Spec](SPEC.md) · [Philosophy](PHILOSOPHY.md) · [Verification](FORMAL_VERIFICATION.md) · [Concurrency](CONCURRENCY.md) · [Roadmap](ROADMAP.md) · [Brand](BRAND.md)</sub>
-</div>
-
----
-
 # SAL UI, Graphics & Industrial HMI Architecture
 
 This document records SAL's architectural principles for building fast, cross-platform UIs, rich animations, and zero-`eval()` industrial HMI screens without dragging HTML/CSS bloat into the language.
