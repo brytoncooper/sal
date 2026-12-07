@@ -210,7 +210,7 @@ fn spawn_single_mode(
             Mode::Emit => spawn_guarded(format!("emit-{i}"), None, Arc::clone(bugs), s, move || {
                 run_emit_worker(s, t, b, st);
             })?,
-            Mode::All => continue,
+            Mode::All | Mode::Quality => continue,
         };
         handles.push(h);
     }
@@ -218,6 +218,10 @@ fn spawn_single_mode(
 }
 
 fn run(cfg: &CliConfig) -> Result<ExitCode, String> {
+    if cfg.mode == Mode::Quality {
+        // @sace-calls run_quality
+        return run_quality(cfg);
+    }
     let telemetry = Arc::new(Telemetry::new(cfg.duration_secs, cfg.out_dir.clone())?);
     let bugs = Arc::new(BugRegistry::new(cfg.out_dir.clone(), Arc::clone(&telemetry)));
     telemetry.log_event(
@@ -292,6 +296,16 @@ fn run(cfg: &CliConfig) -> Result<ExitCode, String> {
 
 /// Parse CLI arguments and run the SAL burn-in suite.
 pub fn run_cli() -> ExitCode {
+    // Internal entry point for a bounded compiler limits probe.
+    if std::env::args_os().skip(1).eq([quality_suites::CLI_CASE_ARG]) {
+        return match quality_suites::run_adversarial_compiler_case() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(msg) => {
@@ -322,3 +336,96 @@ pub mod lean_oracle;
 pub mod sal_interp;
 pub mod metamorphic;
 pub mod quality_suites;
+
+#[derive(Debug, Default, serde::Serialize)]
+pub(crate) struct QualityTotals {
+    checked_cases: std::collections::BTreeMap<&'static str, usize>,
+    fault_backend_traps: std::collections::BTreeMap<&'static str, usize>,
+    st_unobservable: usize,
+    skipped: Vec<&'static str>,
+    failed: Vec<&'static str>,
+}
+
+// @sace-calls record_quality_result
+// @sace-calls emit_quality_summary
+// @sace-calls check_cli_compiler_limits
+fn run_quality(cfg: &CliConfig) -> Result<ExitCode, String> {
+    use quality_suites::{
+        check_boundary_torture_matrix, check_cli_compiler_limits, check_compiler_determinism,
+        check_live_hotswap_execution, check_roundtrip_idempotency,
+    };
+
+    let telemetry = Telemetry::new(0, cfg.out_dir.clone())?;
+    telemetry.log_event("start", &format!("mode=quality seed={:#x}", cfg.seed));
+    let mut totals = QualityTotals::default();
+
+    if !diff_exec::wgsl_runner_available() {
+        let reason = "WGSL execution requires a working sal-wgsl-runner";
+        if std::env::var_os("SAL_WGSL_RUNNER_BIN").is_some() {
+            record_quality_result(&telemetry, &mut totals, "wgsl_execution", Err(reason.into()));
+        } else {
+            record_quality_result(&telemetry, &mut totals, "wgsl_execution", Ok(0));
+        }
+    }
+
+    type QualityCheck = fn(u64) -> Result<usize, String>;
+    let checks: [(&str, QualityCheck); 7] = [
+        ("metamorphic", |seed| metamorphic::run_metamorphic_batch(seed, 24)),
+        ("lean_numeric", |seed| diff_ast::run_lean_numeric_parity_sample(seed, 24)),
+        ("determinism", |seed| check_compiler_determinism(seed, 16)),
+        ("roundtrip", |seed| check_roundtrip_idempotency(seed, 128)),
+        ("boundary", |_| check_boundary_torture_matrix()),
+        ("limits", |_| check_cli_compiler_limits()),
+        ("hotswap", |_| check_live_hotswap_execution()),
+    ];
+    for (suite, check) in checks {
+        record_quality_result(&telemetry, &mut totals, suite, check(cfg.seed));
+    }
+
+    let faults = diff_faults::run_fault_parity_batch(cfg.seed, 15).map(|summary| {
+        for backend in [
+            "interpreter", "jit", "wasm", "aot", "c11", "js", "rust", "swift", "kotlin", "st", "wgsl",
+        ] {
+            totals.fault_backend_traps.insert(backend, 0);
+        }
+        totals.fault_backend_traps.extend(summary.backend_traps);
+        totals.st_unobservable = summary.st_unobservable;
+        summary.cases
+    });
+    record_quality_result(&telemetry, &mut totals, "fault_parity", faults);
+    telemetry.emit_quality_summary(&totals);
+    Ok(if totals.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn record_quality_result(
+    telemetry: &Telemetry,
+    totals: &mut QualityTotals,
+    suite: &'static str,
+    result: Result<usize, String>,
+) {
+    let (kind, detail) = match result {
+        Ok(0) => {
+            totals.skipped.push(suite);
+            let reason = match suite {
+                "lean_numeric" => "build sal-lean-oracle or set SAL_LEAN_ORACLE_BIN",
+                "wgsl_execution" => "build sal-wgsl-runner or set SAL_WGSL_RUNNER_BIN",
+                _ => "no cases verified",
+            };
+            ("quality_skip", format!("{suite} skipped: {reason}"))
+        }
+        Ok(count) => {
+            totals.checked_cases.insert(suite, count);
+            ("quality_pass", format!("{suite}: verified {count} cases"))
+        }
+        Err(error) => {
+            totals.failed.push(suite);
+            ("quality_fail", format!("{suite}: {error}"))
+        }
+    };
+    eprintln!("[quality] {detail}");
+    telemetry.log_event(kind, &detail);
+}

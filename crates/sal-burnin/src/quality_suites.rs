@@ -7,6 +7,7 @@ mod swap;
 
 pub use boundary::check_boundary_torture_matrix;
 pub use limits::{check_adversarial_compiler_limits, run_adversarial_compiler_case};
+pub(crate) use limits::{CLI_CASE_ARG, check_cli_compiler_limits};
 pub use roundtrip::{check_compiler_determinism, check_roundtrip_idempotency};
 pub use swap::check_live_hotswap_execution;
 

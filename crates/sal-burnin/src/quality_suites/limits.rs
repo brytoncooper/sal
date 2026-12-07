@@ -18,6 +18,7 @@ const CASES: [&str; 8] = [
     "parameters",
 ];
 
+pub(crate) const CLI_CASE_ARG: &str = "--adversarial-compiler-child";
 const CASE_ENV: &str = "SAL_PHASE0_COMPILER_CASE";
 const CASE_BUDGET: Duration = Duration::from_secs(3);
 
@@ -79,12 +80,23 @@ fn source_for_case(case: &str) -> Option<String> {
 /// # Errors
 /// Reports all cases that timed out, crashed, or failed to execute.
 pub fn check_adversarial_compiler_limits(executable: &Path) -> Result<usize, String> {
+    check_limits(
+        executable,
+        &["--exact", "adversarial_compiler_child", "--nocapture"],
+    )
+}
+
+// @sace-calls check_limits
+pub(crate) fn check_cli_compiler_limits() -> Result<usize, String> {
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    check_limits(&executable, &[CLI_CASE_ARG])
+}
+
+fn check_limits(executable: &Path, args: &[&str]) -> Result<usize, String> {
     let mut failures = Vec::new();
     for case in CASES {
         let mut command = Command::new(executable);
-        command
-            .args(["--exact", "adversarial_compiler_child", "--nocapture"])
-            .env(CASE_ENV, case);
+        command.args(args).env(CASE_ENV, case);
         match run_cmd_with_timeout(&mut command, None, CASE_BUDGET, case) {
             Ok(output)
                 if output.status.success()

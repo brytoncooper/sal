@@ -12,7 +12,7 @@ fn int_source(body: &str) -> String {
 }
 
 fn emit_boundaries(module: &Module, expected: Option<i64>) -> Result<(), String> {
-    use crate::diff_emit::{validate_wgsl_source, verify_emitted_targets};
+    use crate::diff_emit::{validate_wgsl_parity, verify_emitted_targets};
     use sal_codegen::EmitTarget;
 
     let mut all_host_targets = true;
@@ -20,7 +20,7 @@ fn emit_boundaries(module: &Module, expected: Option<i64>) -> Result<(), String>
         match emit_module(module, target) {
             Ok(source) if source.contains("entry") => {
                 if target == EmitTarget::Wgsl {
-                    validate_wgsl_source(&source, true, "phase0_boundary")
+                    validate_wgsl_parity(module, &source, "entry", true, "phase0_boundary")
                         .map_err(|(kind, detail)| format!("{kind}: {detail}"))?;
                 }
             }
@@ -35,7 +35,7 @@ fn emit_boundaries(module: &Module, expected: Option<i64>) -> Result<(), String>
     if let Some(expected) = expected
         && all_host_targets
     {
-        verify_emitted_targets(module, expected, true, "shrink_phase0_boundary")
+        verify_emitted_targets(module, expected, true, "phase0_boundary")
             .map_err(|(kind, detail)| format!("{kind}: {detail}"))?;
     }
     Ok(())

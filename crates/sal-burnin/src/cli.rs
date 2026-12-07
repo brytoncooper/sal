@@ -13,6 +13,7 @@ pub enum Mode {
     Sace,
     Aot,
     Emit,
+    Quality,
 }
 
 fn parse_mode(raw: &str) -> Result<Mode, String> {
@@ -24,8 +25,9 @@ fn parse_mode(raw: &str) -> Result<Mode, String> {
         "sace" => Ok(Mode::Sace),
         "aot" => Ok(Mode::Aot),
         "emit" => Ok(Mode::Emit),
+        "quality" => Ok(Mode::Quality),
         other => Err(format!(
-            "unknown --mode `{other}` (expected all|diff|hostile|concurrency|sace|aot|emit)"
+            "unknown --mode `{other}` (expected all|diff|hostile|concurrency|sace|aot|emit|quality)"
         )),
     }
 }
@@ -48,7 +50,8 @@ pub fn usage() -> &'static str {
      Options:\n\
        --duration <secs>       Burn-in duration in seconds (default: 60)\n\
        --threads <n>           Worker thread count (default: available CPU cores)\n\
-       --mode <mode>           all|diff|hostile|concurrency|sace|aot|emit (default: all)\n\
+       --mode <mode>           all|diff|hostile|concurrency|sace|aot|emit|quality (default: all)\n\
+                               quality runs one seeded pass (independent of duration and threads)\n\
        --out <dir>             Output dir for status.json, events.jsonl, bugs/ (default: ./burnin-out)\n\
        --seed <u64>            Base deterministic seed (decimal or 0x hex)\n\
        --sace-symbols <n>      SACE graph symbol count (default: 5000)\n\

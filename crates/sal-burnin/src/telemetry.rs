@@ -130,12 +130,14 @@ pub struct SaceLatencyUs {
 }
 
 #[derive(Debug, Serialize)]
-struct StatusFile {
+struct StatusFile<'a> {
     elapsed_secs: u64,
     remaining_secs: u64,
     duration_secs: u64,
     finished: bool,
     totals: CounterValues,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<&'a crate::QualityTotals>,
     rates_per_sec: CounterValues,
     sace_latency_us: SaceLatencyUs,
 }
@@ -309,7 +311,7 @@ impl Telemetry {
         }
     }
 
-    fn write_status_locked(&self, status: &StatusFile) {
+    fn write_status_locked(&self, status: &StatusFile<'_>) {
         let Ok(json) = serde_json::to_string_pretty(status) else {
             return;
         };
@@ -321,6 +323,16 @@ impl Telemetry {
     }
 
     pub fn emit_tick(&self, prev: CounterValues, dt_ms: u64, finished: bool) -> CounterValues {
+        // @sace-calls emit_status
+        self.emit_status(prev, dt_ms, finished, None)
+    }
+
+    pub(crate) fn emit_quality_summary(&self, totals: &crate::QualityTotals) {
+        let elapsed_ms = u64::try_from(self.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.emit_status(CounterValues::default(), elapsed_ms, true, Some(totals));
+    }
+
+    fn emit_status(&self, prev: CounterValues, dt_ms: u64, finished: bool, quality: Option<&crate::QualityTotals>) -> CounterValues {
         let cur = self.snapshot();
         let elapsed_secs = self.started.elapsed().as_secs();
         let remaining_secs = self.duration_secs.saturating_sub(elapsed_secs);
@@ -335,6 +347,7 @@ impl Telemetry {
             duration_secs: self.duration_secs,
             finished,
             totals: cur,
+            quality,
             rates_per_sec: rates,
             sace_latency_us: lat,
         };

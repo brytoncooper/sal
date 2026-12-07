@@ -16,8 +16,8 @@ INSTALL_SWIFT="${INSTALL_SWIFT:-1}"
 INSTALL_KOTLIN="${INSTALL_KOTLIN:-1}"
 INSTALL_ST="${INSTALL_ST:-1}"
 INSTALL_WGSL_EXEC="${INSTALL_WGSL_EXEC:-1}"
-RUN_SANITIZERS="${RUN_SANITIZERS:-1}"
-RUN_LIBFUZZER="${RUN_LIBFUZZER:-1}"
+ENABLE_NIGHTLY_FUZZ="${ENABLE_NIGHTLY_FUZZ:-0}"
+ENABLE_NIGHTLY_SANITIZERS="${ENABLE_NIGHTLY_SANITIZERS:-0}"
 FUZZ_SECS="${FUZZ_SECS:-30}"
 OUT="${OUT:-${REPO_ROOT}/burnin-results}"
 TARBALL="${TARBALL:-${REPO_ROOT}/burnin-results.tar.gz}"
@@ -162,8 +162,14 @@ install_toolchains() {
   install_kotlin
   install_swift
   install_matiec
-  install_wgsl_exec
-  install_nightly_and_fuzz
+  if [[ "${INSTALL_WGSL_EXEC}" == "1" ]] && command -v apt-get >/dev/null 2>&1 \
+    && ! compgen -G "/usr/share/vulkan/icd.d/lvp_icd*.json" >/dev/null; then
+    ${SUDO} apt-get update -qq
+    ${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mesa-vulkan-drivers
+  fi
+  if [[ "${ENABLE_NIGHTLY_SANITIZERS}" == "1" || "${ENABLE_NIGHTLY_FUZZ}" == "1" ]]; then
+    RUN_SANITIZERS="${ENABLE_NIGHTLY_SANITIZERS}" RUN_LIBFUZZER="${ENABLE_NIGHTLY_FUZZ}" install_nightly_and_fuzz
+  fi
 }
 
 print_toolchain_matrix() {
@@ -182,8 +188,7 @@ print_toolchain_matrix() {
     st_st_exec='[MISSING]'
   fi
   st_naga="$(command -v naga >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
-  if command -v sal-wgsl-runner >/dev/null 2>&1 \
-    && { compgen -G "/usr/share/vulkan/icd.d/lvp_icd*.json" >/dev/null 2>&1 || [[ -n "${VK_ICD_FILENAMES:-}" ]]; }; then
+  if [[ -x "${SAL_WGSL_RUNNER_BIN}" ]]; then
     st_wgsl_exec='[ACTIVE]'
   else
     st_wgsl_exec='[MISSING]'
@@ -191,8 +196,10 @@ print_toolchain_matrix() {
   if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
     has_nightly=1
   fi
-  st_san="$([[ "${RUN_SANITIZERS}" == "1" && "${has_nightly}" -eq 1 ]] && echo '[ACTIVE]' || echo '[MISSING]')"
-  st_fuzz="$([[ "${RUN_LIBFUZZER}" == "1" && "${has_nightly}" -eq 1 ]] && command -v cargo-fuzz >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
+  st_san="$([[ "${ENABLE_NIGHTLY_SANITIZERS}" == "1" && "${has_nightly}" -eq 1 ]] && echo '[ACTIVE]' || echo '[MISSING]')"
+  st_fuzz="$([[ "${ENABLE_NIGHTLY_FUZZ}" == "1" && "${has_nightly}" -eq 1 ]] && command -v cargo-fuzz >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
+  if [[ "${ENABLE_NIGHTLY_SANITIZERS}" != "1" ]]; then st_san='[DISABLED]'; fi
+  if [[ "${ENABLE_NIGHTLY_FUZZ}" != "1" ]]; then st_fuzz='[DISABLED]'; fi
   st_lake="$(command -v lake >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   st_quint="$(command -v quint >/dev/null 2>&1 && echo '[ACTIVE]' || echo '[MISSING]')"
   if command -v java >/dev/null 2>&1 && { command -v apalache-mc >/dev/null 2>&1 || [[ -n "${APALACHE_HOME:-}" ]] \
@@ -227,6 +234,8 @@ print_toolchain_matrix() {
 }
 
 mkdir -p "${OUT}"
+OUT="$(cd -- "${OUT}" && pwd)"
+export RUSTUP_TOOLCHAIN=stable
 setup_nvme
 install_toolchains
 export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.elan/bin:${PATH}"
@@ -237,33 +246,56 @@ if [[ -f "${HOME}/.local/share/matiec/lib/ieclib.txt" ]]; then
   export MATIEC_INCLUDE_PATH="${HOME}/.local/share/matiec/lib"
 fi
 cd "${REPO_ROOT}"
+mkdir -p "${CARGO_TARGET_DIR:-target}"
+CARGO_TARGET_DIR="$(cd -- "${CARGO_TARGET_DIR:-target}" && pwd)"
+export CARGO_TARGET_DIR
 cargo build --release -p sal-burnin
+cargo build --release --manifest-path tools/wgsl-runner/Cargo.toml
+export SAL_WGSL_RUNNER_BIN="${CARGO_TARGET_DIR}/release/sal-wgsl-runner"
+"${SAL_WGSL_RUNNER_BIN}" --version
+if [[ -z "${VK_DRIVER_FILES:-}" && -z "${VK_ICD_FILENAMES:-}" ]]; then
+  for icd in /usr/share/vulkan/icd.d/lvp_icd*.json; do
+    [[ -f "${icd}" ]] || continue
+    export VK_DRIVER_FILES="${icd}"
+    break
+  done
+fi
+
+# lean_verify performs a clean Lake build, including the default sal-lean-oracle target.
+# Finish that build before any test can launch the executable.
+if ! OUT="${OUT}" bash "${REPO_ROOT}/burnin/lean_verify.sh" >"${OUT}/lean_runner.log" 2>&1; then
+  cat "${OUT}/lean_runner.log" >&2
+  exit 1
+fi
+export SAL_LEAN_ORACLE_BIN="${REPO_ROOT}/proofs/.lake/build/bin/sal-lean-oracle"
+[[ -x "${SAL_LEAN_ORACLE_BIN}" ]] || { echo "[bigbox] missing Lean batch oracle" >&2; exit 1; }
 print_toolchain_matrix
 
-LEAN_PID="" QUINT_PID="" SAN_PID="" FUZZ_PID=""
-if command -v lake >/dev/null 2>&1; then
-  OUT="${OUT}" bash "${REPO_ROOT}/burnin/lean_verify.sh" >"${OUT}/lean_runner.log" 2>&1 &
-  LEAN_PID="$!"
-fi
-if command -v quint >/dev/null 2>&1; then
-  EFF_QUINT_SHARDS="${THREADS}"
-  if [[ "${EFF_QUINT_SHARDS}" -gt "${QUINT_SHARDS}" ]]; then EFF_QUINT_SHARDS="${QUINT_SHARDS}"; fi
-  OUT="${OUT}" SHARDS="${EFF_QUINT_SHARDS}" MAX_SAMPLES="${QUINT_SAMPLES}" \
-    RUN_APALACHE="${RUN_APALACHE:-${INSTALL_APALACHE}}" \
-    bash "${REPO_ROOT}/burnin/quint_burnin.sh" >"${OUT}/quint_runner.log" 2>&1 &
-  QUINT_PID="$!"
-fi
-if [[ "${RUN_SANITIZERS}" == "1" ]]; then
+SAN_PID="" FUZZ_PID=""
+EFF_QUINT_SHARDS="${THREADS}"
+if [[ "${EFF_QUINT_SHARDS}" -gt "${QUINT_SHARDS}" ]]; then EFF_QUINT_SHARDS="${QUINT_SHARDS}"; fi
+RUN_APALACHE="${RUN_APALACHE:-1}"
+OUT="${OUT}" SHARDS="${EFF_QUINT_SHARDS}" MAX_SAMPLES="${QUINT_SAMPLES}" \
+  RUN_APALACHE="${RUN_APALACHE}" APALACHE_JOBS="${APALACHE_JOBS:-7}" \
+  bash "${REPO_ROOT}/burnin/quint_burnin.sh" >"${OUT}/quint_runner.log" 2>&1 &
+QUINT_PID="$!"
+if [[ "${ENABLE_NIGHTLY_SANITIZERS}" == "1" ]]; then
   OUT="${OUT}" bash "${REPO_ROOT}/burnin/sanitizers.sh" >"${OUT}/sanitizers_runner.log" 2>&1 &
   SAN_PID="$!"
 fi
-if [[ "${RUN_LIBFUZZER}" == "1" ]]; then
+if [[ "${ENABLE_NIGHTLY_FUZZ}" == "1" ]]; then
   (run_libfuzzer_suite) >"${OUT}/libfuzzer_runner.log" 2>&1 &
   FUZZ_PID="$!"
 fi
 
-BIN="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/release/sal-burnin"
-BURNIN_RC=0
+BIN="${CARGO_TARGET_DIR}/release/sal-burnin"
+PHASE0_RC=0 QUALITY_RC=0 BURNIN_RC=0
+echo "[bigbox] running stable Phase 0 tests (see ${OUT}/phase0_tests.log)"
+cargo test --release -p sal-burnin --no-fail-fast \
+  --test sal_interp_oracle --test lean_batch_oracle --test cross_target_parity \
+  --test phase0_quality_suites --test target_validators --test heap_ast_fuzzer \
+  -- --nocapture >"${OUT}/phase0_tests.log" 2>&1 || PHASE0_RC="$?"
+"${BIN}" --mode quality --out "${OUT}/quality" >"${OUT}/quality_runner.log" 2>&1 || QUALITY_RC="$?"
 if command -v timeout >/dev/null 2>&1; then
   timeout --kill-after=30 "$((DURATION + 300))" "${BIN}" --mode all --duration "${DURATION}" \
     --threads "${THREADS}" --sace-symbols "${SACE_SYMBOLS}" --out "${OUT}" || BURNIN_RC="$?"
@@ -272,11 +304,14 @@ else
     --sace-symbols "${SACE_SYMBOLS}" --out "${OUT}" || BURNIN_RC="$?"
 fi
 
-LEAN_RC=0 QUINT_RC=0 SAN_RC=0 FUZZ_RC=0
-if [[ -n "${LEAN_PID}" ]]; then wait "${LEAN_PID}" || LEAN_RC="$?"; fi
-if [[ -n "${QUINT_PID}" ]]; then wait "${QUINT_PID}" || QUINT_RC="$?"; fi
+QUINT_RC=0 SAN_RC=0 FUZZ_RC=0
+wait "${QUINT_PID}" || QUINT_RC="$?"
+if [[ "${RUN_APALACHE}" == "1" ]] && ! grep -q 'APALACHE_START' "${OUT}/quint_runner.log"; then
+  echo "[bigbox] Apalache checks did not start (see ${OUT}/quint_runner.log)" >&2
+  QUINT_RC=1
+fi
 if [[ -n "${SAN_PID}" ]]; then wait "${SAN_PID}" || SAN_RC="$?"; fi
 if [[ -n "${FUZZ_PID}" ]]; then wait "${FUZZ_PID}" || FUZZ_RC="$?"; fi
 tar -czf "${TARBALL}" -C "$(dirname -- "${OUT}")" "$(basename -- "${OUT}")"
-echo "[bigbox] DONE burnin_rc=${BURNIN_RC} lean_rc=${LEAN_RC} quint_rc=${QUINT_RC} san_rc=${SAN_RC} fuzz_rc=${FUZZ_RC} archive=${TARBALL}"
-[[ "${BURNIN_RC}" -eq 0 && "${LEAN_RC}" -eq 0 && "${QUINT_RC}" -eq 0 && "${SAN_RC}" -eq 0 && "${FUZZ_RC}" -eq 0 ]]
+echo "[bigbox] DONE burnin_rc=${BURNIN_RC} phase0_rc=${PHASE0_RC} quality_rc=${QUALITY_RC} quint_rc=${QUINT_RC} san_rc=${SAN_RC} fuzz_rc=${FUZZ_RC} archive=${TARBALL}"
+[[ "${BURNIN_RC}" -eq 0 && "${PHASE0_RC}" -eq 0 && "${QUALITY_RC}" -eq 0 && "${QUINT_RC}" -eq 0 && "${SAN_RC}" -eq 0 && "${FUZZ_RC}" -eq 0 ]]
