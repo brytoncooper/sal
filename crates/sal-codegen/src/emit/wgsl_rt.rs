@@ -96,11 +96,12 @@ pub const fn wgsl_bin_helper(scalar: WgslScalar, op: BinOp) -> Option<WgslHelper
     }
 }
 
-pub fn wgsl_cast_expr(
+pub(super) fn wgsl_cast_expr(
     src: WgslScalar,
     dst: WgslScalar,
     inner: &str,
     helpers: &mut BTreeSet<WgslHelper>,
+    setup: &mut super::WgslSetup,
 ) -> String {
     let helper = match (src, dst) {
         (WgslScalar::I32, WgslScalar::U32) => Some(WgslHelper::I32ToU32),
@@ -111,7 +112,7 @@ pub fn wgsl_cast_expr(
     };
     if let Some(h) = helper {
         helpers.insert(h);
-        format!("{}({inner})", wgsl_helper_name(h))
+        setup.call(format!("{}({inner})", wgsl_helper_name(h)))
     } else {
         format!("{}({inner})", wgsl_scalar_name(dst))
     }

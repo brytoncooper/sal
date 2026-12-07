@@ -67,3 +67,80 @@ end
 ";
     assert_wgsl_value(source, "entry", 20);
 }
+
+#[test]
+fn logical_operators_short_circuit_edits_and_checked_faults() {
+    for (lhs, op, expected) in [
+        ("true", "or", 11),
+        ("false", "or", 12),
+        ("false", "and", 1),
+        ("true", "and", 12),
+    ] {
+        let source = format!(
+            "record Cell
+  v: Int32
+end
+function bump(edit value: Int32) returns Bool do
+  value = value + 1
+  return true
+end
+function entry() returns Int32 do
+  let mut cell: Cell = Cell(v: (1 as Int32))
+  let lhs: Bool = {lhs}
+  let result: Bool = lhs {op} bump(edit cell.v)
+  if result
+    return cell.v + 10
+  end
+  return cell.v
+end
+"
+        );
+        assert_wgsl_value(&source, "entry", expected);
+    }
+
+    for (lhs, op, expected) in [("true", "or", 1), ("false", "and", 0)] {
+        let source = format!(
+            "function entry() returns Int32 do
+  let lhs: Bool = {lhs}
+  if lhs {op} ((1 as Int32) / 0 == 0)
+    return 1
+  end
+  return 0
+end
+"
+        );
+        assert_wgsl_value(&source, "entry", expected);
+    }
+}
+
+#[test]
+fn guarded_expressions_keep_operand_order_and_repeat_in_loop_conditions() {
+    let source = "record Cell
+  v: Int32
+end
+record Snapshot
+  before: Int32
+  ran: Bool
+end
+function bump(edit value: Int32) returns Bool do
+  value = value + 1
+  return true
+end
+function readFirst(before: Int32, ran: Bool) returns Int32 do
+  if ran
+    return before
+  end
+  return 0
+end
+function entry() returns Int32 do
+  let mut cell: Cell = Cell(v: (1 as Int32))
+  let snapshot: Snapshot = Snapshot(before: cell.v, ran: (true and bump(edit cell.v)))
+  let before: Int32 = readFirst(cell.v, false or (true and bump(edit cell.v)))
+  while (cell.v < 5) and bump(edit cell.v)
+    cell.v = cell.v + 1
+  end
+  return snapshot.before * 100 + before * 10 + cell.v
+end
+";
+    assert_wgsl_value(source, "entry", 125);
+}

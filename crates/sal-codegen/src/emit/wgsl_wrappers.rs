@@ -1,4 +1,4 @@
-use super::{TARGET, WgslFnState, emit_wgsl_expr, wgsl_type};
+use super::{TARGET, WgslFnState, WgslSetup, emit_wgsl_expr, wgsl_type};
 use crate::emit::{EmitContext, EmitError, unsupported};
 use sal_core::ast::{CallArg, Item, Stmt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,12 +94,14 @@ fn collect_local_names(body: &[Stmt], occupied: &mut BTreeSet<String>) {
 }
 
 // @sace-calls register_record_ctor
+// @sace-calls capture_operand
 pub(super) fn emit_record_ctor(
     callee: &str,
     args: &[CallArg],
     ctx: &EmitContext,
     st: &WgslFnState<'_>,
     helpers: &mut BTreeSet<super::WgslHelper>,
+    setup: &mut WgslSetup,
 ) -> Result<String, EmitError> {
     let record = ctx
         .records
@@ -116,6 +118,7 @@ pub(super) fn emit_record_ctor(
     let named = args.iter().any(|arg| arg.name.is_some());
     let mut order = Vec::with_capacity(args.len());
     let mut values = Vec::with_capacity(args.len());
+    let mut reads = Vec::with_capacity(args.len());
     for (index, arg) in args.iter().enumerate() {
         let position = match arg.name.as_deref() {
             Some(name) => record
@@ -138,7 +141,15 @@ pub(super) fn emit_record_ctor(
             ctx,
             st,
             helpers,
+            setup,
         )?);
+        reads.push((&record.fields[position].ty, setup.statements.len()));
+    }
+    let end = setup.statements.len();
+    for (index, (ty, position)) in reads.into_iter().enumerate().rev() {
+        if position < end {
+            setup.capture_operand(&mut values[index], Some(ty), position, ctx, st)?;
+        }
     }
     let target = if order.iter().copied().eq(0..args.len()) {
         callee.to_owned()

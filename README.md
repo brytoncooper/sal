@@ -10,7 +10,7 @@
 **Zero files · Zero GC · Zero `'a` lifetimes · Zero legacy baggage · 10 targets**
 
 [![10 compilation targets](https://img.shields.io/badge/targets-10-D86036?style=flat-square)](#how-one-core-reaches-10-targets)
-[![Phase 0 live](https://img.shields.io/badge/Phase_0-live-477F91?style=flat-square)](docs/ROADMAP.md#phase-0-foundation-and-verification)
+[![Phase 0 complete](https://img.shields.io/badge/Phase_0-complete-477F91?style=flat-square)](docs/ROADMAP.md#phase-0-foundation-and-verification)
 [![Lean 4 and Apalache](https://img.shields.io/badge/verified-Lean_4_%2B_Apalache-C99536?style=flat-square)](#verified-by-numbers)
 [![AWS Run 4 burn-in across 10 live targets](https://img.shields.io/badge/AWS_Run_4-0_bugs_%C2%B7_10_live_targets-D86036?style=flat-square)](docs/explanation/FORMAL_VERIFICATION.md#aws-run-4)
 [![MIT License](https://img.shields.io/badge/license-MIT-171B20?style=flat-square)](LICENSE)
@@ -30,9 +30,9 @@ cargo run -p sal-cli -- run examples/bank.sal transferDemo 1000 250
 The JIT prints `transferDemo([1000, 250]) = 250`.
 
 > [!NOTE]
-> **Phase 0 (live).** The compiler core, prototype CLI, and 10 compilation targets are available in this repository. Language coverage varies by target. Stdlib v1, integrated editor tooling, and packaged platform bridges are planned. [Roadmap](docs/ROADMAP.md)
+> **Phase 0 is complete.** The compiler core, prototype CLI, and 10 compilation targets are available in this repository. Language coverage varies by target. Stdlib v1, integrated editor tooling, and packaged platform bridges are planned. [Roadmap](docs/ROADMAP.md)
 
-### Phase 0 (live)
+### Phase 0 example
 
 This complete projection defines a nominal unit and changes a balance through an exclusive `edit` parameter. Save it as `credit.sal` and run `cargo run -p sal-cli -- check credit.sal`.
 

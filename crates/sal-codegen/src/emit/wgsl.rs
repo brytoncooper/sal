@@ -33,6 +33,50 @@ struct WgslFnState<'a> {
     wrappers: &'a RefCell<Wrappers>,
 }
 
+#[derive(Default)]
+struct WgslSetup {
+    statements: String,
+    calls: usize,
+    next_temp: usize,
+}
+
+impl WgslSetup {
+    fn temp(&mut self, st: &WgslFnState<'_>) -> String {
+        let stem = format!("sal_temp{}", self.next_temp);
+        self.next_temp += 1;
+        st.wrappers.borrow().available_wrapper_name(&stem)
+    }
+
+    fn call(&mut self, value: String) -> String {
+        self.calls += 1;
+        value
+    }
+
+    // Preserve the earlier operand's value before emitting a later operand's setup.
+    fn capture_operand(
+        &mut self,
+        value: &mut String,
+        ty: Option<&TypeExpr>,
+        position: usize,
+        ctx: &EmitContext,
+        st: &WgslFnState<'_>,
+    ) -> Result<(), EmitError> {
+        let temp = self.temp(st);
+        let annotation = ty.map(|ty| wgsl_type(ty, ctx)).transpose()?
+            .map_or_else(String::new, |ty| format!(": {ty}"));
+        self.statements.insert_str(position, &format!("let {temp}{annotation} = {value};\n"));
+        *value = temp;
+        Ok(())
+    }
+
+    fn flush_statements(&mut self, out: &mut String, pad: &str) {
+        for line in self.statements.lines() {
+            let _ = writeln!(out, "{pad}{line}");
+        }
+        self.statements.clear();
+    }
+}
+
 fn wgsl_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
     if let TypeExpr::Named(n) = ty && ctx.units.contains_key(n) {
         return match ctx.resolve_base(ty) {
@@ -59,7 +103,7 @@ fn wgsl_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
     }
 }
 
-fn emit_wgsl_cast(expr: &Expr, ty: &TypeExpr, ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>) -> Result<String, EmitError> {
+fn emit_wgsl_cast(expr: &Expr, ty: &TypeExpr, ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>, setup: &mut WgslSetup) -> Result<String, EmitError> {
     let dst = wgsl_scalar_of(Some(ty), ctx).ok_or_else(|| unsupported(TARGET, format!("cast to `{ty}`")))?;
     if let Some(n) = const_int_literal(expr) {
         let ok = match dst {
@@ -71,24 +115,25 @@ fn emit_wgsl_cast(expr: &Expr, ty: &TypeExpr, ctx: &EmitContext, st: &WgslFnStat
         return Ok(format!("{}({n})", wgsl_scalar_name(dst)));
     }
     if matches!(expr, Expr::Call { callee, .. } if callee == "arrayLength") {
-        return Ok(format!("{}({})", wgsl_scalar_name(dst), emit_wgsl_expr(expr, None, ctx, st, helpers)?));
+        return Ok(format!("{}({})", wgsl_scalar_name(dst), emit_wgsl_expr(expr, None, ctx, st, helpers, setup)?));
     }
     if matches!(expr, Expr::FloatLit(v, _, _) if v.is_finite())
         || matches!(expr, Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } if matches!(inner.as_ref(), Expr::FloatLit(v, _, _) if v.is_finite()))
     {
-        let inner = emit_wgsl_expr(expr, None, ctx, st, helpers)?;
-        return Ok(wgsl_cast_expr(WgslScalar::F32, dst, &inner, helpers));
+        let inner = emit_wgsl_expr(expr, None, ctx, st, helpers, setup)?;
+        return Ok(wgsl_cast_expr(WgslScalar::F32, dst, &inner, helpers, setup));
     }
     let src_ty = ctx.infer_expr_type(expr, &st.locals).ok_or_else(|| unsupported(TARGET, format!("cast to `{ty}`")))?;
     let src = wgsl_scalar_of(Some(&src_ty), ctx).ok_or_else(|| unsupported(TARGET, format!("cast from `{src_ty}` to `{ty}`")))?;
-    let inner = emit_wgsl_expr(expr, Some(&src_ty), ctx, st, helpers)?;
-    Ok(wgsl_cast_expr(src, dst, &inner, helpers))
+    let inner = emit_wgsl_expr(expr, Some(&src_ty), ctx, st, helpers, setup)?;
+    Ok(wgsl_cast_expr(src, dst, &inner, helpers, setup))
 }
 
 // @sace-calls edit_place
 // @sace-calls edit_wrapper
 // @sace-calls emit_record_ctor
-fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>) -> Result<String, EmitError> {
+// @sace-calls capture_operand
+fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>, setup: &mut WgslSetup) -> Result<String, EmitError> {
     check_call_aliasing(args, TARGET)?;
     if callee == "arrayLength" && args.len() == 1 {
         let arr_ty = ctx.infer_expr_type(&args[0].expr, &st.locals).ok_or_else(|| unsupported(TARGET, "arrayLength on unknown type"))?;
@@ -100,22 +145,28 @@ fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFn
     if callee == "arrayGet" && args.len() == 2 {
         let arr_ty = ctx.infer_expr_type(&args[0].expr, &st.locals).ok_or_else(|| unsupported(TARGET, "arrayGet on unknown type"))?;
         if let TypeExpr::Array { size, .. } = ctx.resolve_base(&arr_ty) {
-            let base = emit_wgsl_expr(&args[0].expr, None, ctx, st, helpers)?;
+            let mut base = emit_wgsl_expr(&args[0].expr, None, ctx, st, helpers, setup)?;
             if let Expr::IntLit(idx, _) = args[1].expr && (0..(*size as i128)).contains(&idx) {
                 return Ok(format!("({base}[{idx}])"));
             }
             if let Some(idx_ty) = ctx.infer_expr_type(&args[1].expr, &st.locals)
                 && matches!(ctx.resolve_base(&idx_ty), TypeExpr::Named(n) if n == "Int32" || n == "UInt32")
             {
-                return Ok(format!("({base}[{}])", emit_wgsl_expr(&args[1].expr, Some(&idx_ty), ctx, st, helpers)?));
+                let position = setup.statements.len();
+                let index = emit_wgsl_expr(&args[1].expr, Some(&idx_ty), ctx, st, helpers, setup)?;
+                if position < setup.statements.len() {
+                    setup.capture_operand(&mut base, Some(&arr_ty), position, ctx, st)?;
+                }
+                return Ok(format!("({base}[{index}])"));
             }
         }
         return Err(unsupported(TARGET, "dynamic or out-of-bounds arrayGet"));
     }
-    if ctx.records.contains_key(callee) { return emit_record_ctor(callee, args, ctx, st, helpers); }
+    if ctx.records.contains_key(callee) { return emit_record_ctor(callee, args, ctx, st, helpers, setup); }
     let sig = ctx.functions.get(callee).ok_or_else(|| unsupported(TARGET, format!("call to `{callee}`")))?;
     let mut rendered = Vec::with_capacity(args.len());
     let mut fields = Vec::new();
+    let mut reads = Vec::new();
     for (idx, a) in args.iter().enumerate() {
         let p_ty = sig.params.get(idx).map(|p| &p.ty);
         rendered.push(if a.mode == ParamMode::Edit {
@@ -123,14 +174,23 @@ fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFn
             if !path.is_empty() { fields.push((idx, root, path)); }
             if st.ptr_params.contains(root) { root.to_string() } else { format!("&{root}") }
         } else {
-            emit_wgsl_expr(&a.expr, p_ty, ctx, st, helpers)?
+            let value = emit_wgsl_expr(&a.expr, p_ty, ctx, st, helpers, setup)?;
+            reads.push((idx, p_ty, setup.statements.len()));
+            value
         });
     }
+    let end = setup.statements.len();
+    for (index, ty, position) in reads.into_iter().rev() {
+        if position < end {
+            setup.capture_operand(&mut rendered[index], ty, position, ctx, st)?;
+        }
+    }
     let target = if fields.is_empty() { callee.to_string() } else { edit_wrapper(sig, &fields, ctx, st)? };
-    Ok(format!("{target}({})", rendered.join(", ")))
+    Ok(setup.call(format!("{target}({})", rendered.join(", "))))
 }
 
-fn emit_wgsl_expr(expr: &Expr, expected: Option<&TypeExpr>, ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>) -> Result<String, EmitError> {
+// @sace-calls capture_operand
+fn emit_wgsl_expr(expr: &Expr, expected: Option<&TypeExpr>, ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>, setup: &mut WgslSetup) -> Result<String, EmitError> {
     match expr {
         Expr::IntLit(n, _) if (i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(n) => Ok(n.to_string()),
         Expr::IntLit(n, _) => Err(unsupported(TARGET, format!("integer literal `{n}` out of 32-bit range"))),
@@ -147,11 +207,11 @@ fn emit_wgsl_expr(expr: &Expr, expected: Option<&TypeExpr>, ctx: &EmitContext, s
         Expr::UnitWrap { expr, unit, .. } => {
             let base = ctx.units.get(unit).ok_or_else(|| unsupported(TARGET, format!("unknown unit `{unit}`")))?;
             let _ = wgsl_type(base, ctx)?;
-            emit_wgsl_expr(expr, Some(base), ctx, st, helpers)
+            emit_wgsl_expr(expr, Some(base), ctx, st, helpers, setup)
         }
         Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
         Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
-        Expr::Cast { expr, ty, .. } => emit_wgsl_cast(expr, ty, ctx, st, helpers),
+        Expr::Cast { expr, ty, .. } => emit_wgsl_cast(expr, ty, ctx, st, helpers, setup),
         Expr::Unary { op: UnaryOp::Neg, expr, .. } => {
             if let Expr::IntLit(n, _) = expr.as_ref() {
                 let neg = n.checked_neg().ok_or_else(|| unsupported(TARGET, "int literal overflow"))?;
@@ -162,14 +222,37 @@ fn emit_wgsl_expr(expr: &Expr, expected: Option<&TypeExpr>, ctx: &EmitContext, s
                 return if v.is_finite() { Ok(format!("-({raw})")) } else { Err(unsupported(TARGET, "non-finite float literal")) };
             }
             let scalar = wgsl_scalar_of(ctx.infer_expr_type(expr, &st.locals).as_ref(), ctx).or_else(|| wgsl_scalar_of(expected, ctx));
-            let inner = emit_wgsl_expr(expr, expected, ctx, st, helpers)?;
+            let inner = emit_wgsl_expr(expr, expected, ctx, st, helpers, setup)?;
             match scalar {
-                Some(WgslScalar::I32) => { helpers.insert(WgslHelper::NegI32); Ok(format!("sal_neg_i32({inner})")) }
+                Some(WgslScalar::I32) => { helpers.insert(WgslHelper::NegI32); Ok(setup.call(format!("sal_neg_i32({inner})"))) }
                 Some(WgslScalar::U32) => Err(unsupported(TARGET, "unary negation on UInt32")),
                 _ => Ok(format!("-({inner})")),
             }
         }
-        Expr::Unary { op: UnaryOp::Not, expr, .. } => Ok(format!("!({})", emit_wgsl_expr(expr, Some(&TypeExpr::named("Bool")), ctx, st, helpers)?)),
+        Expr::Unary { op: UnaryOp::Not, expr, .. } => Ok(format!("!({})", emit_wgsl_expr(expr, Some(&TypeExpr::named("Bool")), ctx, st, helpers, setup)?)),
+        Expr::Binary { op: op @ (BinOp::And | BinOp::Or), lhs, rhs, .. } => {
+            let ty = TypeExpr::named("Bool");
+            let left = emit_wgsl_expr(lhs, Some(&ty), ctx, st, helpers, setup)?;
+            let rhs_start = setup.statements.len();
+            let calls_before_rhs = setup.calls;
+            let right = emit_wgsl_expr(rhs, Some(&ty), ctx, st, helpers, setup)?;
+            if setup.calls == calls_before_rhs && setup.statements.len() == rhs_start {
+                let operator = if *op == BinOp::And { "&&" } else { "||" };
+                return Ok(format!("({left} {operator} {right})"));
+            }
+
+            // Naga can emit calls before a logical operator. Keep the RHS calls and
+            // any nested setup inside an explicit branch.
+            let rhs_setup = setup.statements.split_off(rhs_start);
+            let result = setup.temp(st);
+            let guard = if *op == BinOp::And { result.clone() } else { format!("!{result}") };
+            let _ = writeln!(setup.statements, "var {result}: bool = {left};\nif ({guard}) {{");
+            for line in rhs_setup.lines() {
+                let _ = writeln!(setup.statements, "    {line}");
+            }
+            let _ = writeln!(setup.statements, "    {result} = {right};\n}}");
+            Ok(result)
+        }
         Expr::Binary { op, lhs, rhs, .. } => {
             let (l_inf, r_inf) = (ctx.infer_expr_type(lhs, &st.locals), ctx.infer_expr_type(rhs, &st.locals));
             let op_s_ty = wgsl_scalar_of(l_inf.as_ref(), ctx).or_else(|| wgsl_scalar_of(r_inf.as_ref(), ctx)).or_else(|| wgsl_scalar_of(expected, ctx));
@@ -179,68 +262,97 @@ fn emit_wgsl_expr(expr: &Expr, expected: Option<&TypeExpr>, ctx: &EmitContext, s
             } else {
                 Some(TypeExpr::named("Bool"))
             };
-            let l = emit_wgsl_expr(lhs, child_exp.as_ref(), ctx, st, helpers)?;
-            let r = emit_wgsl_expr(rhs, child_exp.as_ref(), ctx, st, helpers)?;
+            let mut l = emit_wgsl_expr(lhs, child_exp.as_ref(), ctx, st, helpers, setup)?;
+            let position = setup.statements.len();
+            let r = emit_wgsl_expr(rhs, child_exp.as_ref(), ctx, st, helpers, setup)?;
+            if position < setup.statements.len() {
+                setup.capture_operand(&mut l, child_exp.as_ref(), position, ctx, st)?;
+            }
             if is_arith {
                 match op_s_ty {
                     Some(s) => if let Some(h) = wgsl_bin_helper(s, *op) {
                         helpers.insert(h);
-                        return Ok(format!("{}({l}, {r})", wgsl_helper_name(h)));
+                        return Ok(setup.call(format!("{}({l}, {r})", wgsl_helper_name(h))));
                     },
                     None if matches!(l_inf, Some(TypeExpr::Named(ref n)) if n == "Float")
                         || matches!(r_inf, Some(TypeExpr::Named(ref n)) if n == "Float") => {}
                     None => return Err(unsupported(TARGET, format!("untyped integer `{op}`"))),
                 }
             }
-            let op_s = match op { BinOp::And => "&&", BinOp::Or => "||", _ => &op.to_string() };
-            Ok(format!("({l} {op_s} {r})"))
+            Ok(format!("({l} {op} {r})"))
         }
-        Expr::FieldAccess { base, field, .. } => Ok(format!("{}.{field}", emit_wgsl_expr(base, None, ctx, st, helpers)?)),
-        Expr::Call { callee, args, .. } => emit_wgsl_call(callee, args, ctx, st, helpers),
+        Expr::FieldAccess { base, field, .. } => Ok(format!("{}.{field}", emit_wgsl_expr(base, None, ctx, st, helpers, setup)?)),
+        Expr::Call { callee, args, .. } => emit_wgsl_call(callee, args, ctx, st, helpers, setup),
         Expr::MethodCall { method, .. } => Err(unsupported(TARGET, format!("method call `.{method}(...)`"))),
     }
 }
 
-fn emit_wgsl_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &EmitContext, st: &mut WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>) -> Result<(), EmitError> {
+// @sace-calls flush_statements
+fn emit_wgsl_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &EmitContext, st: &mut WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>, setup: &mut WgslSetup) -> Result<(), EmitError> {
     let pad = " ".repeat(indent);
     match stmt {
         Stmt::Let { mutable, name, ty, value, .. } => {
             if let Some(t) = ty { let _ = wgsl_type(t, ctx)?; }
-            let rhs = emit_wgsl_expr(value, ty.as_ref(), ctx, st, helpers)?;
+            let rhs = emit_wgsl_expr(value, ty.as_ref(), ctx, st, helpers, setup)?;
             let var_ty = match ty {
                 Some(t) => t.clone(),
                 None => ctx.infer_expr_type(value, &st.locals).ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?,
             };
             let kw = if *mutable { "var" } else { "let" };
+            setup.flush_statements(out, &pad);
             let _ = writeln!(out, "{pad}{kw} {name}: {} = {rhs};", wgsl_type(&var_ty, ctx)?);
             st.locals.insert(name.clone(), var_ty);
         }
         Stmt::Assign { target, value, .. } => {
             let t_ty = ctx.infer_expr_type(target, &st.locals);
-            let _ = writeln!(out, "{pad}{} = {};", emit_wgsl_expr(target, None, ctx, st, helpers)?, emit_wgsl_expr(value, t_ty.as_ref(), ctx, st, helpers)?);
+            let target = emit_wgsl_expr(target, None, ctx, st, helpers, setup)?;
+            let value = emit_wgsl_expr(value, t_ty.as_ref(), ctx, st, helpers, setup)?;
+            setup.flush_statements(out, &pad);
+            let _ = writeln!(out, "{pad}{target} = {value};");
         }
         Stmt::If { cond, then_body, else_body, .. } => {
-            let _ = writeln!(out, "{pad}if ({}) {{", emit_wgsl_expr(cond, Some(&TypeExpr::named("Bool")), ctx, st, helpers)?);
+            let cond = emit_wgsl_expr(cond, Some(&TypeExpr::named("Bool")), ctx, st, helpers, setup)?;
+            setup.flush_statements(out, &pad);
+            let _ = writeln!(out, "{pad}if ({cond}) {{");
             let saved = st.locals.clone();
-            for s in then_body { emit_wgsl_stmt(out, s, indent + 4, ctx, st, helpers)?; }
+            for s in then_body { emit_wgsl_stmt(out, s, indent + 4, ctx, st, helpers, setup)?; }
             st.locals = saved.clone();
             if !else_body.is_empty() {
                 let _ = writeln!(out, "{pad}}} else {{");
-                for s in else_body { emit_wgsl_stmt(out, s, indent + 4, ctx, st, helpers)?; }
+                for s in else_body { emit_wgsl_stmt(out, s, indent + 4, ctx, st, helpers, setup)?; }
                 st.locals = saved;
             }
             let _ = writeln!(out, "{pad}}}");
         }
         Stmt::While { cond, body, .. } => {
-            let _ = writeln!(out, "{pad}while ({}) {{", emit_wgsl_expr(cond, Some(&TypeExpr::named("Bool")), ctx, st, helpers)?);
+            let cond = emit_wgsl_expr(cond, Some(&TypeExpr::named("Bool")), ctx, st, helpers, setup)?;
+            if setup.statements.is_empty() {
+                let _ = writeln!(out, "{pad}while ({cond}) {{");
+            } else {
+                let _ = writeln!(out, "{pad}loop {{");
+                setup.flush_statements(out, &format!("{pad}    "));
+                let _ = writeln!(out, "{pad}    if (!({cond})) {{ break; }}");
+            }
             let saved = st.locals.clone();
-            for s in body { emit_wgsl_stmt(out, s, indent + 4, ctx, st, helpers)?; }
+            for s in body { emit_wgsl_stmt(out, s, indent + 4, ctx, st, helpers, setup)?; }
             st.locals = saved;
             let _ = writeln!(out, "{pad}}}");
         }
-        Stmt::Return { value: Some(e), .. } => { let _ = writeln!(out, "{pad}return {};", emit_wgsl_expr(e, Some(st.ret_ty), ctx, st, helpers)?); }
+        Stmt::Return { value: Some(e), .. } => {
+            let value = emit_wgsl_expr(e, Some(st.ret_ty), ctx, st, helpers, setup)?;
+            setup.flush_statements(out, &pad);
+            let _ = writeln!(out, "{pad}return {value};");
+        }
         Stmt::Return { value: None, .. } => { let _ = writeln!(out, "{pad}return;"); }
-        Stmt::Expr { expr, .. } => { let _ = writeln!(out, "{pad}{};", emit_wgsl_expr(expr, None, ctx, st, helpers)?); }
+        Stmt::Expr { expr, .. } => {
+            let value = emit_wgsl_expr(expr, None, ctx, st, helpers, setup)?;
+            setup.flush_statements(out, &pad);
+            if matches!(expr, Expr::Call { .. }) {
+                let _ = writeln!(out, "{pad}{value};");
+            } else {
+                let _ = writeln!(out, "{pad}_ = {value};");
+            }
+        }
         Stmt::Match { .. } => return Err(unsupported(TARGET, "match")),
     }
     Ok(())
@@ -265,7 +377,8 @@ fn emit_wgsl_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext, helpers: &mut B
         }
     }
     let mut code = format!("fn {}({}){ret} {{\n", f.sig.name, params.join(", "));
-    for s in &f.body { emit_wgsl_stmt(&mut code, s, 4, ctx, &mut state, helpers)?; }
+    let mut setup = WgslSetup::default();
+    for s in &f.body { emit_wgsl_stmt(&mut code, s, 4, ctx, &mut state, helpers, &mut setup)?; }
     code.push_str("}\n\n");
     // Emit wrappers after dependencies and before their first user.
     wrappers.borrow_mut().emit_pending_wrappers(out);

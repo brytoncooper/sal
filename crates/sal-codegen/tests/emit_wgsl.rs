@@ -345,3 +345,46 @@ fn lowers_edit_of_record_fields_through_whole_variable_wrappers() {
     let at = |needle: &str| wgsl.find(needle).expect(needle);
     assert!(at("fn bump(") < at("fn sal_edit_bump") && at("fn sal_edit_bump") < at("fn twice("), "{wgsl}");
 }
+
+#[test]
+fn guards_edit_wrappers_and_checked_operations_on_logical_rhs() {
+    let wgsl = check_and_emit(
+        "record Cell
+  v: Int32
+end
+function bump(edit value: Int32) returns Bool do
+  value = value + 1
+  return true
+end
+function probe(left: Bool, right: Bool, edit cell: Cell) returns Bool do
+  return left or (right and bump(edit cell.v))
+end
+function checked(flag: Bool) returns Bool do
+  return flag and ((1 as Int32) / 0 == 0)
+end
+",
+    );
+    assert!(
+        wgsl.contains(concat!(
+            "    var sal_temp1: bool = left;\n",
+            "    if (!sal_temp1) {\n",
+            "        var sal_temp0: bool = right;\n",
+            "        if (sal_temp0) {\n",
+            "            sal_temp0 = sal_edit_bump_0_4Cell_1v(cell);\n",
+            "        }\n",
+            "        sal_temp1 = sal_temp0;\n",
+            "    }\n",
+            "    return sal_temp1;\n",
+        )),
+        "{wgsl}",
+    );
+    assert!(
+        wgsl.contains(concat!(
+            "    var sal_temp0: bool = flag;\n",
+            "    if (sal_temp0) {\n",
+            "        sal_temp0 = (sal_div_i32(i32(1), 0) == 0);\n",
+            "    }\n",
+        )),
+        "{wgsl}",
+    );
+}

@@ -9,7 +9,7 @@ Phase 0 gives you a checked compiler core and ten compilation paths. The next ph
 
 | Phase | Status | Outcome |
 | --- | --- | --- |
-| 0 · Foundation and verification | Live | Check, run, build, and emit prototype programs. |
+| 0 · Foundation and verification | Complete | Check, run, build, and emit prototype programs. |
 | 1.0 · Design and formal spec gate | Planned | Specify ownership, suspension, and target contracts before closures and Stdlib v1. |
 | 1.1 · Real programs and Stdlib v1 | Planned | Write applications with collections, typed outcomes, and effect-tracked I/O. |
 | 2 · Daily-driver tooling and native SACE | Planned | Navigate, build, and test symbol-addressed packages. |
