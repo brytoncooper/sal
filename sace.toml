@@ -13,6 +13,7 @@ duplicate_helpers = true
 orphan_symbols = true
 max_container_lines = 450
 max_symbol_lines = 120
+min_spillover_lines = 70
 
 [[policy.forbid_import]]
 id = "sal-core-pure-boundary"
