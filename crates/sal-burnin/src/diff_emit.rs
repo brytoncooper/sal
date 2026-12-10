@@ -19,13 +19,14 @@ pub fn st_fault_execution_available() -> bool {
 }
 
 use crate::diff_exec::{
-    JVM_COMPILE_TIMEOUT, SUBPROCESS_TIMEOUT, cc_available, kotlin_bins, naga_bin, node_available,
-    run_cmd_with_timeout, rustc_available, st_validator_tool, swiftc_bin, wgsl_runner_bin,
+    JVM_COMPILE_TIMEOUT, SUBPROCESS_TIMEOUT, cc_available, kotlin_bins, node_available,
+    rustc_available, st_validator_tool, swiftc_bin, wgsl_runner_bin,
 };
 use crate::telemetry::{TargetCounter, TelemetrySink, record_target_exec};
 use diff_validators::{
-    ExecutionCheck, NativeSpec, check_process, compile_and_run_kotlin_exec, compile_and_run_native, compile_and_run_swift_exec,
-    execute_wgsl_exec, validate_st_maybe_run, validate_wgsl_exec,
+    ExecutionCheck, NativeSpec, check_process, compile_and_run_kotlin_exec, compile_and_run_native,
+    compile_and_run_swift_exec, execute_wgsl_exec, run_tool_cmd, validate_st_maybe_run,
+    wrap_c_entry, wrap_rust_entry,
 };
 use sal_codegen::{EmitError, EmitTarget, emit_module};
 use sal_core::{Module, check_module, parse_module};
@@ -35,12 +36,12 @@ mod diff_wgsl;
 
 pub use diff_wgsl::verify_wgsl_value;
 pub(crate) use diff_wgsl::validate_wgsl_parity;
+use diff_wgsl::validate_wgsl_naga;
 
 #[path = "diff_emit_parity.rs"]
 mod diff_emit_parity;
 
 pub(crate) use diff_emit_parity::{EntryInput, SourceExpectation, check_source_backends};
-use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,91 +51,95 @@ pub enum EmitCheckKind {
     ScalarEditTargets,
 }
 
-struct EmittedSources<'a> {
-    c: &'a str,
-    js: Option<&'a str>,
-    rs: &'a str,
-    swift: &'a str,
-    kotlin: Option<&'a str>,
-    st: Option<&'a str>,
+#[derive(Default)]
+struct EmittedSources {
+    c: Option<String>,
+    js: Option<String>,
+    rs: Option<String>,
+    swift: Option<String>,
+    kotlin: Option<String>,
+    st: Option<String>,
 }
 
-fn run_emitted_js(js_code: &str, expected: ExecutionCheck) -> Result<(), (String, String)> {
-    let full = format!("{js_code}\nprocess.stdout.write(String(entry()));\n");
+struct EmitProfile {
+    emit_targets: &'static [(EmitTarget, &'static str)],
+    unsupported_targets: &'static [(EmitTarget, &'static str)],
+    sig_prefix: &'static str,
+    unsupported_reason: &'static str,
+    count: u64,
+}
+
+const ALL_TARGETS_PROFILE: EmitProfile = EmitProfile {
+    emit_targets: &[
+        (EmitTarget::C, "c"), (EmitTarget::Rust, "rust"), (EmitTarget::Js, "js"),
+        (EmitTarget::Swift, "swift"), (EmitTarget::Kotlin, "kotlin"), (EmitTarget::St, "st"),
+    ],
+    unsupported_targets: &[], sig_prefix: "emit", unsupported_reason: "", count: 6,
+};
+
+const HOST_TARGETS_PROFILE: EmitProfile = EmitProfile {
+    emit_targets: &[
+        (EmitTarget::C, "c"), (EmitTarget::Rust, "rust"), (EmitTarget::Js, "js"),
+        (EmitTarget::Swift, "swift"), (EmitTarget::Kotlin, "kotlin"),
+    ],
+    unsupported_targets: &[(EmitTarget::St, "st"), (EmitTarget::Wgsl, "wgsl")],
+    sig_prefix: "emit_host", unsupported_reason: "Decimal/payload Choice", count: 7,
+};
+
+const SCALAR_EDIT_PROFILE: EmitProfile = EmitProfile {
+    emit_targets: &[(EmitTarget::C, "c"), (EmitTarget::Rust, "rust"), (EmitTarget::Swift, "swift")],
+    unsupported_targets: &[(EmitTarget::Js, "js"), (EmitTarget::St, "st"), (EmitTarget::Wgsl, "wgsl")],
+    sig_prefix: "emit_scalar_edit", unsupported_reason: "scalar edit/Decimal", count: 6,
+};
+
+fn is_placeholder_output(code: &str) -> bool {
+    code.is_empty() || code.contains("/* match */") || code.contains("unsupported")
+}
+
+// @sace-calls run_tool_cmd
+fn run_emitted_js(js_code: &str, arg: &str, expected: ExecutionCheck) -> Result<(), (String, String)> {
+    let full = format!("{js_code}\nprocess.stdout.write(String(entry({arg})));\n");
     let mut node = Command::new("node");
     node.arg("--input-type=module");
-    let out = run_cmd_with_timeout(&mut node, Some(full.as_bytes()), SUBPROCESS_TIMEOUT, "node_js").map_err(|e| {
-        let k = if e.contains("timed out") { "run_timeout" } else { "run_spawn" };
-        (format!("emit_js_{k}"), e)
-    })?;
+    let out = run_tool_cmd(&mut node, Some(full.as_bytes()), SUBPROCESS_TIMEOUT, "node_js", "emit_js_run_timeout", "emit_js_run_spawn")?;
     check_process(&out, expected, "emit_js", "JS")
 }
 
+// @sace-calls c11
+// @sace-calls rust
+// @sace-calls wrap_c_entry
+// @sace-calls wrap_rust_entry
 fn run_compiled_emit_checks(
-    src: &EmittedSources<'_>,
-    expected: i64,
-    tag: &str,
-    sink: TelemetrySink<'_>,
+    src: &EmittedSources, expected: i64, tag: &str, sink: TelemetrySink<'_>,
 ) -> Result<(), (String, String)> {
     std::thread::scope(|s| {
-        let c_h = cc_available().then(|| {
+        let c_h = src.c.as_deref().filter(|_| cc_available()).map(|code| {
             s.spawn(move || {
-                let full_c = format!(
-                    "{}\n#include <stdio.h>\nint main(void) {{ printf(\"%lld\", (long long)entry()); return 0; }}\n",
-                    src.c
-                );
-                let spec = NativeSpec {
-                    file_name: "emitted.c",
-                    compiler: Path::new("cc"),
-                    flags: &["-std=c11", "-Wall", "-Wextra", "-Werror"],
-                    lang: "C11",
-                    sig_prefix: "emit_c",
-                    timeout: SUBPROCESS_TIMEOUT,
-                };
-                compile_and_run_native(&full_c, expected, &format!("{tag}_c"), &spec)?;
-                record_target_exec(TargetCounter::C, 1, sink);
-                Ok(())
+                let spec = NativeSpec::c11(SUBPROCESS_TIMEOUT);
+                compile_and_run_native(&wrap_c_entry(code, ""), expected, &format!("{tag}_c"), &spec, TargetCounter::C, sink)
             })
         });
-        let js_h = src.js.filter(|_| node_available()).map(|js| {
+        let js_h = src.js.as_deref().filter(|_| node_available()).map(|js| {
             s.spawn(move || {
-                run_emitted_js(js, ExecutionCheck::Value(expected))?;
+                run_emitted_js(js, "", ExecutionCheck::Value(expected))?;
                 record_target_exec(TargetCounter::Js, 1, sink);
                 Ok(())
             })
         });
-        let rs_h = rustc_available().then(|| {
+        let rs_h = src.rs.as_deref().filter(|_| rustc_available()).map(|code| {
             s.spawn(move || {
-                let full_rs = format!("#![allow(non_snake_case, unused)]\n{}\nfn main() {{ print!(\"{{}}\", entry()); }}\n", src.rs);
-                let spec = NativeSpec {
-                    file_name: "emitted.rs",
-                    compiler: Path::new("rustc"),
-                    flags: &["--edition", "2024"],
-                    lang: "Rust",
-                    sig_prefix: "emit_rust",
-                    timeout: SUBPROCESS_TIMEOUT,
-                };
-                compile_and_run_native(&full_rs, expected, &format!("{tag}_rs"), &spec)?;
-                record_target_exec(TargetCounter::Rust, 1, sink);
-                Ok(())
+                let spec = NativeSpec::rust(SUBPROCESS_TIMEOUT);
+                compile_and_run_native(&wrap_rust_entry(code, ""), expected, &format!("{tag}_rs"), &spec, TargetCounter::Rust, sink)
             })
         });
-        let sw_h = swiftc_bin().map(|swiftc| {
-            s.spawn(move || {
-                compile_and_run_swift_exec(src.swift, expected, swiftc, SUBPROCESS_TIMEOUT, &format!("{tag}_swift"), sink)
-            })
+        let sw_h = src.swift.as_deref().and_then(|sw| {
+            swiftc_bin().map(|swiftc| s.spawn(move || compile_and_run_swift_exec(sw, expected, swiftc, SUBPROCESS_TIMEOUT, &format!("{tag}_swift"), sink)))
         });
-        let kt_h = src.kotlin.and_then(|kt| {
-            kotlin_bins().map(|(kotlinc, java)| {
-                s.spawn(move || {
-                    compile_and_run_kotlin_exec(kt, expected, kotlinc, java, JVM_COMPILE_TIMEOUT, &format!("{tag}_kt"), sink)
-                })
-            })
+        let kt_h = src.kotlin.as_deref().and_then(|kt| {
+            kotlin_bins().map(|(kotlinc, java)| s.spawn(move || compile_and_run_kotlin_exec(kt, expected, kotlinc, java, JVM_COMPILE_TIMEOUT, &format!("{tag}_kt"), sink)))
         });
-        let st_h = src.st.and_then(|st| {
-            st_validator_tool().map(|(kind, bin)| {
-                s.spawn(move || validate_st_maybe_run(st, Some(expected), kind, bin, SUBPROCESS_TIMEOUT, &format!("{tag}_st"), sink))
-            })
+        let st_h = src.st.as_deref().and_then(|st| {
+            st_validator_tool().map(|(kind, bin)| s.spawn(move || validate_st_maybe_run(st, Some(expected), kind, bin, SUBPROCESS_TIMEOUT, &format!("{tag}_st"), sink)))
         });
         for h in [c_h, js_h, rs_h, sw_h, kt_h, st_h].into_iter().flatten() {
             match h.join() {
@@ -146,162 +151,73 @@ fn run_compiled_emit_checks(
     })
 }
 
-/// Emit all 6 host+PLC targets (`C`, `Rust`, `JS`, `Swift`, `Kotlin`, `ST`) and optionally
-/// compile/validate C11, JS, Rust, Swift, Kotlin, and ST against `expected`.
-pub fn verify_emitted_targets(
-    module: &Module,
-    expected: i64,
-    run_compilers: bool,
-    tag: &str,
+// @sace-calls is_placeholder_output
+fn verify_emit_profile(
+    module: &Module, expected: i64, run_compilers: bool, tag: &str, profile: &EmitProfile,
 ) -> Result<u64, (String, String)> {
-    const TARGETS: [(EmitTarget, &str); 6] = [
-        (EmitTarget::C, "c"),
-        (EmitTarget::Rust, "rust"),
-        (EmitTarget::Js, "js"),
-        (EmitTarget::Swift, "swift"),
-        (EmitTarget::Kotlin, "kotlin"),
-        (EmitTarget::St, "st"),
-    ];
-    let (mut c, mut js, mut rs, mut swift, mut kt, mut st) =
-        (String::new(), String::new(), String::new(), String::new(), String::new(), String::new());
-    for (target, name) in TARGETS {
-        let code = emit_module(module, target).map_err(|e| (format!("emit_{name}_failed"), format!("{e}")))?;
-        if code.is_empty() || code.contains("/* match */") || code.contains("unsupported") {
-            return Err((format!("emit_{name}_placeholder"), format!("target `{name}` emitted placeholder output")));
+    let mut srcs = EmittedSources::default();
+    let prefix = profile.sig_prefix;
+    for &(target, name) in profile.emit_targets {
+        let code = emit_module(module, target).map_err(|e| (format!("{prefix}_{name}_failed"), format!("{e}")))?;
+        if is_placeholder_output(&code) {
+            return Err((format!("{prefix}_{name}_placeholder"), format!("target `{name}` emitted placeholder output")));
         }
         match target {
-            EmitTarget::C => c = code,
-            EmitTarget::Js => js = code,
-            EmitTarget::Rust => rs = code,
-            EmitTarget::Swift => swift = code,
-            EmitTarget::Kotlin => kt = code,
-            EmitTarget::St => st = code,
+            EmitTarget::C => srcs.c = Some(code),
+            EmitTarget::Js => srcs.js = Some(code),
+            EmitTarget::Rust => srcs.rs = Some(code),
+            EmitTarget::Swift => srcs.swift = Some(code),
+            EmitTarget::Kotlin => srcs.kotlin = Some(code),
+            EmitTarget::St => srcs.st = Some(code),
             EmitTarget::Wgsl => {}
+        }
+    }
+    for &(target, name) in profile.unsupported_targets {
+        match emit_module(module, target) {
+            Err(EmitError::Unsupported { .. }) => {}
+            Ok(out) => return Err((
+                format!("{prefix}_{name}_accepted_unsupported"),
+                format!("expected `{name}` fail-closed on {}, got {} bytes", profile.unsupported_reason, out.len()),
+            )),
         }
     }
     if run_compilers {
         let sink = if tag.starts_with("shrink_") { TelemetrySink::None } else { TelemetrySink::Global };
-        let srcs = EmittedSources {
-            c: &c,
-            js: Some(&js),
-            rs: &rs,
-            swift: &swift,
-            kotlin: Some(&kt),
-            st: Some(&st),
-        };
         run_compiled_emit_checks(&srcs, expected, tag, sink)?;
     }
-    Ok(6)
+    Ok(profile.count)
+}
+
+/// Emit all 6 host+PLC targets (`C`, `Rust`, `JS`, `Swift`, `Kotlin`, `ST`) and optionally
+/// compile/validate C11, JS, Rust, Swift, Kotlin, and ST against `expected`.
+// @sace-calls verify_emit_profile
+pub fn verify_emitted_targets(
+    module: &Module, expected: i64, run_compilers: bool, tag: &str,
+) -> Result<u64, (String, String)> {
+    verify_emit_profile(module, expected, run_compilers, tag, &ALL_TARGETS_PROFILE)
 }
 
 /// Emit all 5 host targets (`C`, `Rust`, `JS`, `Swift`, `Kotlin`) for rich Wave 1 modules,
 /// assert `ST` and `WGSL` fail closed, and optionally compile/execute available toolchains.
+// @sace-calls verify_emit_profile
 pub fn verify_emitted_host_targets(
-    module: &Module,
-    expected: i64,
-    run_compilers: bool,
-    tag: &str,
+    module: &Module, expected: i64, run_compilers: bool, tag: &str,
 ) -> Result<u64, (String, String)> {
-    const HOST_TARGETS: [(EmitTarget, &str); 5] = [
-        (EmitTarget::C, "c"),
-        (EmitTarget::Rust, "rust"),
-        (EmitTarget::Js, "js"),
-        (EmitTarget::Swift, "swift"),
-        (EmitTarget::Kotlin, "kotlin"),
-    ];
-    let (mut c, mut js, mut rs, mut swift, mut kt) =
-        (String::new(), String::new(), String::new(), String::new(), String::new());
-    for (target, name) in HOST_TARGETS {
-        let code = emit_module(module, target).map_err(|e| (format!("emit_host_{name}_failed"), format!("{e}")))?;
-        if code.is_empty() || code.contains("/* match */") || code.contains("unsupported") {
-            return Err((format!("emit_host_{name}_placeholder"), format!("target `{name}` emitted placeholder output")));
-        }
-        match target {
-            EmitTarget::C => c = code,
-            EmitTarget::Js => js = code,
-            EmitTarget::Rust => rs = code,
-            EmitTarget::Swift => swift = code,
-            EmitTarget::Kotlin => kt = code,
-            EmitTarget::St | EmitTarget::Wgsl => {}
-        }
-    }
-    for (target, name) in [(EmitTarget::St, "st"), (EmitTarget::Wgsl, "wgsl")] {
-        match emit_module(module, target) {
-            Err(EmitError::Unsupported { .. }) => {}
-            Ok(out) => {
-                return Err((
-                    format!("emit_host_{name}_accepted_unsupported"),
-                    format!("expected `{name}` fail-closed on Decimal/payload Choice, got {} bytes", out.len()),
-                ));
-            }
-        }
-    }
-    if run_compilers {
-        let sink = if tag.starts_with("shrink_") { TelemetrySink::None } else { TelemetrySink::Global };
-        let srcs = EmittedSources {
-            c: &c,
-            js: Some(&js),
-            rs: &rs,
-            swift: &swift,
-            kotlin: Some(&kt),
-            st: None,
-        };
-        run_compiled_emit_checks(&srcs, expected, tag, sink)?;
-    }
-    Ok(7)
+    verify_emit_profile(module, expected, run_compilers, tag, &HOST_TARGETS_PROFILE)
 }
 
 /// Emit scalar `edit` modules to `C`, `Rust`, and `Swift`, verify `JS`/`ST`/`WGSL` fail closed,
 /// and compile/execute C11, Rust, and Swift binaries against `expected`.
+// @sace-calls verify_emit_profile
 pub fn verify_scalar_edit_emit_targets(
-    module: &Module,
-    expected: i64,
-    run_compilers: bool,
-    tag: &str,
+    module: &Module, expected: i64, run_compilers: bool, tag: &str,
 ) -> Result<u64, (String, String)> {
-    const EDIT_TARGETS: [(EmitTarget, &str); 3] = [
-        (EmitTarget::C, "c"),
-        (EmitTarget::Rust, "rust"),
-        (EmitTarget::Swift, "swift"),
-    ];
-    let (mut c, mut rs, mut swift) = (String::new(), String::new(), String::new());
-    for (target, name) in EDIT_TARGETS {
-        let code = emit_module(module, target).map_err(|e| (format!("emit_scalar_edit_{name}_failed"), format!("{e}")))?;
-        if code.is_empty() || code.contains("/* match */") || code.contains("unsupported") {
-            return Err((format!("emit_scalar_edit_{name}_placeholder"), format!("target `{name}` emitted placeholder output")));
-        }
-        match target {
-            EmitTarget::C => c = code,
-            EmitTarget::Rust => rs = code,
-            EmitTarget::Swift => swift = code,
-            _ => {}
-        }
-    }
-    for (target, name) in [(EmitTarget::Js, "js"), (EmitTarget::St, "st"), (EmitTarget::Wgsl, "wgsl")] {
-        match emit_module(module, target) {
-            Err(EmitError::Unsupported { .. }) => {}
-            Ok(out) => {
-                return Err((
-                    format!("emit_scalar_edit_{name}_accepted_unsupported"),
-                    format!("expected `{name}` fail-closed on scalar edit/Decimal, got {} bytes", out.len()),
-                ));
-            }
-        }
-    }
-    if run_compilers {
-        let sink = if tag.starts_with("shrink_") { TelemetrySink::None } else { TelemetrySink::Global };
-        let srcs = EmittedSources { c: &c, js: None, rs: &rs, swift: &swift, kotlin: None, st: None };
-        run_compiled_emit_checks(&srcs, expected, tag, sink)?;
-    }
-    Ok(6)
+    verify_emit_profile(module, expected, run_compilers, tag, &SCALAR_EDIT_PROFILE)
 }
 
 /// Exact-signature classifier for emitter shrinker predicates (returns `None` on parse/check fail).
 pub fn classify_emit_failure(
-    src: &str,
-    expected: i64,
-    run_compilers: bool,
-    kind: EmitCheckKind,
+    src: &str, expected: i64, run_compilers: bool, kind: EmitCheckKind,
 ) -> Option<String> {
     if !crate::diff_wave1::has_int_entry(src) {
         return None;
@@ -319,17 +235,12 @@ pub fn classify_emit_failure(
 /// Validate already-emitted WGSL source with `naga` and execute on `sal-wgsl-runner` when available.
 /// Without a module there is no oracle, so execution checks only `sal_fault`; use
 /// `verify_wgsl_value` to compare the returned value with the interpreter.
-pub fn validate_wgsl_source(
-    wgsl_code: &str,
-    run_compilers: bool,
-    tag: &str,
-) -> Result<(), (String, String)> {
+// @sace-calls validate_wgsl_naga
+pub fn validate_wgsl_source(wgsl_code: &str, run_compilers: bool, tag: &str) -> Result<(), (String, String)> {
     if !run_compilers {
         return Ok(());
     }
-    if let Some(naga) = naga_bin() {
-        validate_wgsl_exec(wgsl_code, naga, SUBPROCESS_TIMEOUT, tag, TelemetrySink::Global)?;
-    }
+    validate_wgsl_naga(wgsl_code, tag)?;
     if let Some(runner) = wgsl_runner_bin() {
         let entry = if wgsl_code.contains("fn entry(") {
             Some("entry")
@@ -347,10 +258,11 @@ pub fn validate_wgsl_source(
 
 /// Emit a valid GPU-admissible kernel to `EmitTarget::Wgsl`, verify structural tokens, and
 /// when `run_compilers` is true validate with `naga` and execute via `sal-wgsl-runner` if installed.
+// @sace-calls is_placeholder_output
 pub fn verify_wgsl_target(module: &Module, run_compilers: bool, tag: &str) -> Result<u64, (String, String)> {
     let code = emit_module(module, EmitTarget::Wgsl)
         .map_err(|e| ("emit_wgsl_failed".to_string(), format!("{e}")))?;
-    if code.is_empty() || code.contains("/* match */") || code.contains("unsupported") {
+    if is_placeholder_output(&code) {
         return Err(("emit_wgsl_placeholder".to_string(), "WGSL emitted empty or placeholder output".to_string()));
     }
     for needle in ["alias Meters = f32;", "struct Vec3", "struct Transform", "array<f32, 4>", "ptr<function,", "fn kernelEval"] {

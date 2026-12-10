@@ -1,3 +1,6 @@
+mod common;
+mod target_validator_support;
+
 use sal_burnin::diff_emit::{
     compile_and_run_kotlin_with_tools, compile_and_run_swift_with_tool, execute_wgsl_with_tool,
     validate_and_run_st_with_tool, validate_st_with_tool, validate_wgsl_with_tool,
@@ -15,43 +18,21 @@ use sal_burnin::rng::Rng;
 use sal_burnin::shrink::{SHRINK_MAX_TIME, shrink_sal_source_with_budget};
 use sal_burnin::telemetry::Telemetry;
 use sal_codegen::{EmitTarget, emit_module};
-use sal_core::{check_module, parse_module};
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-mod target_validator_support;
 
 use target_validator_support::rerun_without_matiec_include;
 
-static VAL_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TestDir(PathBuf);
-
-impl Drop for TestDir {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
-}
-
-fn make_test_dir(tag: &str) -> TestDir {
-    let seq = VAL_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("sal_val_test_{tag}_{}_{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create test temp dir");
-    TestDir(dir)
-}
-
 #[test]
 fn mock_naga_pass_fail_timeout_and_honest_counter() {
-    let tmp = make_test_dir("naga");
+    let tmp = common::make_temp_dir("val_naga");
     let telemetry = Telemetry::new_isolated(10, tmp.0.join("tel")).expect("isolated telemetry");
     let mut rng = Rng::new(0x9a6a_0001);
     let seed = rng.next_u64();
     let wcase = generate_wgsl_supported_case(&mut rng, seed);
-    let module = parse_module(&wcase.source).expect("parse wgsl case");
-    check_module(&module).expect("check wgsl case");
+    let module = common::check_sal(&wcase.source);
 
     let count = verify_wgsl_target(&module, false, "wgsl_norun").expect("emit wgsl without naga");
     assert_eq!(count, 1);
@@ -84,13 +65,12 @@ fn mock_naga_pass_fail_timeout_and_honest_counter() {
 #[test]
 fn mock_wgsl_runner_pass_fault_mismatch_timeout_and_honest_counter() {
     let _ = wgsl_runner_available();
-    let tmp = make_test_dir("wgsl_exec");
+    let tmp = common::make_temp_dir("val_wgsl_exec");
     let telemetry = Telemetry::new_isolated(10, tmp.0.join("tel")).expect("isolated telemetry");
     let mut rng = Rng::new(0x9a6a_0002);
     let seed = rng.next_u64();
     let wcase = generate_wgsl_supported_case(&mut rng, seed);
-    let module = parse_module(&wcase.source).expect("parse wgsl case");
-    check_module(&module).expect("check wgsl case");
+    let module = common::check_sal(&wcase.source);
     let wgsl = emit_module(&module, EmitTarget::Wgsl).expect("emit wgsl");
 
     let ok_runner = target_validator_support::write_mock_script(&tmp.0, "runner_ok", "test -f \"$1\" && echo 'RESULT=42 FAULT=0'");
@@ -142,13 +122,12 @@ fn mock_wgsl_runner_pass_fault_mismatch_timeout_and_honest_counter() {
 
 #[test]
 fn mock_kotlin_pass_mismatch_compile_fail_run_fail_and_timeout() {
-    let tmp = make_test_dir("kotlin");
+    let tmp = common::make_temp_dir("val_kotlin");
     let telemetry = Telemetry::new_isolated(10, tmp.0.join("tel")).expect("isolated telemetry");
     let mut rng = Rng::new(0x4071_1a01);
     let seed = rng.next_u64();
     let scase = generate_emit_supported_case(&mut rng, seed);
-    let module = parse_module(&scase.source).expect("parse emit case");
-    check_module(&module).expect("check emit case");
+    let module = common::check_sal(&scase.source);
     let kt_code = emit_module(&module, EmitTarget::Kotlin).expect("emit kotlin");
     assert!(kt_code.contains("fun entry()"), "kotlin missing entry():\n{kt_code}");
 
@@ -197,13 +176,12 @@ fn mock_kotlin_pass_mismatch_compile_fail_run_fail_and_timeout() {
 
 #[test]
 fn mock_st_iec2c_and_plc_pass_fail_and_timeout() {
-    let tmp = make_test_dir("st");
+    let tmp = common::make_temp_dir("val_st");
     let telemetry = Telemetry::new_isolated(10, tmp.0.join("tel")).expect("isolated telemetry");
     let mut rng = Rng::new(0x5711_0001);
     let seed = rng.next_u64();
     let scase = generate_emit_supported_case(&mut rng, seed);
-    let module = parse_module(&scase.source).expect("parse st case");
-    check_module(&module).expect("check st case");
+    let module = common::check_sal(&scase.source);
     let st_code = emit_module(&module, EmitTarget::St).expect("emit st");
     assert!(st_code.contains("FUNCTION entry"), "st missing entry:\n{st_code}");
 
@@ -239,7 +217,7 @@ fn mock_st_c_execution_honest_counter_and_matiec_include_discovery() {
     {
         return;
     }
-    let tmp = make_test_dir("st_c_exec");
+    let tmp = common::make_temp_dir("val_st_c_exec");
     let telemetry = Telemetry::new_isolated(10, tmp.0.join("tel")).expect("isolated telemetry");
     let bin_dir = tmp.0.join("bin");
     let lib_dir = tmp.0.join("share/matiec/lib");
@@ -375,7 +353,7 @@ fn real_swiftc_executes_emitted_swift_and_updates_honest_counter() {
     let _ = (naga_available(), kotlin_available(), st_validator_available());
     if !swiftc_available() { return; }
     let swiftc = swiftc_bin().expect("swiftc_bin present when swiftc_available");
-    let tmp = make_test_dir("swift_real");
+    let tmp = common::make_temp_dir("val_swift_real");
     let telemetry = Telemetry::new_isolated(10, tmp.0.join("tel")).expect("isolated telemetry");
     let mut rng = Rng::new(0x501f_0001);
     let cases = [
@@ -384,14 +362,13 @@ fn real_swiftc_executes_emitted_swift_and_updates_honest_counter() {
         { let s = rng.next_u64(); let c = generate_scalar_edit_case(&mut rng, s); ("scalar_edit", c.source, c.expected) },
     ];
     for (idx, (label, src, expected)) in cases.iter().enumerate() {
-        let module = parse_module(src).unwrap_or_else(|e| panic!("{label}: parse failed: {e}"));
-        check_module(&module).unwrap_or_else(|e| panic!("{label}: check failed: {e}"));
+        let module = common::check_sal(src);
         let swift_code = emit_module(&module, EmitTarget::Swift).unwrap_or_else(|e| panic!("{label}: emit swift failed: {e}"));
         compile_and_run_swift_with_tool(&swift_code, *expected, swiftc, SUBPROCESS_TIMEOUT, &format!("real_sw_{label}"), Some(&telemetry))
             .unwrap_or_else(|(sig, det)| panic!("{label}: real swiftc failed [{sig}]: {det}\n{swift_code}"));
         assert_eq!(telemetry.snapshot().swift_binaries, u64::try_from(idx + 1).expect("idx"));
     }
-    let first_mod = parse_module(&cases[0].1).expect("parse");
+    let first_mod = common::check_sal(&cases[0].1);
     let first_sw = emit_module(&first_mod, EmitTarget::Swift).expect("emit");
     let (msig, _) = compile_and_run_swift_with_tool(&first_sw, cases[0].2.wrapping_add(1), swiftc, SUBPROCESS_TIMEOUT, "real_sw_mismatch", Some(&telemetry))
         .expect_err("wrong expected must fail");
@@ -406,7 +383,7 @@ fn real_swiftc_executes_emitted_swift_and_updates_honest_counter() {
 #[test]
 fn burnin_cli_env_overrides_and_honest_zero_counters() {
     let bin = env!("CARGO_BIN_EXE_sal-burnin");
-    let tmp = make_test_dir("cli_env");
+    let tmp = common::make_temp_dir("val_cli_env");
 
     let mock_naga = target_validator_support::write_mock_script(&tmp.0, "naga", "if [ \"$1\" = '--version' ]; then echo 'naga 0.1'; exit 0; fi; test -f \"$1\"");
     let mock_wgsl_runner = target_validator_support::write_mock_script(&tmp.0, "sal-wgsl-runner", "if [ \"$1\" = '--version' ]; then echo 'sal-wgsl-runner 0.1'; exit 0; fi; test -f \"$1\" || exit 1; r=0; while [ $# -gt 0 ]; do [ \"$1\" = '--expect-i32' ] && r=$2; shift; done; echo \"RESULT=$r FAULT=0\"");
@@ -421,7 +398,7 @@ fn burnin_cli_env_overrides_and_honest_zero_counters() {
     let stdout_en = String::from_utf8_lossy(&res_enabled.stdout);
     let stderr_en = String::from_utf8_lossy(&res_enabled.stderr);
     assert!(res_enabled.status.success(), "emit failed:\nstdout:\n{stdout_en}\nstderr:\n{stderr_en}");
-    let status_en: Value = serde_json::from_str(&fs::read_to_string(out_enabled.join("status.json")).expect("read status")).expect("parse status");
+    let status_en = common::read_status_json(&out_enabled);
     assert_eq!(status_en["totals"]["unique_bugs"], Value::from(0), "status: {status_en}");
     assert!(status_en["totals"]["wgsl_naga_validated"].as_u64().unwrap_or(0) >= 1, "status: {status_en}");
     assert!(status_en["totals"]["wgsl_executed"].as_u64().unwrap_or(0) >= 1, "status: {status_en}");
@@ -440,7 +417,7 @@ fn burnin_cli_env_overrides_and_honest_zero_counters() {
         .env("SAL_KOTLINC_BIN", "").env("SAL_JAVA_BIN", "").env("SAL_SWIFTC_BIN", "")
         .output().expect("run sal-burnin emit with tools disabled");
     assert!(res_disabled.status.success(), "disabled emit failed:\n{}", String::from_utf8_lossy(&res_disabled.stderr));
-    let status_dis: Value = serde_json::from_str(&fs::read_to_string(out_disabled.join("status.json")).expect("read status")).expect("parse status");
+    let status_dis = common::read_status_json(&out_disabled);
     for key in ["wgsl_naga_validated", "wgsl_executed", "st_validated", "st_executed", "kotlin_binaries", "swift_binaries"] {
         assert_eq!(status_dis["totals"][key], Value::from(0), "expected honest 0 for {key}: {status_dis}");
     }

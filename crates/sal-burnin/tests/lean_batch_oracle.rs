@@ -1,12 +1,13 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
+mod common;
+
 use sal_burnin::lean_oracle::{LeanBatchOracle, LeanOracleResult};
 use sal_burnin::rng::Rng;
 use sal_codegen::jit::{JitError, compile_module_native};
 use sal_codegen::runtime;
 use sal_codegen::wasm::{WasmError, compile_module_wasm, run_wasm_with_runtime};
-use sal_core::{check_module, parse_module};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write as _};
 use std::process::{Command, Stdio};
@@ -258,8 +259,7 @@ fn numeric_batch_matches_cranelift_and_wasm() {
     let queries = cases.iter().map(|case| &case.query).collect::<Vec<_>>();
     let oracle = LeanBatchOracle::discover().unwrap();
     let verdicts = oracle.run_batch(&queries).unwrap();
-    let module = parse_module(&numeric_source()).unwrap();
-    check_module(&module).unwrap();
+    let module = common::check_sal(&numeric_source());
     let jit = compile_module_native(&module).unwrap();
     let wasm = compile_module_wasm(&module).unwrap();
     for (case, verdict) in cases.iter().zip(&verdicts) {
@@ -421,8 +421,7 @@ fn pool_batch_matches_cranelift_and_wasm() {
         .unwrap()
         .run_batch(&queries)
         .unwrap();
-    let module = parse_module(POOL_SAL).unwrap();
-    check_module(&module).unwrap();
+    let module = common::check_sal(POOL_SAL);
     let jit = compile_module_native(&module).unwrap();
     let wasm = compile_module_wasm(&module).unwrap();
 

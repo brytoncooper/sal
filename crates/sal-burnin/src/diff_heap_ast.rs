@@ -1,18 +1,22 @@
 //! Differential & leak-free execution runner for random heap-runtime (`String`, `Bytes`,
 //! CoW `List`/`Map`, generational `Pool`) and `Secret<T>`/`must` AST fuzz cases.
 
-use crate::diff::{DiffConfig, JitCallOutcome, classify_jit_outcome, map_jit_result};
+use crate::diff::{
+    DiffConfig, check_live_allocations_zero, classify_jit_outcome, map_jit_result,
+    parse_and_check_or_record,
+};
 use crate::diff_emit::{EntryInput, SourceExpectation, check_source_backends};
 use crate::diff_exec::{AotRtCache, cc_available, node_available, verify_aot_i64_with_rt_args};
-use crate::sal_interp::{EvalOutcome, EvalValue, SalFault, eval_checked_module_with_args, eval_sal_int_entry};
 use crate::gen_heap_ast::{
     HeapAstCase, HeapAstFamily, NegativeSecretMustCase, generate_heap_ast_case,
     generate_negative_secret_must_case,
 };
 use crate::rng::Rng;
+use crate::sal_interp::{
+    EvalOutcome, EvalValue, SalFault, eval_checked_module_with_args, eval_sal_int_entry,
+};
 use crate::shrink::BugRegistry;
 use crate::telemetry::{Telemetry, TelemetrySink};
-use sal_codegen::runtime::sal_rt_live_allocations;
 use sal_codegen::wasm::run_wasm_with_runtime;
 use sal_codegen::{WasmError, compile_module_native, compile_module_object, compile_module_wasm};
 use sal_core::{Module, check_module, parse_module};
@@ -28,6 +32,13 @@ fn family_tag(family: HeapAstFamily) -> &'static str {
     }
 }
 
+fn record_heap_bug(case: &HeapAstCase, suffix: &str, detail: &str, bugs: &BugRegistry) {
+    let tag = family_tag(case.family);
+    let _ = bugs.record_non_source_bug("diff", &format!("heap_{tag}_{suffix}"), detail, case.seed, &case.source);
+}
+
+// @sace-calls record_heap_bug
+// @sace-calls check_live_allocations_zero
 fn verify_wasm_parity(
     m: &Module,
     case: &HeapAstCase,
@@ -40,68 +51,39 @@ fn verify_wasm_parity(
     let wasm = match compile_module_wasm(m) {
         Ok(w) => w,
         Err(e) => {
-            let _ = bugs.record_non_source_bug(
-                "diff",
-                &format!("heap_{tag}_wasm_compile_fail"),
-                &format!("{e}"),
-                case.seed,
-                &case.source,
-            );
+            record_heap_bug(case, "wasm_compile_fail", &format!("{e}"), bugs);
             return false;
         }
     };
     telemetry.wasm_runs.fetch_add(1, Ordering::Relaxed);
     let res = run_wasm_with_runtime(&wasm.bytes, "entry", &case.entry_args);
-    if cfg.check_global_leaks {
-        let live = sal_rt_live_allocations();
-        if live != 0 {
-            let _ = bugs.record_non_source_bug(
-                "diff",
-                &format!("heap_{tag}_wasm_live_leak"),
-                &format!("sal_rt_live_allocations() == {live} after WASM call"),
-                case.seed,
-                &case.source,
-            );
-            return false;
-        }
+    let leak_sig = format!("heap_{tag}_wasm_live_leak");
+    if !check_live_allocations_zero(
+        cfg.check_global_leaks, ("diff", &leak_sig), "after WASM call", case.seed, &case.source, bugs,
+    ) {
+        return false;
     }
     match res {
+        Ok(wasm_val) if wasm_val == case.expected && Some(wasm_val) == jit_val => true,
         Ok(wasm_val) => {
-            if wasm_val != case.expected || Some(wasm_val) != jit_val {
-                let _ = bugs.record_non_source_bug(
-                    "diff",
-                    &format!("heap_{tag}_wasm_mismatch"),
-                    &format!("ref={} jit={jit_val:?} wasm={wasm_val}", case.expected),
-                    case.seed,
-                    &case.source,
-                );
-                return false;
-            }
-            true
+            record_heap_bug(case, "wasm_mismatch", &format!("ref={} jit={jit_val:?} wasm={wasm_val}", case.expected), bugs);
+            false
         }
         Err(WasmError::Trap { message, .. }) => {
-            let _ = bugs.record_non_source_bug(
-                "diff",
-                &format!("heap_{tag}_wasm_trap"),
-                &format!("expected {}, WASM trapped: {message}", case.expected),
-                case.seed,
-                &case.source,
-            );
+            record_heap_bug(case, "wasm_trap", &format!("expected {}, WASM trapped: {message}", case.expected), bugs);
             false
         }
         Err(e) => {
-            let _ = bugs.record_non_source_bug(
-                "diff",
-                &format!("heap_{tag}_wasm_exec_fail"),
-                &format!("{e}"),
-                case.seed,
-                &case.source,
-            );
+            record_heap_bug(case, "wasm_exec_fail", &format!("{e}"), bugs);
             false
         }
     }
 }
 
+// @sace-calls parse_and_check_or_record
+// @sace-calls record_heap_bug
+// @sace-calls check_live_allocations_zero
+// @sace-calls value
 /// Verify a single valid generated heap/Secret/`must` AST case across parser, checker,
 /// the checked interpreter, Cranelift JIT and WASM 1.0 where supported.
 pub fn verify_valid_heap_ast_case(
@@ -111,29 +93,11 @@ pub fn verify_valid_heap_ast_case(
     bugs: &BugRegistry,
 ) -> bool {
     let tag = family_tag(case.family);
-    let m = match parse_module(&case.source) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = bugs.record_non_source_bug(
-                "diff",
-                &format!("heap_{tag}_parse_fail"),
-                &format!("{e}"),
-                case.seed,
-                &case.source,
-            );
-            return false;
-        }
-    };
-    if let Err(e) = check_module(&m) {
-        let _ = bugs.record_non_source_bug(
-            "diff",
-            &format!("heap_{tag}_check_fail"),
-            &format!("{e}"),
-            case.seed,
-            &case.source,
-        );
+    let parse_sig = format!("heap_{tag}_parse_fail");
+    let check_sig = format!("heap_{tag}_check_fail");
+    let Some(m) = parse_and_check_or_record("diff", (&parse_sig, &check_sig), "", case.seed, &case.source, bugs) else {
         return false;
-    }
+    };
     let expected = if case.expected_stale {
         // The legacy Pool ABI exposes sentinel values for invalid handles.
         EvalOutcome::Fault(SalFault::StaleHandle)
@@ -147,55 +111,26 @@ pub fn verify_valid_heap_ast_case(
         eval_checked_module_with_args(&m, "entry", &args, 100_000)
     };
     if oracle.as_ref() != Ok(&expected) {
-        let _ = bugs.record_non_source_bug(
-            "diff", &format!("heap_{tag}_interpreter_mismatch"),
-            &format!("expected {expected:?}, interpreter gave {oracle:?}"), case.seed, &case.source,
-        );
+        record_heap_bug(case, "interpreter_mismatch", &format!("expected {expected:?}, interpreter gave {oracle:?}"), bugs);
         return false;
     }
     let jit = match compile_module_native(&m) {
         Ok(j) => j,
         Err(e) => {
-            let _ = bugs.record_non_source_bug(
-                "diff",
-                &format!("heap_{tag}_jit_compile_fail"),
-                &format!("{e}"),
-                case.seed,
-                &case.source,
-            );
+            record_heap_bug(case, "jit_compile_fail", &format!("{e}"), bugs);
             return false;
         }
     };
     let outcome = map_jit_result(jit.call_i64("entry", &case.entry_args));
-    let mut ok = true;
-    if cfg.check_global_leaks {
-        let live = sal_rt_live_allocations();
-        if live != 0 {
-            let _ = bugs.record_non_source_bug(
-                "diff",
-                &format!("heap_{tag}_live_leak"),
-                &format!("sal_rt_live_allocations() == {live} after JIT call"),
-                case.seed,
-                &case.source,
-            );
-            ok = false;
-        }
-    }
+    let leak_sig = format!("heap_{tag}_live_leak");
+    let mut ok = check_live_allocations_zero(
+        cfg.check_global_leaks, ("diff", &leak_sig), "after JIT call", case.seed, &case.source, bugs,
+    );
     if let Some(sig) = classify_jit_outcome(outcome, Some(case.expected)) {
-        let _ = bugs.record_non_source_bug(
-            "diff",
-            &format!("heap_{tag}_{sig}"),
-            &format!("ref={} jit={outcome:?}", case.expected),
-            case.seed,
-            &case.source,
-        );
+        record_heap_bug(case, sig, &format!("ref={} jit={outcome:?}", case.expected), bugs);
         ok = false;
     }
-    let jit_val = match outcome {
-        JitCallOutcome::Value(v) => Some(v),
-        _ => None,
-    };
-    if case.wasm_supported && node_available() && !verify_wasm_parity(&m, case, jit_val, cfg, telemetry, bugs) {
+    if case.wasm_supported && node_available() && !verify_wasm_parity(&m, case, outcome.value(), cfg, telemetry, bugs) {
         ok = false;
     }
     telemetry.diff_programs.fetch_add(1, Ordering::Relaxed);
@@ -213,11 +148,7 @@ pub fn verify_negative_secret_must_case(
         Ok(m) => m,
         Err(e) => {
             let _ = bugs.record_non_source_bug(
-                "soundness",
-                &format!("heap_neg_parse_fail_{}", case.label),
-                &format!("{e}"),
-                case.seed,
-                &case.source,
+                "soundness", &format!("heap_neg_parse_fail_{}", case.label), &format!("{e}"), case.seed, &case.source,
             );
             return false;
         }
@@ -272,6 +203,7 @@ pub fn verify_heap_host_backends(
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
+// @sace-calls record_heap_bug
 /// Burn-in step executed inside `run_diff_step`: runs 1 rotating valid heap/`Secret`/`must` case
 /// and 1 adversarial negative `Secret`/`must` case.
 pub fn run_heap_ast_step(
@@ -295,8 +227,7 @@ pub fn run_heap_ast_step(
         && iter_num.is_multiple_of(8)
         && let Err(error) = verify_heap_host_backends(&valid, cfg, cache, telemetry)
     {
-        let tag = family_tag(family);
-        let _ = bugs.record_non_source_bug("diff", &format!("heap_{tag}_host_parity"), &error, valid.seed, &valid.source);
+        record_heap_bug(&valid, "host_parity", &error, bugs);
     }
 
     let nseed = rng.next_u64();

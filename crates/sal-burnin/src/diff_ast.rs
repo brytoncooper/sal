@@ -6,20 +6,15 @@ mod diff_lean;
 pub use diff_lean::run_lean_numeric_parity_sample;
 
 use crate::diff::{
-    DiffConfig, JitCallOutcome, classify_jit_outcome, classify_wasm_outcome, map_jit_result,
-    verify_leak_clean,
+    DiffConfig, PendingWasm, check_live_allocations_zero, classify_jit_outcome,
+    classify_wasm_outcome, flush_wasm_i64_batch, map_jit_result, parse_and_check_or_record,
+    parse_checked_module, verify_leak_clean,
 };
-use crate::diff_emit::{
-    EmitCheckKind, validate_wgsl_parity, verify_emitted_host_targets,
-    verify_scalar_edit_emit_targets,
-};
-use crate::diff_exec::{
-    AotRtCache, node_available, run_wasm_i64_batch, verify_aot_i64_binary,
-    verify_aot_i64_with_rt_binary,
-};
+use crate::diff_emit::{EmitCheckKind, validate_wgsl_parity};
+use crate::diff_exec::{AotRtCache, node_available};
+use crate::diff_modes::{AotCheck, EmitCase, run_aot_i64_check, run_emit_case_check};
 use crate::diff_wave1::{
-    classify_aot_i64_failure, classify_aot_rt_i64_failure, classify_live_emit_failure,
-    classify_live_jit_i64_failure, classify_live_wasm_i64_failure, record_aot_error,
+    classify_live_jit_i64_failure, classify_live_wasm_i64_failure, verify_wgsl_illegal_rejection,
 };
 use crate::gen_ast::{AstProgram, generate_ast_program, render_ast_program};
 use crate::gen_ast_eval::eval_ast_program;
@@ -28,23 +23,13 @@ use crate::rng::Rng;
 use crate::sal_interp::{EvalOutcome, EvalValue, SalFault, eval_sal_int_entry};
 use crate::shrink::BugRegistry;
 use crate::telemetry::Telemetry;
-use sal_codegen::runtime::{sal_rt_dec_mark, sal_rt_live_allocations};
+use sal_codegen::runtime::sal_rt_dec_mark;
 use sal_codegen::wasm::run_wasm_with_runtime;
 use sal_codegen::{
-    EmitError, EmitTarget, WasmError, compile_module_native, compile_module_object,
-    compile_module_wasm, emit_module,
+    EmitTarget, WasmError, compile_module_native, compile_module_wasm, emit_module,
 };
-use sal_core::{Module, check_module, parse_module};
+use sal_core::Module;
 use std::sync::atomic::Ordering;
-
-struct PendingWasm {
-    id: String,
-    seed: u64,
-    src: String,
-    expected: Option<i64>,
-    jit_val: Option<i64>,
-    bytes: Vec<u8>,
-}
 
 struct PendingEmit {
     seed: u64,
@@ -53,6 +38,28 @@ struct PendingEmit {
     exp: i64,
 }
 
+fn run_chunked<T: Sync, F: Fn(&T, bool) + Sync>(items: &[T], check_single: bool, f: F) {
+    if items.len() <= 1 {
+        for item in items {
+            f(item, check_single);
+        }
+        return;
+    }
+    let chunk_size = items.len().div_ceil(4).max(1);
+    std::thread::scope(|s| {
+        for chunk in items.chunks(chunk_size) {
+            let f_ref = &f;
+            s.spawn(move || {
+                for item in chunk {
+                    f_ref(item, false);
+                }
+            });
+        }
+    });
+}
+
+// @sace-calls check_live_allocations_zero
+// @sace-calls value
 fn eval_ast_jit(
     m: &Module,
     prog: &AstProgram,
@@ -66,22 +73,16 @@ fn eval_ast_jit(
             let mark = sal_rt_dec_mark();
             let outcome = map_jit_result(jit.call_i64("entry", &[]));
             verify_leak_clean(mark, cfg.check_global_leaks, "diff", prog.seed, src, bugs);
-            if prog.use_decimal && cfg.check_global_leaks {
-                let live = sal_rt_live_allocations();
-                if live != 0 {
-                    let _ = bugs.record_non_source_bug(
-                        "diff",
-                        "ast_decimal_live_leak",
-                        &format!("sal_rt_live_allocations() == {live} after Decimal AST call"),
-                        prog.seed,
-                        src,
-                    );
-                }
+            if prog.use_decimal {
+                let _ = check_live_allocations_zero(
+                    cfg.check_global_leaks,
+                    ("diff", "ast_decimal_live_leak"),
+                    "after Decimal AST call",
+                    prog.seed,
+                    src,
+                    bugs,
+                );
             }
-            let jit_val = match outcome {
-                JitCallOutcome::Value(v) => Some(v),
-                _ => None,
-            };
             if let Some(sig) = classify_jit_outcome(outcome, expected) {
                 let full = format!("ast_{sig}");
                 let detail = format!("ref={expected:?} jit={outcome:?}");
@@ -89,7 +90,7 @@ fn eval_ast_jit(
                     classify_live_jit_i64_failure(c, prog.use_decimal).map(|s| format!("ast_{s}"))
                 });
             }
-            Some(jit_val)
+            Some(outcome.value())
         }
         Err(e) => {
             let _ = bugs.record_classified_bug("diff", "ast_jit_compile_fail", &format!("{e}"), prog.seed, src, |c| {
@@ -118,11 +119,7 @@ fn check_wasm_result(
     }
 }
 
-fn verify_wasm_decimal(
-    p: &PendingWasm,
-    check_global: bool,
-    bugs: &BugRegistry,
-) {
+fn verify_wasm_decimal(p: &PendingWasm, check_global: bool, bugs: &BugRegistry) {
     let wmark = sal_rt_dec_mark();
     let res = run_wasm_with_runtime(&p.bytes, "entry", &[]);
     verify_leak_clean(wmark, check_global, "diff", p.seed, &p.src, bugs);
@@ -139,33 +136,23 @@ fn verify_wasm_decimal(
     check_wasm_result(true, p.seed, &p.src, p.expected, p.jit_val, wasm_val, bugs);
 }
 
+// @sace-calls flush_wasm_i64_batch
 fn flush_wasm_batch(pending: &[PendingWasm], bugs: &BugRegistry) {
-    if pending.is_empty() {
-        return;
-    }
-    let refs: Vec<(&str, &str, &[u8])> = pending
-        .iter()
-        .map(|p| (p.id.as_str(), "entry", p.bytes.as_slice()))
-        .collect();
-    match run_wasm_i64_batch(&refs) {
-        Ok(map) => {
-            for p in pending {
-                match map.get(&p.id) {
-                    Some(&wasm_val) => check_wasm_result(false, p.seed, &p.src, p.expected, p.jit_val, wasm_val, bugs),
-                    None => {
-                        let _ = bugs.record_non_source_bug("diff", "ast_wasm_missing", "missing WASM result", p.seed, &p.src);
-                    }
-                }
-            }
-        }
-        Err(e) => {
+    flush_wasm_i64_batch(
+        pending,
+        |p, wasm_val| check_wasm_result(false, p.seed, &p.src, p.expected, p.jit_val, wasm_val, bugs),
+        |p| {
+            let _ = bugs.record_non_source_bug("diff", "ast_wasm_missing", "missing WASM result", p.seed, &p.src);
+        },
+        |e| {
             if let Some(first) = pending.first() {
-                let _ = bugs.record_non_source_bug("diff", "ast_wasm_batch_err", &e, first.seed, &first.src);
+                let _ = bugs.record_non_source_bug("diff", "ast_wasm_batch_err", e, first.seed, &first.src);
             }
-        }
-    }
+        },
+    );
 }
 
+// @sace-calls run_aot_i64_check
 fn verify_aot_ast(
     m: &Module,
     prog: &AstProgram,
@@ -174,47 +161,43 @@ fn verify_aot_ast(
     rt_cache: &mut AotRtCache,
     (telemetry, bugs): (&Telemetry, &BugRegistry),
 ) {
-    match compile_module_object(m) {
-        Ok(art) => {
-            let res = if prog.use_decimal {
-                verify_aot_i64_with_rt_binary(&art.object_bytes, exp, rt_cache, "ast_aot_rt")
-            } else {
-                verify_aot_i64_binary(&art.object_bytes, exp, "ast_aot")
-            };
-            match res {
-                Ok(()) => { telemetry.aot_binaries.fetch_add(1, Ordering::Relaxed); }
-                Err(e) => record_aot_error(bugs, &e, prog.seed, src, |c| {
-                    if prog.use_decimal { classify_aot_rt_i64_failure(c, exp, "shrink_ast_rt") }
-                    else { classify_aot_i64_failure(c, exp, "shrink_ast") }
-                }),
-            }
-        }
-        Err(e) => {
-            let _ = bugs.record_non_source_bug("aot", "ast_aot_compile_fail", &format!("{e}"), prog.seed, src);
-        }
-    }
-}
-
-fn run_pending_emit(item: &PendingEmit, telemetry: &Telemetry, bugs: &BugRegistry) {
-    let Ok(m) = parse_module(&item.src) else { return };
-    if check_module(&m).is_err() {
-        return;
-    }
-    let (kind, res) = if item.has_scalar_edit {
-        (EmitCheckKind::ScalarEditTargets, verify_scalar_edit_emit_targets(&m, item.exp, true, "ast_se_emit"))
+    let (tag, shrink_tag, cache) = if prog.use_decimal {
+        ("ast_aot_rt", "shrink_ast_rt", Some(rt_cache))
     } else {
-        (EmitCheckKind::HostTargets, verify_emitted_host_targets(&m, item.exp, true, "ast_host_emit"))
+        ("ast_aot", "shrink_ast", None)
     };
-    match res {
-        Ok(count) => { telemetry.emit_checks.fetch_add(count, Ordering::Relaxed); }
-        Err((sig, detail)) => {
-            let _ = bugs.record_classified_bug("emit", &format!("ast_{sig}"), &detail, item.seed, &item.src, |c| {
-                classify_live_emit_failure(c, true, kind).map(|s| format!("ast_{s}"))
-            });
-        }
-    }
+    run_aot_i64_check(
+        m,
+        &AotCheck { expected: exp, seed: prog.seed, src, tag, shrink_tag, compile_sig: Some("ast_aot_compile_fail") },
+        cache,
+        telemetry,
+        bugs,
+    );
 }
 
+// @sace-calls parse_checked_module
+// @sace-calls run_emit_case_check
+fn run_pending_emit(item: &PendingEmit, telemetry: &Telemetry, bugs: &BugRegistry) {
+    let Some(m) = parse_checked_module(&item.src) else { return };
+    let (kind, tag) = if item.has_scalar_edit {
+        (EmitCheckKind::ScalarEditTargets, "ast_se_emit")
+    } else {
+        (EmitCheckKind::HostTargets, "ast_host_emit")
+    };
+    run_emit_case_check(
+        &m,
+        &EmitCase {
+            expected: item.exp, seed: item.seed, src: &item.src,
+            run_compilers: true, tag, sig_prefix: "ast_", kind,
+        },
+        telemetry,
+        bugs,
+    );
+}
+
+// @sace-calls parse_and_check_or_record
+// @sace-calls run_chunked
+// @sace-calls check_live_allocations_zero
 /// Run a batch of generated `AstProgram`s across `Ref == JIT == WASM` (batching non-Decimal
 /// WASM runs into one Node process, and fanning out Decimal WASM and heavy compiler checks).
 pub fn run_ast_batch(
@@ -230,17 +213,11 @@ pub fn run_ast_batch(
     for (idx, (prog, run_heavy)) in cases.iter().enumerate() {
         let src = render_ast_program(prog);
         let expected = eval_ast_program(prog).ok();
-        let m = match parse_module(&src) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = bugs.record_non_source_bug("diff", "ast_gen_parse_fail", &format!("{e}"), prog.seed, &src);
-                continue;
-            }
-        };
-        if let Err(e) = check_module(&m) {
-            let _ = bugs.record_non_source_bug("diff", "ast_gen_check_fail", &format!("{e}"), prog.seed, &src);
+        let Some(m) = parse_and_check_or_record(
+            "diff", ("ast_gen_parse_fail", "ast_gen_check_fail"), "", prog.seed, &src, bugs,
+        ) else {
             continue;
-        }
+        };
         let oracle = eval_sal_int_entry(&src);
         let agrees = match &oracle {
             Ok(EvalOutcome::Value(EvalValue::Int(value))) => expected == Some(*value),
@@ -258,7 +235,7 @@ pub fn run_ast_batch(
             match compile_module_wasm(&m) {
                 Ok(w) => {
                     let entry = PendingWasm {
-                        id: format!("ast_{idx}"),
+                        name: format!("ast_{idx}"),
                         seed: prog.seed,
                         src: src.clone(),
                         expected,
@@ -286,52 +263,20 @@ pub fn run_ast_batch(
     }
 
     flush_wasm_batch(&pending_wasm, bugs);
-
-    if pending_dec_wasm.len() <= 1 {
-        for p in &pending_dec_wasm {
-            verify_wasm_decimal(p, cfg.check_global_leaks, bugs);
-        }
-    } else {
-        let chunk_size = pending_dec_wasm.len().div_ceil(4).max(1);
-        std::thread::scope(|s| {
-            for chunk in pending_dec_wasm.chunks(chunk_size) {
-                s.spawn(move || {
-                    for p in chunk {
-                        verify_wasm_decimal(p, false, bugs);
-                    }
-                });
-            }
-        });
-        if cfg.check_global_leaks {
-            let live = sal_rt_live_allocations();
-            if live != 0 && let Some(first) = pending_dec_wasm.first() {
-                let _ = bugs.record_non_source_bug(
-                    "diff",
-                    "ast_wasm_decimal_live_leak",
-                    &format!("sal_rt_live_allocations() == {live} after Decimal WASM batch"),
-                    first.seed,
-                    &first.src,
-                );
-            }
-        }
+    run_chunked(&pending_dec_wasm, cfg.check_global_leaks, |p, check_global| {
+        verify_wasm_decimal(p, check_global, bugs);
+    });
+    if pending_dec_wasm.len() > 1 && let Some(first) = pending_dec_wasm.first() {
+        let _ = check_live_allocations_zero(
+            cfg.check_global_leaks,
+            ("diff", "ast_wasm_decimal_live_leak"),
+            "after Decimal WASM batch",
+            first.seed,
+            &first.src,
+            bugs,
+        );
     }
-
-    if pending_emits.len() <= 1 {
-        for item in &pending_emits {
-            run_pending_emit(item, telemetry, bugs);
-        }
-    } else {
-        let chunk_size = pending_emits.len().div_ceil(4).max(1);
-        std::thread::scope(|s| {
-            for chunk in pending_emits.chunks(chunk_size) {
-                s.spawn(move || {
-                    for item in chunk {
-                        run_pending_emit(item, telemetry, bugs);
-                    }
-                });
-            }
-        });
-    }
+    run_chunked(&pending_emits, false, |item, _| run_pending_emit(item, telemetry, bugs));
 }
 
 fn has_balanced_delims(code: &str) -> bool {
@@ -371,42 +316,27 @@ pub fn verify_wgsl_ast_module(module: &Module, expected_fns: &[String]) -> Resul
     Ok(1)
 }
 
+// @sace-calls parse_and_check_or_record
+// @sace-calls verify_wgsl_illegal_rejection
 /// Exercise `EmitTarget::Wgsl` on random valid GPU AST modules and random GPU-illegal modules.
 pub fn run_wgsl_ast_checks(rng: &mut Rng, telemetry: &Telemetry, bugs: &BugRegistry) {
     let wseed = rng.next_u64();
     let wcase = generate_wgsl_ast_case(rng, wseed);
-    match parse_module(&wcase.source) {
-        Ok(m) => match check_module(&m) {
-            Ok(()) => match verify_wgsl_ast_module(&m, &wcase.expected_fns) {
-                Ok(n) => { telemetry.emit_checks.fetch_add(n, Ordering::Relaxed); }
-                Err((sig, detail)) => { let _ = bugs.record_non_source_bug("emit", &sig, &detail, wcase.seed, &wcase.source); }
-            },
-            Err(e) => { let _ = bugs.record_non_source_bug("emit", "wgsl_ast_gen_check", &format!("{e}"), wcase.seed, &wcase.source); }
-        },
-        Err(e) => { let _ = bugs.record_non_source_bug("emit", "wgsl_ast_gen_parse", &format!("{e}"), wcase.seed, &wcase.source); }
+    if let Some(m) = parse_and_check_or_record(
+        "emit", ("wgsl_ast_gen_parse", "wgsl_ast_gen_check"), "", wcase.seed, &wcase.source, bugs,
+    ) {
+        match verify_wgsl_ast_module(&m, &wcase.expected_fns) {
+            Ok(n) => { telemetry.emit_checks.fetch_add(n, Ordering::Relaxed); }
+            Err((sig, detail)) => { let _ = bugs.record_non_source_bug("emit", &sig, &detail, wcase.seed, &wcase.source); }
+        }
     }
 
     let bseed = rng.next_u64();
     let bcase = generate_wgsl_illegal_ast(rng, bseed);
-    if let Ok(m) = parse_module(&bcase.source) && check_module(&m).is_ok() {
-        match emit_module(&m, EmitTarget::Wgsl) {
-            Err(EmitError::Unsupported { target: "wgsl", .. }) => {
-                telemetry.emit_checks.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(out) => {
-                let _ = bugs.record_non_source_bug(
-                    "emit",
-                    &format!("wgsl_ast_accepted_{}", bcase.label),
-                    &format!("WGSL accepted illegal module ({} bytes)", out.len()),
-                    bcase.seed,
-                    &bcase.source,
-                );
-            }
-            Err(other) => {
-                let _ = bugs.record_non_source_bug("emit", "wgsl_ast_wrong_err", &format!("{other}"), bcase.seed, &bcase.source);
-            }
-        }
-    }
+    let accepted_sig = format!("wgsl_ast_accepted_{}", bcase.label);
+    verify_wgsl_illegal_rejection(
+        &bcase.source, bcase.seed, (&accepted_sig, "wgsl_ast_wrong_err"), "WGSL accepted illegal module", telemetry, bugs,
+    );
 }
 
 /// Run one differential step of recursive random Rich-SAL ASTs + random WGSL GPU kernels.

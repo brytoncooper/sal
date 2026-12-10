@@ -1,5 +1,6 @@
 //! Three-way differential checks for the checked AST interpreter.
 
+mod common;
 mod sal_interp_cases;
 
 use sal_burnin::gen_ast::{generate_ast_program, render_ast_program};
@@ -9,20 +10,13 @@ use sal_burnin::sal_interp::{EvalOutcome, EvalValue, SalFault, eval_checked_modu
 use sal_codegen::jit::JitError;
 use sal_codegen::wasm::{WasmError, run_wasm_with_runtime};
 use sal_codegen::{compile_module_native, compile_module_wasm};
-use sal_core::{Module, check_module, parse_module};
 use std::process::Command;
 use std::sync::Mutex;
 
 static RUNTIME: Mutex<()> = Mutex::new(());
 
-fn checked(source: &str) -> Module {
-    let module = parse_module(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
-    check_module(&module).unwrap_or_else(|e| panic!("{:?}\n{source}", e.diagnostics));
-    module
-}
-
 fn parity(source: &str, function: &str, expected: Option<i64>) {
-    let module = checked(source);
+    let module = common::check_sal(source);
     let native = compile_module_native(&module).unwrap_or_else(|e| panic!("{e}\n{source}"));
     let wasm = compile_module_wasm(&module).unwrap_or_else(|e| panic!("{e}\n{source}"));
     let jit_result = native.call_i64(function, &[]);
@@ -68,7 +62,7 @@ fn generated_ast_agrees_with_reference_jit_and_wasm() {
 
 #[test]
 fn array_bounds_fuel_and_contract_faults() {
-    let module = checked("function entry(values: Array<Int, 1>) returns Int\ndo\n return arrayGet(values, 1)\nend");
+    let module = common::check_sal("function entry(values: Array<Int, 1>) returns Int\ndo\n return arrayGet(values, 1)\nend");
     assert_eq!(
         eval_checked_module_with_args(&module, "entry", &[EvalValue::List(vec![EvalValue::Int(3)])], 100).expect("entry"),
         EvalOutcome::Fault(SalFault::Bounds)

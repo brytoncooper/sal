@@ -3,7 +3,10 @@
 //! host languages only; trap fixtures also run WGSL. ST has no trap channel, so
 //! `diff_faults` accounts for it separately.
 
-use super::diff_validators::{ExecutionCheck, NativeSpec, compile_kotlin_check, compile_native_check};
+use super::diff_validators::{
+    ExecutionCheck, NativeSpec, compile_kotlin_check, compile_native_check, wrap_c_entry,
+    wrap_kotlin_entry, wrap_rust_entry, wrap_swift_entry,
+};
 use super::diff_wgsl::verify_wgsl_fault;
 use super::run_emitted_js;
 use crate::diff_exec::{JVM_COMPILE_TIMEOUT, SUBPROCESS_TIMEOUT, cc_available, kotlin_bins, node_available, rustc_available, swiftc_bin};
@@ -33,12 +36,8 @@ enum Tool<'a> {
 
 // @sace-calls check_host_source
 pub(crate) fn check_source_backends(
-    module: &Module,
-    input: EntryInput,
-    expected: ExecutionCheck,
-    tag: &str,
-    sink: TelemetrySink<'_>,
-    mut verified: impl FnMut(&'static str),
+    module: &Module, input: EntryInput, expected: ExecutionCheck, tag: &str,
+    sink: TelemetrySink<'_>, mut verified: impl FnMut(&'static str),
 ) -> Vec<String> {
     let hosts = [
         (EmitTarget::C, "c11", cc_available().then_some(Tool::C), TargetCounter::C),
@@ -74,6 +73,13 @@ pub(crate) fn check_source_backends(
     errors
 }
 
+// @sace-calls wrap_c_entry
+// @sace-calls wrap_rust_entry
+// @sace-calls wrap_swift_entry
+// @sace-calls wrap_kotlin_entry
+// @sace-calls c11
+// @sace-calls rust
+// @sace-calls swift
 fn check_host_source(
     tool: Tool<'_>, code: &str, input: EntryInput, expected: ExecutionCheck, tag: &str,
 ) -> Result<bool, (String, String)> {
@@ -93,36 +99,11 @@ fn check_host_source(
     // A definition in the selected target is required. An undeclared helper,
     // rejected compiler invocation or crashed compiler is a harness failure.
     match tool {
-        Tool::Js => {
-            let wrapped = if arg.is_empty() {
-                code.to_owned()
-            } else {
-                format!("{code}\nconst salEntry = entry; entry = () => salEntry({arg});")
-            };
-            run_emitted_js(&wrapped, expected)?;
-        }
-        Tool::Kotlin(kotlinc, java) => {
-            let full = format!("{code}\nfun main() {{ println(entry({arg})) }}\n");
-            compile_kotlin_check(&full, expected, kotlinc, java, JVM_COMPILE_TIMEOUT, tag)?;
-        }
-        tool => {
-            let (full, file_name, compiler, flags, lang, sig_prefix): (_, _, _, &[_], _, _) = match tool {
-                Tool::C => (
-                    format!("{code}\n#include <stdio.h>\nint main(void) {{ printf(\"%lld\", (long long)entry({arg})); }}\n"),
-                    "emitted.c", Path::new("cc"), &["-std=c11", "-Wall", "-Wextra", "-Werror"], "C11", "emit_c",
-                ),
-                Tool::Rust => (
-                    format!("#![allow(non_snake_case, unused)]\n{code}\nfn main() {{ print!(\"{{}}\", entry({arg})); }}\n"),
-                    "emitted.rs", Path::new("rustc"), &["--edition", "2024"], "Rust", "emit_rust",
-                ),
-                Tool::Swift(swiftc) => (
-                    format!("{code}\nprint(entry({arg}))\n"), "emitted.swift", swiftc, &[], "Swift", "emit_swift",
-                ),
-                Tool::Js | Tool::Kotlin(..) => return Err(("emit_harness".into(), "unexpected native compiler".into())),
-            };
-            let spec = NativeSpec { file_name, compiler, flags, lang, sig_prefix, timeout: SUBPROCESS_TIMEOUT };
-            compile_native_check(&full, expected, tag, &spec)?;
-        }
+        Tool::Js => run_emitted_js(code, &arg, expected)?,
+        Tool::Kotlin(kotlinc, java) => compile_kotlin_check(&wrap_kotlin_entry(code, &arg), expected, kotlinc, java, JVM_COMPILE_TIMEOUT, tag)?,
+        Tool::C => compile_native_check(&wrap_c_entry(code, &arg), expected, tag, &NativeSpec::c11(SUBPROCESS_TIMEOUT))?,
+        Tool::Rust => compile_native_check(&wrap_rust_entry(code, &arg), expected, tag, &NativeSpec::rust(SUBPROCESS_TIMEOUT))?,
+        Tool::Swift(swiftc) => compile_native_check(&wrap_swift_entry(code, &arg), expected, tag, &NativeSpec::swift(swiftc, SUBPROCESS_TIMEOUT))?,
     }
     Ok(true)
 }

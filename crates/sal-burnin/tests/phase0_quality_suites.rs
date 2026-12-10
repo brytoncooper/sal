@@ -1,3 +1,5 @@
+mod common;
+
 use sal_burnin::metamorphic::run_metamorphic_batch;
 use sal_burnin::quality_suites::{
     check_adversarial_compiler_limits, check_boundary_torture_matrix, check_compiler_determinism,
@@ -52,21 +54,10 @@ fn boundary_torture_rejects_wrong_wgsl_readback() -> Result<(), String> {
     use sal_burnin::diff_exec::run_cmd_with_timeout;
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::PathBuf;
     use std::process::Command;
     use std::time::Duration;
 
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let dir = std::env::temp_dir().join(format!("sal-boundary-wgsl-{}", std::process::id()));
-    fs::create_dir(&dir).map_err(|error| error.to_string())?;
-    let dir = Scratch(dir);
+    let dir = common::make_temp_dir("boundary_wgsl");
     let runner = dir.0.join("runner");
     fs::write(&runner, "#!/bin/sh\nprintf '%s\\n' 'RESULT=0 FAULT=0'\n")
         .and_then(|()| fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)))

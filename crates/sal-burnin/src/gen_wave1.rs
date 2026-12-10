@@ -4,8 +4,6 @@
 use crate::gen_rich::{EmitSupportedCase, RichJitCase};
 use crate::rng::Rng;
 
-/// Replace a pure compile-time-constant zero divisor with a runtime zero (`v - v`)
-/// so Stage 0 static div-by-zero rejection does not block runtime div-by-zero trap testing.
 /// Generates a SAL module with nested `Record` inside `Record`, payload `Choice` containing
 /// nested `Record`, `Record` holding a `Choice`, nested `edit` paths, self-aliasing updates,
 /// and exhaustive `match` with an exact `i64` oracle (`Ref == JIT == WASM == AOT`).
@@ -222,34 +220,39 @@ pub struct WgslIllegalCase {
 
 /// Generates valid SAL modules that violate GPU/WGSL admissibility rules and must fail closed.
 pub fn generate_wgsl_illegal_case(rng: &mut Rng) -> WgslIllegalCase {
-    match rng.range(7) {
-        0 => WgslIllegalCase {
-            label: "wgsl_i64_f64",
-            source: "function bad64(x: Int, y: Float64) returns Int\n  effects none\ndo\n  return x + (y as Int)\nend\n".to_string(),
-        },
-        1 => WgslIllegalCase {
-            label: "wgsl_decimal",
-            source: "function badDec(a: Decimal, b: Decimal) returns Decimal\n  effects none\ndo\n  return a + b\nend\n".to_string(),
-        },
-        2 => WgslIllegalCase {
-            label: "wgsl_sub32_width",
-            source: "function badByte(x: UInt8) returns UInt8\n  effects none\ndo\n  return x + 1\nend\n".to_string(),
-        },
-        3 => WgslIllegalCase {
-            label: "wgsl_choice_match",
-            source: "choice Mode\n  Fast\n  Safe\nend\nfunction badMode(m: Mode) returns Int32\n  effects none\ndo\n  match m\n    case Fast\n      return 1\n    case Safe\n      return 2\n  end\n  return 0\nend\n".to_string(),
-        },
-        4 => WgslIllegalCase {
-            label: "wgsl_impure_effect",
-            source: "function badEffect(x: Float32) returns Float32\n  effects [io]\ndo\n  return x + 1.0\nend\n".to_string(),
-        },
-        5 => WgslIllegalCase {
-            label: "wgsl_direct_recursion",
-            source: "function badRec(n: Int32) returns Int32\n  effects none\ndo\n  if n <= 1\n    return 1\n  end\n  return n * badRec(n - 1)\nend\n".to_string(),
-        },
-        _ => WgslIllegalCase {
-            label: "wgsl_mutual_recursion",
-            source: "function ping(n: Int32) returns Int32\n  effects none\ndo\n  if n <= 0\n    return 0\n  end\n  return pong(n - 1)\nend\nfunction pong(n: Int32) returns Int32\n  effects none\ndo\n  if n <= 0\n    return 1\n  end\n  return ping(n - 1)\nend\n".to_string(),
-        },
+    const CASES: [(&str, &str); 7] = [
+        (
+            "wgsl_i64_f64",
+            "function bad64(x: Int, y: Float64) returns Int\n  effects none\ndo\n  return x + (y as Int)\nend\n",
+        ),
+        (
+            "wgsl_decimal",
+            "function badDec(a: Decimal, b: Decimal) returns Decimal\n  effects none\ndo\n  return a + b\nend\n",
+        ),
+        (
+            "wgsl_sub32_width",
+            "function badByte(x: UInt8) returns UInt8\n  effects none\ndo\n  return x + 1\nend\n",
+        ),
+        (
+            "wgsl_choice_match",
+            "choice Mode\n  Fast\n  Safe\nend\nfunction badMode(m: Mode) returns Int32\n  effects none\ndo\n  match m\n    case Fast\n      return 1\n    case Safe\n      return 2\n  end\n  return 0\nend\n",
+        ),
+        (
+            "wgsl_impure_effect",
+            "function badEffect(x: Float32) returns Float32\n  effects [io]\ndo\n  return x + 1.0\nend\n",
+        ),
+        (
+            "wgsl_direct_recursion",
+            "function badRec(n: Int32) returns Int32\n  effects none\ndo\n  if n <= 1\n    return 1\n  end\n  return n * badRec(n - 1)\nend\n",
+        ),
+        (
+            "wgsl_mutual_recursion",
+            "function ping(n: Int32) returns Int32\n  effects none\ndo\n  if n <= 0\n    return 0\n  end\n  return pong(n - 1)\nend\nfunction pong(n: Int32) returns Int32\n  effects none\ndo\n  if n <= 0\n    return 1\n  end\n  return ping(n - 1)\nend\n",
+        ),
+    ];
+    let (label, source) = CASES[rng.range(CASES.len())];
+    WgslIllegalCase {
+        label,
+        source: source.to_string(),
     }
 }

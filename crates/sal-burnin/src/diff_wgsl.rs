@@ -7,6 +7,13 @@ use crate::telemetry::{TargetCounter, TelemetrySink, record_target_exec};
 use sal_codegen::{EmitTarget, emit_module};
 use sal_core::ast::{Item, Module, TypeExpr};
 
+pub(super) fn validate_wgsl_naga(code: &str, tag: &str) -> Result<(), (String, String)> {
+    if let Some(naga) = naga_bin() {
+        validate_wgsl_exec(code, naga, SUBPROCESS_TIMEOUT, tag, TelemetrySink::Global)?;
+    }
+    Ok(())
+}
+
 fn zero_value(module: &Module, ty: &TypeExpr) -> Result<EvalValue, String> {
     match ty {
         TypeExpr::Named(name) => match name.as_str() {
@@ -30,6 +37,7 @@ fn zero_value(module: &Module, ty: &TypeExpr) -> Result<EvalValue, String> {
     }
 }
 
+// @sace-calls validate_wgsl_naga
 // @sace-calls zero_value
 // @sace-calls verify_wgsl_fault
 // @sace-calls wrap_float_entry
@@ -44,9 +52,7 @@ pub(crate) fn validate_wgsl_parity(
     if !run_compilers {
         return Ok(());
     }
-    if let Some(naga) = naga_bin() {
-        validate_wgsl_exec(code, naga, SUBPROCESS_TIMEOUT, tag, TelemetrySink::Global)?;
-    }
+    validate_wgsl_naga(code, tag)?;
     let Some(runner) = wgsl_runner_bin() else { return Ok(()); };
     let oracle_error = |detail: String| ("emit_wgsl_oracle".to_string(), detail);
     let signature = module.items.iter().find_map(|item| match item {

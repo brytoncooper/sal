@@ -1,11 +1,11 @@
+mod common;
+
 use sal_burnin::diff_emit::verify_wgsl_value;
 use sal_burnin::diff_exec::wgsl_runner_available;
 use sal_burnin::sal_interp::{EvalOutcome, EvalValue, eval_checked_module};
-use sal_core::{check_module, parse_module};
 
 fn assert_wgsl_value(source: &str, entry: &str, expected: i32) {
-    let module = parse_module(source).expect("parse WGSL fixture");
-    check_module(&module).expect("check WGSL fixture");
+    let module = common::check_sal(source);
     assert_eq!(
         eval_checked_module(&module, entry, 100_000).expect("interpret fixture"),
         EvalOutcome::Value(EvalValue::Int32(expected)),

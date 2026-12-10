@@ -1,6 +1,8 @@
 //! Randomized AST fuzzing tests for SAL heap runtime (`String`, `Bytes`, CoW `List`/`Map`,
 //! generational `Pool`), valid `Secret<T>`/`must` programs, and adversarial negative soundness.
 
+mod common;
+
 use sal_burnin::diff::DiffConfig;
 use sal_burnin::diff_heap_ast::{verify_negative_secret_must_case, verify_valid_heap_ast_case};
 use sal_burnin::gen_heap_ast::{
@@ -11,46 +13,12 @@ use sal_burnin::shrink::BugRegistry;
 use sal_burnin::telemetry::Telemetry;
 use sal_codegen::runtime::{reset_runtime_state, sal_rt_live_allocations};
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct CleanDir(PathBuf);
-
-impl Drop for CleanDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn make_temp_out(tag: &str) -> CleanDir {
-    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("sal_heap_ast_{tag}_{}_{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).expect("create temp dir");
-    CleanDir(p)
-}
-
-fn dump_bugs(out_dir: &std::path::Path) -> String {
-    let mut dump = String::new();
-    if let Ok(entries) = fs::read_dir(out_dir.join("bugs")) {
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for p in paths {
-            let rep = fs::read_to_string(p.join("report.txt")).unwrap_or_default();
-            dump.push_str(&format!("\n=== {} ===\n{rep}\n", p.display()));
-        }
-    }
-    dump
-}
 
 #[test]
 fn heap_ast_fuzzer_240_valid_seeds_zero_divergences_and_zero_leaks() {
     reset_runtime_state();
-    let out = make_temp_out("valid");
+    let out = common::make_temp_dir("heap_ast_valid");
     let telemetry = Arc::new(Telemetry::new(60, out.0.clone()).expect("telemetry"));
     let bugs = Arc::new(BugRegistry::new(out.0.clone(), Arc::clone(&telemetry)));
     let cfg = DiffConfig {
@@ -81,7 +49,7 @@ fn heap_ast_fuzzer_240_valid_seeds_zero_divergences_and_zero_leaks() {
         assert!(
             ok,
             "valid heap AST seed {seed:#x} ({family:?}) failed:{}",
-            dump_bugs(&out.0)
+            common::dump_bugs(&out.0, false)
         );
         assert_eq!(
             sal_rt_live_allocations(),
@@ -94,7 +62,7 @@ fn heap_ast_fuzzer_240_valid_seeds_zero_divergences_and_zero_leaks() {
         bugs.bug_count(),
         0,
         "heap AST fuzzer recorded bugs:{}",
-        dump_bugs(&out.0)
+        common::dump_bugs(&out.0, false)
     );
     assert!(
         unique_sources.len() >= 220,
@@ -110,7 +78,7 @@ fn heap_ast_fuzzer_240_valid_seeds_zero_divergences_and_zero_leaks() {
 
 #[test]
 fn heap_ast_fuzzer_120_negative_secret_and_must_seeds_100_percent_rejected() {
-    let out = make_temp_out("negative");
+    let out = common::make_temp_dir("heap_ast_negative");
     let telemetry = Arc::new(Telemetry::new(60, out.0.clone()).expect("telemetry"));
     let bugs = Arc::new(BugRegistry::new(out.0.clone(), Arc::clone(&telemetry)));
 
@@ -128,7 +96,7 @@ fn heap_ast_fuzzer_120_negative_secret_and_must_seeds_100_percent_rejected() {
             rejected,
             "negative seed {seed:#x} ({}) failed check:{}",
             case.label,
-            dump_bugs(&out.0)
+            common::dump_bugs(&out.0, false)
         );
     }
 
@@ -136,7 +104,7 @@ fn heap_ast_fuzzer_120_negative_secret_and_must_seeds_100_percent_rejected() {
         bugs.bug_count(),
         0,
         "negative soundness fuzzer recorded bugs:{}",
-        dump_bugs(&out.0)
+        common::dump_bugs(&out.0, false)
     );
     assert!(
         unique_sources.len() >= 100,

@@ -1,21 +1,21 @@
 //! Rich feature, nested aggregate, scalar edit, negative soundness, multi-target emitter (incl. WGSL),
 //! and AOT native ELF/Mach-O differential checks.
 
-use crate::diff::{DiffConfig, verify_leak_clean};
+use crate::diff::{DiffConfig, generate_non_decimal_ast, parse_checked_module, verify_leak_clean};
 use crate::diff_emit::{
-    EmitCheckKind, verify_emitted_host_targets,
-    verify_emitted_targets, verify_scalar_edit_emit_targets,
+    EmitCheckKind, verify_emitted_host_targets, verify_emitted_targets,
+    verify_scalar_edit_emit_targets,
 };
 use crate::diff_exec::{
     AotRtCache, verify_aot_decimal_binary, verify_aot_i64_binary, verify_aot_i64_with_rt_binary,
 };
 use crate::diff_wave1::{
-    classify_aot_i64_failure, classify_aot_rt_i64_failure, record_aot_error, run_agg_parity_case,
-    run_scalar_edit_parity_case, run_wgsl_emit_checks,
+    classify_aot_i64_failure, classify_aot_rt_i64_failure, classify_live_emit_failure,
+    record_aot_error, run_agg_parity_case, run_scalar_edit_parity_case, run_wgsl_emit_checks,
 };
-use crate::gen_ast::{generate_ast_program, render_ast_program};
+use crate::gen_ast::render_ast_program;
 use crate::gen_ast_eval::eval_ast_program;
-use crate::gen_numeric::generate_decimal_case;
+use crate::gen_numeric::{DecimalCase, generate_decimal_case};
 use crate::gen_rich::{
     generate_emit_edge_case, generate_emit_supported_case, generate_emit_unsupported_case,
     generate_negative_case, generate_pool_cow_case, generate_rich_jit_case,
@@ -30,17 +30,94 @@ use sal_codegen::runtime::sal_rt_dec_mark;
 use sal_codegen::{
     EmitError, EmitTarget, compile_module_native, compile_module_object, emit_module,
 };
-use sal_core::{check_module, parse_module};
+use sal_core::{Module, check_module, parse_module};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) struct AotCheck<'a> {
+    pub expected: i64,
+    pub seed: u64,
+    pub src: &'a str,
+    pub tag: &'a str,
+    pub shrink_tag: &'a str,
+    pub compile_sig: Option<&'a str>,
+}
+
+pub(crate) fn run_aot_i64_check(
+    m: &Module, check: &AotCheck<'_>, rt_cache: Option<&mut AotRtCache>, telemetry: &Telemetry, bugs: &BugRegistry,
+) {
+    let use_rt = rt_cache.is_some();
+    let classify = |c: &str| {
+        if use_rt { classify_aot_rt_i64_failure(c, check.expected, check.shrink_tag) }
+        else { classify_aot_i64_failure(c, check.expected, check.shrink_tag) }
+    };
+    match compile_module_object(m) {
+        Ok(art) => {
+            let res = match rt_cache {
+                Some(cache) => verify_aot_i64_with_rt_binary(&art.object_bytes, check.expected, cache, check.tag),
+                None => verify_aot_i64_binary(&art.object_bytes, check.expected, check.tag),
+            };
+            match res {
+                Ok(()) => { telemetry.aot_binaries.fetch_add(1, Ordering::Relaxed); }
+                Err(e) => record_aot_error(bugs, &e, check.seed, check.src, classify),
+            }
+        }
+        Err(e) => {
+            if let Some(sig) = check.compile_sig {
+                let _ = bugs.record_non_source_bug("aot", sig, &format!("{e}"), check.seed, check.src);
+            } else {
+                let _ = bugs.record_classified_bug("aot", "aot_compile_fail", &format!("{e}"), check.seed, check.src, classify);
+            }
+        }
+    }
+}
+
+pub(crate) fn run_aot_decimal_check(
+    m: &Module, dcase: &DecimalCase, seed: u64, tags: (&str, &str),
+    rt_cache: &mut AotRtCache, telemetry: &Telemetry, bugs: &BugRegistry,
+) {
+    match compile_module_object(m) {
+        Ok(art) => match verify_aot_decimal_binary(
+            &art.object_bytes, dcase.expected_mantissa, dcase.expected_scale, dcase.expected_lt, rt_cache, tags.0,
+        ) {
+            Ok(()) => { telemetry.aot_binaries.fetch_add(1, Ordering::Relaxed); }
+            Err(e) => { let _ = bugs.record_non_source_bug("aot", e.sig, &e.detail, seed, &dcase.source); }
+        },
+        Err(e) => { let _ = bugs.record_non_source_bug("aot", tags.1, &format!("{e}"), seed, &dcase.source); }
+    }
+}
+
+pub(crate) struct EmitCase<'a> {
+    pub expected: i64,
+    pub seed: u64,
+    pub src: &'a str,
+    pub run_compilers: bool,
+    pub tag: &'a str,
+    pub sig_prefix: &'a str,
+    pub kind: EmitCheckKind,
+}
+
+pub(crate) fn run_emit_case_check(m: &Module, case: &EmitCase<'_>, telemetry: &Telemetry, bugs: &BugRegistry) {
+    let res = match case.kind {
+        EmitCheckKind::AllTargets => verify_emitted_targets(m, case.expected, case.run_compilers, case.tag),
+        EmitCheckKind::HostTargets => verify_emitted_host_targets(m, case.expected, case.run_compilers, case.tag),
+        EmitCheckKind::ScalarEditTargets => verify_scalar_edit_emit_targets(m, case.expected, case.run_compilers, case.tag),
+    };
+    match res {
+        Ok(count) => { telemetry.emit_checks.fetch_add(count, Ordering::Relaxed); }
+        Err((sig, detail)) => {
+            let full_sig = if case.sig_prefix.is_empty() { sig } else { format!("{}{sig}", case.sig_prefix) };
+            let _ = bugs.record_classified_bug("emit", &full_sig, &detail, case.seed, case.src, |c| {
+                classify_live_emit_failure(c, case.run_compilers, case.kind)
+                    .map(|s| if case.sig_prefix.is_empty() { s } else { format!("{}{s}", case.sig_prefix) })
+            });
+        }
+    }
+}
+
+// @sace-calls parse_checked_module
 pub fn run_rich_and_negative_step(
-    rng: &mut Rng,
-    cfg: DiffConfig,
-    rt_cache: &mut AotRtCache,
-    telemetry: &Telemetry,
-    bugs: &BugRegistry,
-    iter_num: u64,
+    rng: &mut Rng, cfg: DiffConfig, rt_cache: &mut AotRtCache, telemetry: &Telemetry, bugs: &BugRegistry, iter_num: u64,
 ) {
     let run_aot_now = iter_num.is_multiple_of(8);
 
@@ -60,8 +137,7 @@ pub fn run_rich_and_negative_step(
     // 4. Pool/Id + CoW List/Map zero-leak JIT check
     let pseed = rng.next_u64();
     let pcase = generate_pool_cow_case(rng, pseed);
-    if let Ok(m) = parse_module(&pcase.source)
-        && check_module(&m).is_ok()
+    if let Some(m) = parse_checked_module(&pcase.source)
         && let Ok(jit) = compile_module_native(&m)
     {
         let mark = sal_rt_dec_mark();
@@ -69,11 +145,8 @@ pub fn run_rich_and_negative_step(
         verify_leak_clean(mark, cfg.check_global_leaks, "diff", pcase.seed, &pcase.source, bugs);
         if got != Some(pcase.expected) {
             let _ = bugs.record_non_source_bug(
-                "diff",
-                "pool_cow_jit_mismatch",
-                &format!("expected {}, got {got:?}", pcase.expected),
-                pcase.seed,
-                &pcase.source,
+                "diff", "pool_cow_jit_mismatch", &format!("expected {}, got {got:?}", pcase.expected),
+                pcase.seed, &pcase.source,
             );
         }
         telemetry.diff_programs.fetch_add(1, Ordering::Relaxed);
@@ -86,32 +159,23 @@ pub fn run_rich_and_negative_step(
             Ok(m) => match check_module(&m) {
                 Ok(()) => {
                     let _ = bugs.record_non_source_bug(
-                        "soundness",
-                        &format!("negative_accepted_{}", ncase.label),
-                        "Stage 0 checker accepted an unsound program!",
-                        rng.next_u64(),
-                        &ncase.source,
+                        "soundness", &format!("negative_accepted_{}", ncase.label),
+                        "Stage 0 checker accepted an unsound program!", rng.next_u64(), &ncase.source,
                     );
                 }
                 Err(err) => {
                     if !err.diagnostics.iter().any(|d| d.message.contains(ncase.expected_substr)) {
                         let _ = bugs.record_non_source_bug(
-                            "soundness",
-                            &format!("negative_wrong_diag_{}", ncase.label),
+                            "soundness", &format!("negative_wrong_diag_{}", ncase.label),
                             &format!("expected `{}` in {:?}", ncase.expected_substr, err.diagnostics),
-                            rng.next_u64(),
-                            &ncase.source,
+                            rng.next_u64(), &ncase.source,
                         );
                     }
                 }
             },
             Err(e) => {
                 let _ = bugs.record_non_source_bug(
-                    "soundness",
-                    &format!("negative_parse_{}", ncase.label),
-                    &format!("{e}"),
-                    0,
-                    &ncase.source,
+                    "soundness", &format!("negative_parse_{}", ncase.label), &format!("{e}"), 0, &ncase.source,
                 );
             }
         }
@@ -119,76 +183,41 @@ pub fn run_rich_and_negative_step(
     }
 }
 
+// @sace-calls parse_checked_module
+// @sace-calls run_emit_case_check
 pub fn run_emit_step(rng: &mut Rng, telemetry: &Telemetry, bugs: &BugRegistry, run_compilers: bool) {
     let seed = rng.next_u64();
     let scase = generate_emit_supported_case(rng, seed);
-    if let Ok(m) = parse_module(&scase.source)
-        && check_module(&m).is_ok()
-    {
-        match verify_emitted_targets(&m, scase.expected, run_compilers, "emit") {
-            Ok(count) => {
-                telemetry.emit_checks.fetch_add(count, Ordering::Relaxed);
-            }
-            Err((sig, detail)) => {
-                let _ = bugs.record_classified_bug("emit", &sig, &detail, scase.seed, &scase.source, |c| {
-                    crate::diff_wave1::classify_live_emit_failure(c, run_compilers, EmitCheckKind::AllTargets)
-                });
-            }
-        }
-    }
-
     let hseed = rng.next_u64();
     let hcase = generate_emit_rich_host_case(rng, hseed);
-    if let Ok(m) = parse_module(&hcase.source)
-        && check_module(&m).is_ok()
-    {
-        match verify_emitted_host_targets(&m, hcase.expected, run_compilers, "emit_host") {
-            Ok(count) => {
-                telemetry.emit_checks.fetch_add(count, Ordering::Relaxed);
-            }
-            Err((sig, detail)) => {
-                let _ = bugs.record_classified_bug("emit", &sig, &detail, hcase.seed, &hcase.source, |c| {
-                    crate::diff_wave1::classify_live_emit_failure(c, run_compilers, EmitCheckKind::HostTargets)
-                });
-            }
-        }
-    }
-
     let eseed = rng.next_u64();
     let ecase = generate_scalar_edit_case(rng, eseed);
-    if let Ok(m) = parse_module(&ecase.source)
-        && check_module(&m).is_ok()
-    {
-        match verify_scalar_edit_emit_targets(&m, ecase.expected, run_compilers, "emit_se") {
-            Ok(count) => {
-                telemetry.emit_checks.fetch_add(count, Ordering::Relaxed);
-            }
-            Err((sig, detail)) => {
-                let _ = bugs.record_classified_bug("emit", &sig, &detail, ecase.seed, &ecase.source, |c| {
-                    crate::diff_wave1::classify_live_emit_failure(c, run_compilers, EmitCheckKind::ScalarEditTargets)
-                });
-            }
+
+    for (case_seed, src, expected, tag, kind) in [
+        (scase.seed, scase.source.as_str(), scase.expected, "emit", EmitCheckKind::AllTargets),
+        (hcase.seed, hcase.source.as_str(), hcase.expected, "emit_host", EmitCheckKind::HostTargets),
+        (ecase.seed, ecase.source.as_str(), ecase.expected, "emit_se", EmitCheckKind::ScalarEditTargets),
+    ] {
+        if let Some(m) = parse_checked_module(src) {
+            run_emit_case_check(
+                &m,
+                &EmitCase { expected, seed: case_seed, src, run_compilers, tag, sig_prefix: "", kind },
+                telemetry, bugs,
+            );
         }
     }
 
     run_wgsl_emit_checks(rng, seed, telemetry, bugs);
 
     let ucase = generate_emit_unsupported_case(rng);
-    if let Ok(m) = parse_module(&ucase.source)
-        && check_module(&m).is_ok()
-    {
+    if let Some(m) = parse_checked_module(&ucase.source) {
         for &target in ucase.must_reject_targets {
             match emit_module(&m, target) {
-                Err(EmitError::Unsupported { .. }) => {
-                    telemetry.emit_checks.fetch_add(1, Ordering::Relaxed);
-                }
+                Err(EmitError::Unsupported { .. }) => { telemetry.emit_checks.fetch_add(1, Ordering::Relaxed); }
                 Ok(out) => {
                     let _ = bugs.record_non_source_bug(
-                        "emit",
-                        &format!("emit_accepted_unsupported_{}_{target:?}", ucase.label),
-                        &format!("expected fail-closed EmitError, emitted {} bytes", out.len()),
-                        seed,
-                        &ucase.source,
+                        "emit", &format!("emit_accepted_unsupported_{}_{target:?}", ucase.label),
+                        &format!("expected fail-closed EmitError, emitted {} bytes", out.len()), seed, &ucase.source,
                     );
                 }
             }
@@ -196,32 +225,20 @@ pub fn run_emit_step(rng: &mut Rng, telemetry: &Telemetry, bugs: &BugRegistry, r
     }
 
     let (elabel, esrc) = generate_emit_edge_case(rng);
-    if let Ok(m) = parse_module(&esrc)
-        && check_module(&m).is_ok()
-    {
+    if let Some(m) = parse_checked_module(&esrc) {
         for target in [
-            EmitTarget::C,
-            EmitTarget::Rust,
-            EmitTarget::Swift,
-            EmitTarget::Kotlin,
-            EmitTarget::Js,
-            EmitTarget::St,
-            EmitTarget::Wgsl,
+            EmitTarget::C, EmitTarget::Rust, EmitTarget::Swift, EmitTarget::Kotlin,
+            EmitTarget::Js, EmitTarget::St, EmitTarget::Wgsl,
         ] {
             match emit_module(&m, target) {
                 Ok(code) if !code.is_empty() && !code.contains("/* match */") && !code.contains("unsupported") => {
                     telemetry.emit_checks.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(EmitError::Unsupported { .. }) => {
-                    telemetry.emit_checks.fetch_add(1, Ordering::Relaxed);
-                }
+                Err(EmitError::Unsupported { .. }) => { telemetry.emit_checks.fetch_add(1, Ordering::Relaxed); }
                 Ok(_) => {
                     let _ = bugs.record_non_source_bug(
-                        "emit",
-                        &format!("emit_edge_placeholder_{elabel}_{target:?}"),
-                        "emitter produced placeholder or empty output on advanced construct",
-                        seed,
-                        &esrc,
+                        "emit", &format!("emit_edge_placeholder_{elabel}_{target:?}"),
+                        "emitter produced placeholder or empty output on advanced construct", seed, &esrc,
                     );
                 }
             }
@@ -229,12 +246,11 @@ pub fn run_emit_step(rng: &mut Rng, telemetry: &Telemetry, bugs: &BugRegistry, r
     }
 }
 
-pub fn run_aot_worker(
-    seed: u64,
-    telemetry: Arc<Telemetry>,
-    bugs: Arc<BugRegistry>,
-    stop: Arc<AtomicBool>,
-) {
+// @sace-calls parse_checked_module
+// @sace-calls generate_non_decimal_ast
+// @sace-calls run_aot_decimal_check
+// @sace-calls run_aot_i64_check
+pub fn run_aot_worker(seed: u64, telemetry: Arc<Telemetry>, bugs: Arc<BugRegistry>, stop: Arc<AtomicBool>) {
     let mut rng = Rng::new(seed);
     let mut rt_cache = AotRtCache::new();
     let mut iter = 0u64;
@@ -243,53 +259,41 @@ pub fn run_aot_worker(
         match iter % 5 {
             3 => {
                 let dcase = generate_decimal_case(&mut rng, case_seed);
-                if let Ok(m) = parse_module(&dcase.source) && check_module(&m).is_ok() {
-                    match compile_module_object(&m) {
-                        Ok(art) => match verify_aot_decimal_binary(
-                            &art.object_bytes, dcase.expected_mantissa, dcase.expected_scale,
-                            dcase.expected_lt, &mut rt_cache, "aot_dec",
-                        ) {
-                            Ok(()) => { telemetry.aot_binaries.fetch_add(1, Ordering::Relaxed); }
-                            Err(e) => { let _ = bugs.record_non_source_bug("aot", e.sig, &e.detail, case_seed, &dcase.source); }
-                        },
-                        Err(e) => { let _ = bugs.record_non_source_bug("aot", "aot_decimal_compile_fail", &format!("{e}"), case_seed, &dcase.source); }
-                    }
+                if let Some(m) = parse_checked_module(&dcase.source) {
+                    run_aot_decimal_check(
+                        &m, &dcase, case_seed, ("aot_dec", "aot_decimal_compile_fail"),
+                        &mut rt_cache, &telemetry, &bugs,
+                    );
                 }
             }
             4 => {
                 let scase = generate_scalar_edit_case(&mut rng, case_seed);
-                if let Ok(m) = parse_module(&scase.source) && check_module(&m).is_ok() {
-                    match compile_module_object(&m) {
-                        Ok(art) => match verify_aot_i64_with_rt_binary(&art.object_bytes, scase.expected, &mut rt_cache, "aot_se") {
-                            Ok(()) => { telemetry.aot_binaries.fetch_add(1, Ordering::Relaxed); }
-                            Err(e) => record_aot_error(&bugs, &e, case_seed, &scase.source, |c| classify_aot_rt_i64_failure(c, scase.expected, "shrink_aot_se")),
+                if let Some(m) = parse_checked_module(&scase.source) {
+                    run_aot_i64_check(
+                        &m,
+                        &AotCheck {
+                            expected: scase.expected, seed: case_seed, src: &scase.source,
+                            tag: "aot_se", shrink_tag: "shrink_aot_se", compile_sig: None,
                         },
-                        Err(e) => {
-                            let _ = bugs.record_classified_bug("aot", "aot_compile_fail", &format!("{e}"), case_seed, &scase.source, |c| {
-                                classify_aot_rt_i64_failure(c, scase.expected, "shrink_aot_se")
-                            });
-                        }
-                    }
+                        Some(&mut rt_cache), &telemetry, &bugs,
+                    );
                 }
             }
             bucket => {
                 let (src, expected) = match bucket {
                     0 => { let r = generate_rich_jit_case(&mut rng, case_seed); (r.source, Some(r.expected)) }
                     1 => { let n = generate_nested_agg_case(&mut rng, case_seed); (n.source, Some(n.expected)) }
-                    _ => { let p = loop { let s = rng.next_u64(); let c = generate_ast_program(&mut rng, s, false); if !c.use_decimal { break c; } }; (render_ast_program(&p), eval_ast_program(&p).ok()) }
+                    _ => { let p = generate_non_decimal_ast(&mut rng, false); (render_ast_program(&p), eval_ast_program(&p).ok()) }
                 };
-                if let Some(exp) = expected && let Ok(m) = parse_module(&src) && check_module(&m).is_ok() {
-                    match compile_module_object(&m) {
-                        Ok(art) => match verify_aot_i64_binary(&art.object_bytes, exp, "aot_mode") {
-                            Ok(()) => { telemetry.aot_binaries.fetch_add(1, Ordering::Relaxed); }
-                            Err(e) => record_aot_error(&bugs, &e, case_seed, &src, |c| classify_aot_i64_failure(c, exp, "shrink_aot")),
+                if let Some(exp) = expected && let Some(m) = parse_checked_module(&src) {
+                    run_aot_i64_check(
+                        &m,
+                        &AotCheck {
+                            expected: exp, seed: case_seed, src: &src,
+                            tag: "aot_mode", shrink_tag: "shrink_aot", compile_sig: None,
                         },
-                        Err(e) => {
-                            let _ = bugs.record_classified_bug("aot", "aot_compile_fail", &format!("{e}"), case_seed, &src, |c| {
-                                classify_aot_i64_failure(c, exp, "shrink_aot")
-                            });
-                        }
-                    }
+                        None, &telemetry, &bugs,
+                    );
                 }
             }
         }
@@ -297,12 +301,7 @@ pub fn run_aot_worker(
     }
 }
 
-pub fn run_emit_worker(
-    seed: u64,
-    telemetry: Arc<Telemetry>,
-    bugs: Arc<BugRegistry>,
-    stop: Arc<AtomicBool>,
-) {
+pub fn run_emit_worker(seed: u64, telemetry: Arc<Telemetry>, bugs: Arc<BugRegistry>, stop: Arc<AtomicBool>) {
     let mut rng = Rng::new(seed);
     let mut iter = 0u64;
     while !stop.load(Ordering::Acquire) {

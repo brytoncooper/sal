@@ -1,8 +1,9 @@
+mod common;
+
 use sal_burnin::diff_emit::{st_fault_execution_available, verify_wgsl_value};
 use sal_burnin::diff_exec::wgsl_runner_available;
 use sal_burnin::gen_wave1::generate_wgsl_supported_case;
 use sal_burnin::rng::Rng;
-use sal_core::{check_module, parse_module};
 
 #[test]
 fn wgsl_compute_matches_checked_interpreter() {
@@ -13,14 +14,12 @@ fn wgsl_compute_matches_checked_interpreter() {
     let seed = 0x5a1_1234;
     let mut rng = Rng::new(seed);
     let case = generate_wgsl_supported_case(&mut rng, seed);
-    let module = parse_module(&case.source).expect("parse GPU case");
-    check_module(&module).expect("check GPU case");
+    let module = common::check_sal(&case.source);
     // @sace-calls verify_wgsl_value
     verify_wgsl_value(&module, "kernelEval").expect("match the live float bit pattern");
 
-    let module = parse_module("function entry() returns Int32 do return (123456789 as Int32) end")
-        .expect("parse i32 compute case");
-    check_module(&module).expect("check i32 compute case");
+    let module =
+        common::check_sal("function entry() returns Int32 do return (123456789 as Int32) end");
     verify_wgsl_value(&module, "entry").expect("match the live integer readback");
 }
 
@@ -77,8 +76,7 @@ do\n\
 \x20 return first * (1000000 as Int32) + a.leaf.v * (100000 as Int32) + c.n * (1000 as Int32) + c.leaf.v * (100 as Int32) + a.n + a.leaf.w\n\
 end\n\
 ";
-    let module = parse_module(source).expect("parse field edit case");
-    check_module(&module).expect("check field edit case");
+    let module = common::check_sal(source);
     verify_wgsl_value(&module, "entry").expect("match the field write-backs");
 }
 
@@ -102,17 +100,10 @@ fn generated_collections_and_decimal_match_available_backends() {
     use sal_burnin::gen_heap_ast::{HeapAstFamily, generate_heap_ast_case};
     use sal_burnin::shrink::BugRegistry;
     use sal_burnin::telemetry::Telemetry;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let output = Scratch(std::env::temp_dir().join(format!("sal_cross_target_{}", std::process::id())));
+    let output = common::make_temp_dir("cross_target");
     let telemetry = Arc::new(Telemetry::new(60, output.0.clone()).expect("initialize counters"));
     let bugs = BugRegistry::new(output.0.clone(), Arc::clone(&telemetry));
     let cfg = DiffConfig { run_aot: true, run_emit: true, check_global_leaks: false };
@@ -137,9 +128,7 @@ fn generated_collections_and_decimal_match_available_backends() {
     for case in &cases {
         let (family, seed) = (case.family, case.seed);
         if !verify_valid_heap_ast_case(case, cfg, &telemetry, &bugs) {
-            let reports = std::fs::read_dir(output.0.join("bugs")).into_iter().flatten().flatten()
-                .filter_map(|entry| std::fs::read_to_string(entry.path().join("report.txt")).ok())
-                .collect::<Vec<_>>().join("\n");
+            let reports = common::dump_bugs(&output.0, false);
             failures.push(format!("{family:?} {seed:#x}: {reports}\n{}", case.source));
         }
         // @sace-calls verify_heap_host_backends

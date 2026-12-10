@@ -1,4 +1,5 @@
-use super::{RUNTIME, checked, int};
+use super::common::check_sal;
+use super::{RUNTIME, int};
 use sal_burnin::rng::Rng;
 use sal_burnin::sal_interp::{
     EvalOutcome, EvalValue, SalFault, eval_checked_module_with_args, eval_sal_int_entry,
@@ -7,7 +8,7 @@ use sal_codegen::compile_module_native;
 use sal_codegen::jit::JitError;
 
 fn jit_parity(source: &str, args: &[EvalValue], abi_args: &[i64], expected: i64) {
-    let module = checked(source);
+    let module = check_sal(source);
     let native = compile_module_native(&module).unwrap_or_else(|error| panic!("{error}\n{source}"));
     assert_eq!(
         native.call_i64("entry", abi_args).expect("JIT entry"),
@@ -42,7 +43,7 @@ fn generated_heap_ast_agrees_with_reference_and_jit() {
                 .copied()
                 .map(EvalValue::Int)
                 .collect();
-            let module = checked(&case.source);
+            let module = check_sal(&case.source);
             let native = compile_module_native(&module).expect("compile generated heap case");
             assert_eq!(
                 native
@@ -91,7 +92,7 @@ fn pool_reuses_slots_without_reviving_stale_ids() {
         "let _ignored = poolFree(pool, previous)\n return 0",
     ] {
         let source = format!("{setup}\n {operation}\nend");
-        let module = checked(&source);
+        let module = check_sal(&source);
         let native = compile_module_native(&module).expect("compile stale pool case");
         assert_eq!(
             native.call_i64("entry", &[]).expect("JIT stale sentinel"),
@@ -147,7 +148,7 @@ fn float_widths_and_casts_match_jit() {
         "let z: Float32 = 0.0\n return (1.0 / z) as Int",
     ] {
         let source = format!("function entry() returns Int do\n {body}\nend");
-        let module = checked(&source);
+        let module = check_sal(&source);
         let native = compile_module_native(&module).expect("compile float cast");
         assert!(
             matches!(
@@ -171,7 +172,7 @@ fn try_unwraps_and_propagates_to_the_current_function() {
         "Err".into(),
         vec![EvalValue::String("bad".into())],
     );
-    let module = checked(
+    let module = check_sal(
         "function probe(input: Result<Int, String>) returns Result<Int, String> do
       let value = try input
       let safe = 1 / (value - 40)
@@ -195,7 +196,7 @@ fn try_unwraps_and_propagates_to_the_current_function() {
 
     let none = EvalValue::Choice("Option".into(), "None".into(), Vec::new());
     let some = EvalValue::Choice("Option".into(), "Some".into(), vec![EvalValue::Int(9)]);
-    let module = checked(
+    let module = check_sal(
         "function entry(input: Option<Int>, fallback: Option<Int>) returns Option<Int> do
       if (try input) > 0
         return fallback
@@ -246,7 +247,7 @@ fn secret_payload_round_trips_through_calls_and_aggregates() {
     function entry(value: Secret<Int>) returns Secret<Int> do
       return wrap(value).value
     end";
-    let module = checked(source);
+    let module = check_sal(source);
     assert_eq!(
         eval_checked_module_with_args(&module, "entry", &[EvalValue::Int(123_456)], 100)
             .expect("secret round trip"),

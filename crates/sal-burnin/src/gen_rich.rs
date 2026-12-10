@@ -160,32 +160,30 @@ const ALL_EMIT_TARGETS: [EmitTarget; 7] = [
 ];
 
 pub fn generate_emit_unsupported_case(rng: &mut Rng) -> EmitUnsupportedCase {
-    match rng.range(5) {
-        0 => EmitUnsupportedCase {
-            label: "must_record",
-            source: "must record Permit\n  id: Int\nend\n".to_string(),
-            must_reject_targets: &ALL_EMIT_TARGETS,
-        },
-        1 => EmitUnsupportedCase {
-            label: "generic_pool_id",
-            source: "record NodeHolder\n  pool: Pool<Int>\n  root: Id<Int>\nend\n".to_string(),
-            must_reject_targets: &ALL_EMIT_TARGETS,
-        },
-        2 => EmitUnsupportedCase {
-            label: "generic_list_map",
-            source: "record Store\n  items: List<Int>\n  index: Map<Int, Int>\nend\n".to_string(),
-            must_reject_targets: &ALL_EMIT_TARGETS,
-        },
-        3 => EmitUnsupportedCase {
-            label: "generic_secret_option",
-            source: "record Vault\n  key: Secret<Int>\n  opt: Option<Int>\nend\n".to_string(),
-            must_reject_targets: &ALL_EMIT_TARGETS,
-        },
-        _ => EmitUnsupportedCase {
-            label: "interface_decl",
-            source: "interface Clock\n  function now() returns Int\nend\n".to_string(),
-            must_reject_targets: &ALL_EMIT_TARGETS,
-        },
+    const CASES: [(&str, &str); 5] = [
+        ("must_record", "must record Permit\n  id: Int\nend\n"),
+        (
+            "generic_pool_id",
+            "record NodeHolder\n  pool: Pool<Int>\n  root: Id<Int>\nend\n",
+        ),
+        (
+            "generic_list_map",
+            "record Store\n  items: List<Int>\n  index: Map<Int, Int>\nend\n",
+        ),
+        (
+            "generic_secret_option",
+            "record Vault\n  key: Secret<Int>\n  opt: Option<Int>\nend\n",
+        ),
+        (
+            "interface_decl",
+            "interface Clock\n  function now() returns Int\nend\n",
+        ),
+    ];
+    let (label, source) = CASES[rng.range(CASES.len())];
+    EmitUnsupportedCase {
+        label,
+        source: source.to_string(),
+        must_reject_targets: &ALL_EMIT_TARGETS,
     }
 }
 
@@ -226,77 +224,70 @@ pub struct NegativeCase {
 /// Adversarial soundness generator covering linear `must` leaks, `Secret<T>` sink leaks,
 /// effect violations, MVS aliasing, unit mismatches, and non-exhaustive `match`.
 pub fn generate_negative_case(rng: &mut Rng) -> NegativeCase {
+    const TICKET: &str = "must record Ticket\n  id: Int\nend\n";
+    const CONSUME: &str = "extern function consume(take t: Ticket) returns Int\n";
+    const CELL: &str = "record Cell\n  v: Int\nend\n";
+    const SINKS: [&str; 5] = ["log", "net", "io", "ffi", "hw"];
+    const EFFS: [&str; 4] = ["io", "net", "alloc", "log"];
+
     let k = rng.range_i64(1, 500);
-    match rng.range(9) {
-        0 => NegativeCase {
-            label: "must_leak",
-            source: format!(
-                "must record Ticket\n  id: Int\nend\nfunction bad() returns Int\n  effects none\ndo\n  let t = Ticket(id: {k})\n  return 0\nend\n"
-            ),
-            expected_substr: "must",
-        },
-        1 => NegativeCase {
-            label: "must_double_take",
-            source: format!(
-                "must record Ticket\n  id: Int\nend\nextern function consume(take t: Ticket) returns Int\nfunction bad() returns Int\n  effects none\ndo\n  let t = Ticket(id: {k})\n  let a = consume(take t)\n  return consume(take t)\nend\n"
-            ),
-            expected_substr: "moved",
-        },
-        2 => NegativeCase {
-            label: "must_asymmetric_if",
-            source: format!(
-                "must record Ticket\n  id: Int\nend\nextern function consume(take t: Ticket) returns Int\nfunction bad(flag: Bool) returns Int\n  effects none\ndo\n  let t = Ticket(id: {k})\n  if flag\n    let a = consume(take t)\n  else\n    let b = {k}\n  end\n  return 0\nend\n"
-            ),
-            expected_substr: "branch",
-        },
+    let (label, source, expected_substr) = match rng.range(9) {
+        0 => (
+            "must_leak",
+            format!("{TICKET}function bad() returns Int\n  effects none\ndo\n  let t = Ticket(id: {k})\n  return 0\nend\n"),
+            "must",
+        ),
+        1 => (
+            "must_double_take",
+            format!("{TICKET}{CONSUME}function bad() returns Int\n  effects none\ndo\n  let t = Ticket(id: {k})\n  let a = consume(take t)\n  return consume(take t)\nend\n"),
+            "moved",
+        ),
+        2 => (
+            "must_asymmetric_if",
+            format!("{TICKET}{CONSUME}function bad(flag: Bool) returns Int\n  effects none\ndo\n  let t = Ticket(id: {k})\n  if flag\n    let a = consume(take t)\n  else\n    let b = {k}\n  end\n  return 0\nend\n"),
+            "branch",
+        ),
         3 => {
-            const SINKS: [&str; 5] = ["log", "net", "io", "ffi", "hw"];
             let eff = SINKS[rng.range(SINKS.len())];
-            NegativeCase {
-                label: "secret_sink_leak",
-                source: format!(
-                    "extern function sink(s: Secret<Int>) returns Unit effects [{eff}]\nfunction bad(s: Secret<Int>) returns Unit\n  effects [{eff}]\ndo\n  sink(s)\n  return\nend\n"
-                ),
-                expected_substr: "information-flow",
-            }
+            (
+                "secret_sink_leak",
+                format!("extern function sink(s: Secret<Int>) returns Unit effects [{eff}]\nfunction bad(s: Secret<Int>) returns Unit\n  effects [{eff}]\ndo\n  sink(s)\n  return\nend\n"),
+                "information-flow",
+            )
         }
         4 => {
-            const EFFS: [&str; 4] = ["io", "net", "alloc", "log"];
             let eff = EFFS[rng.range(EFFS.len())];
-            NegativeCase {
-                label: "effect_violation",
-                source: format!(
-                    "function impure(x: Int) returns Int\n  effects [{eff}]\ndo\n  return x + {k}\nend\nfunction bad() returns Int\n  effects none\ndo\n  return impure({k})\nend\n"
-                ),
-                expected_substr: "effect violation",
-            }
+            (
+                "effect_violation",
+                format!("function impure(x: Int) returns Int\n  effects [{eff}]\ndo\n  return x + {k}\nend\nfunction bad() returns Int\n  effects none\ndo\n  return impure({k})\nend\n"),
+                "effect violation",
+            )
         }
-        5 => NegativeCase {
-            label: "mvs_edit_edit_alias",
-            source: format!(
-                "record Cell\n  v: Int\nend\nfunction clash(edit a: Cell, edit b: Cell) returns Int\n  effects none\ndo\n  return a.v + b.v\nend\nfunction bad() returns Int\n  effects none\ndo\n  let mut c = Cell(v: {k})\n  return clash(edit c, edit c)\nend\n"
-            ),
-            expected_substr: "MVS aliasing",
-        },
-        6 => NegativeCase {
-            label: "mvs_take_read_alias",
-            source: format!(
-                "record Cell\n  v: Int\nend\nfunction clash(take a: Cell, b: Cell) returns Int\n  effects none\ndo\n  return a.v + b.v\nend\nfunction bad() returns Int\n  effects none\ndo\n  let c = Cell(v: {k})\n  return clash(take c, c)\nend\n"
-            ),
-            expected_substr: "MVS aliasing",
-        },
-        7 => NegativeCase {
-            label: "non_exhaustive_match",
-            source: "choice State\n  Init\n  Run\n  Fault\nend\nfunction bad(s: State) returns Int\n  effects none\ndo\n  match s\n    case Init\n      return 0\n    case Run\n      return 1\n  end\n  return 2\nend\n"
+        5 => (
+            "mvs_edit_edit_alias",
+            format!("{CELL}function clash(edit a: Cell, edit b: Cell) returns Int\n  effects none\ndo\n  return a.v + b.v\nend\nfunction bad() returns Int\n  effects none\ndo\n  let mut c = Cell(v: {k})\n  return clash(edit c, edit c)\nend\n"),
+            "MVS aliasing",
+        ),
+        6 => (
+            "mvs_take_read_alias",
+            format!("{CELL}function clash(take a: Cell, b: Cell) returns Int\n  effects none\ndo\n  return a.v + b.v\nend\nfunction bad() returns Int\n  effects none\ndo\n  let c = Cell(v: {k})\n  return clash(take c, c)\nend\n"),
+            "MVS aliasing",
+        ),
+        7 => (
+            "non_exhaustive_match",
+            "choice State\n  Init\n  Run\n  Fault\nend\nfunction bad(s: State) returns Int\n  effects none\ndo\n  match s\n    case Init\n      return 0\n    case Run\n      return 1\n  end\n  return 2\nend\n"
                 .to_string(),
-            expected_substr: "Fault",
-        },
-        _ => NegativeCase {
-            label: "unit_mismatch",
-            source: format!(
-                "unit Volts: Int\nunit Amps: Int\nfunction bad() returns Int\n  effects none\ndo\n  let x = {k} Volts + 2 Amps\n  return 0\nend\n"
-            ),
-            expected_substr: "mismatched types",
-        },
+            "Fault",
+        ),
+        _ => (
+            "unit_mismatch",
+            format!("unit Volts: Int\nunit Amps: Int\nfunction bad() returns Int\n  effects none\ndo\n  let x = {k} Volts + 2 Amps\n  return 0\nend\n"),
+            "mismatched types",
+        ),
+    };
+    NegativeCase {
+        label,
+        source,
+        expected_substr,
     }
 }

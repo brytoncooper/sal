@@ -1,3 +1,5 @@
+mod common;
+
 use sal_burnin::diff::{JitCallOutcome, classify_jit_i64_divergence, eval_jit_i64_outcome};
 use sal_burnin::diff_emit::{EmitCheckKind, verify_scalar_edit_emit_targets};
 use sal_burnin::diff_exec::{run_cmd_with_timeout, wait_with_timeout};
@@ -9,34 +11,10 @@ use sal_burnin::diff_wave1::{
 use sal_burnin::gen_wave1::generate_scalar_edit_case;
 use sal_burnin::rng::Rng;
 use sal_burnin::shrink::shrink_matching_signature;
-use sal_core::{check_module, parse_module};
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-static SMOKE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct SmokeDir(PathBuf);
-
-impl Drop for SmokeDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn make_smoke_dir(tag: &str) -> SmokeDir {
-    let seq = SMOKE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "sal_burnin_smoke_{tag}_{}_{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create smoke temp dir");
-    SmokeDir(dir)
-}
 
 #[test]
 fn shrinker_preserves_exact_value_mismatch_signature() {
@@ -127,8 +105,7 @@ fn scalar_edit_emit_c_rust_swift_parity() {
     for idx in 0..3 {
         let seed = rng.next_u64();
         let scase = generate_scalar_edit_case(&mut rng, seed);
-        let module = parse_module(&scase.source).expect("parse scalar edit case");
-        check_module(&module).expect("check scalar edit case");
+        let module = common::check_sal(&scase.source);
         let count = verify_scalar_edit_emit_targets(&module, scase.expected, true, &format!("se_{idx}"))
             .expect("C11/Rust/Swift scalar edit emit + exec parity");
         assert_eq!(count, 6);
@@ -138,7 +115,7 @@ fn scalar_edit_emit_c_rust_swift_parity() {
 #[test]
 fn burnin_all_modes_smoke_one_second() {
     let bin = env!("CARGO_BIN_EXE_sal-burnin");
-    let tmp = make_smoke_dir("all");
+    let tmp = common::make_temp_dir("smoke_all");
     let output = Command::new(bin)
         .args([
             "--mode",
@@ -165,33 +142,32 @@ fn burnin_all_modes_smoke_one_second() {
         output.status
     );
 
-    let status_text = fs::read_to_string(tmp.0.join("status.json")).expect("read status.json");
-    let status: Value = serde_json::from_str(&status_text).expect("parse status.json");
-    assert_eq!(status["finished"], Value::Bool(true), "status: {status_text}");
-    assert_eq!(status["totals"]["unique_bugs"], Value::from(0), "status: {status_text}");
+    let status = common::read_status_json(&tmp.0);
+    assert_eq!(status["finished"], Value::Bool(true), "status: {status}");
+    assert_eq!(status["totals"]["unique_bugs"], Value::from(0), "status: {status}");
     assert!(
         status["totals"]["diff_programs"].as_u64().unwrap_or(0) > 0,
-        "expected diff_programs > 0: {status_text}"
+        "expected diff_programs > 0: {status}"
     );
     assert!(
         status["totals"]["decimal_ops"].as_u64().unwrap_or(0) > 0,
-        "expected decimal_ops > 0: {status_text}"
+        "expected decimal_ops > 0: {status}"
     );
     assert!(
         status["totals"]["emit_checks"].as_u64().unwrap_or(0) > 0,
-        "expected emit_checks > 0: {status_text}"
+        "expected emit_checks > 0: {status}"
     );
     assert!(
         status["totals"]["hostile_inputs"].as_u64().unwrap_or(0) > 0,
-        "expected hostile_inputs > 0: {status_text}"
+        "expected hostile_inputs > 0: {status}"
     );
     assert!(
         status["totals"]["concurrency_ops"].as_u64().unwrap_or(0) > 0,
-        "expected concurrency_ops > 0: {status_text}"
+        "expected concurrency_ops > 0: {status}"
     );
     assert!(
         status["totals"]["sace_edits"].as_u64().unwrap_or(0) > 0,
-        "expected sace_edits > 0: {status_text}"
+        "expected sace_edits > 0: {status}"
     );
 
     let events_text = fs::read_to_string(tmp.0.join("events.jsonl")).expect("read events.jsonl");
@@ -226,7 +202,7 @@ fn burnin_help_and_aot_mode_smoke() {
         ("emit", "0x5a3", "emit_checks"),
         ("diff", "0x5a4", "aot_binaries"),
     ] {
-        let tmp = make_smoke_dir(mode);
+        let tmp = common::make_temp_dir(&format!("smoke_{mode}"));
         let out = Command::new(bin)
             .args(["--mode", mode, "--duration", "1", "--threads", "1", "--seed", seed, "--out"])
             .arg(&tmp.0)
@@ -238,12 +214,11 @@ fn burnin_help_and_aot_mode_smoke() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let status_text = fs::read_to_string(tmp.0.join("status.json")).expect("read status.json");
-        let status: Value = serde_json::from_str(&status_text).expect("parse status.json");
-        assert_eq!(status["totals"]["unique_bugs"], Value::from(0), "{mode} status: {status_text}");
+        let status = common::read_status_json(&tmp.0);
+        assert_eq!(status["totals"]["unique_bugs"], Value::from(0), "{mode} status: {status}");
         assert!(
             status["totals"][counter].as_u64().unwrap_or(0) >= 1,
-            "{mode} expected {counter} >= 1: {status_text}"
+            "{mode} expected {counter} >= 1: {status}"
         );
     }
 }
@@ -272,7 +247,7 @@ fn emit_shrinker_distinguishes_value_mismatch_from_missing_entry() {
 #[cfg(unix)]
 #[test]
 fn run_cmd_with_timeout_reaps_pipe_holding_grandchild() {
-    let tmp = make_smoke_dir("grandchild");
+    let tmp = common::make_temp_dir("smoke_grandchild");
     let pid_file = tmp.0.join("grandchild.pid");
     let mut cmd = Command::new("sh");
     cmd.args(["-c", "sleep 30 & echo $! > \"$1\"; echo early_exit", "_"])
