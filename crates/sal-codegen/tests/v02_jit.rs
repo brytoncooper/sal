@@ -1,17 +1,7 @@
-use sal_codegen::runtime::reset_runtime_state;
+mod common;
+
+use common::{check_sal, lock_and_reset};
 use sal_codegen::{JitError, compile_module_native};
-use sal_core::{check_module, parse_module};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
-static JIT_RT_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_runtime() -> MutexGuard<'static, ()> {
-    let guard = JIT_RT_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
-    guard
-}
 
 #[test]
 fn executes_f64_layout_math_units_and_casts() {
@@ -56,8 +46,7 @@ do
   return a + b + c + d + e + f
 end
 "#;
-    let module = parse_module(src).expect("parse float module");
-    check_module(&module).expect("check float module");
+    let module = check_sal(src);
     let compiled = compile_module_native(&module).expect("compile float module");
 
     assert_eq!(compiled.call_f64("lerp", &[10.0, 20.0, 0.25]).unwrap(), 12.5);
@@ -128,8 +117,7 @@ do
   return a0 + a1 + a2
 end
 "#;
-    let module = parse_module(src).expect("parse choice module");
-    check_module(&module).expect("check choice module");
+    let module = check_sal(src);
     let compiled = compile_module_native(&module).expect("compile choice module");
 
     assert_eq!(compiled.call_i64("shapeArea", &[0, 0, 0]).unwrap(), 0);
@@ -175,8 +163,7 @@ do
   end
 end
 "#;
-    let module = parse_module(src).expect("parse float choice module");
-    check_module(&module).expect("check float choice module");
+    let module = check_sal(src);
     let compiled = compile_module_native(&module).expect("compile float choice module");
 
     assert_eq!(compiled.call_f64("metricDemo", &[1.5, 9.5]).unwrap(), 10.5);
@@ -186,7 +173,7 @@ end
 
 #[test]
 fn executes_string_literals_and_collections_natively() {
-    let _guard = lock_runtime();
+    let _guard = lock_and_reset();
     let src = r#"
 function stringDemo() returns Int
   effects [alloc]
@@ -231,8 +218,7 @@ do
   return -1
 end
 "#;
-    let module = parse_module(src).expect("parse runtime builtins module");
-    check_module(&module).expect("check runtime builtins module");
+    let module = check_sal(src);
     let compiled = compile_module_native(&module).expect("compile runtime builtins module");
 
     assert_eq!(
@@ -245,7 +231,7 @@ end
 
 #[test]
 fn executes_extern_fn_and_print_shims_natively() {
-    let _guard = lock_runtime();
+    let _guard = lock_and_reset();
     let src = r#"
 extern function sal_rt_list_new() returns Int effects [alloc]
 extern function sal_rt_list_push(handle: Int, val: Int) returns Int effects [alloc]
@@ -266,8 +252,7 @@ do
   return -1
 end
 "#;
-    let module = parse_module(src).expect("parse extern function module");
-    check_module(&module).expect("check extern function module");
+    let module = check_sal(src);
     let compiled = compile_module_native(&module).expect("compile extern function module");
 
     assert_eq!(compiled.call_i64("externDemo", &[]).unwrap(), 43);

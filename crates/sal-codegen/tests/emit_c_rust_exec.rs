@@ -1,27 +1,17 @@
+mod common;
+
+use common::{TempDir, check_sal};
 use sal_codegen::{EmitError, EmitTarget, emit_module};
-use sal_core::{check_module, parse_module};
+use sal_core::parse_module;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("sal_emit_cr_{}_{}_{n}", std::process::id(), tag));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
 
 fn run_c_cases(tag: &str, sal_src: &str, c_main: &str, ok_cases: &[&str], trap_cases: &[&str]) {
-    let module = parse_module(sal_src).unwrap_or_else(|e| panic!("parse {tag}: {e}"));
-    check_module(&module).unwrap_or_else(|e| panic!("check {tag}: {e:?}"));
+    let module = check_sal(sal_src);
     let emitted = emit_module(&module, EmitTarget::C).unwrap_or_else(|e| panic!("emit C {tag}: {e}"));
-    let dir = temp_dir(&format!("c_{tag}"));
-    let src_path = dir.join("prog.c");
-    let bin_path = dir.join("prog");
+    let dir = TempDir::new(&format!("emit_c_{tag}"));
+    let src_path = dir.path().join("prog.c");
+    let bin_path = dir.path().join("prog");
     let trap_hook = "\
 #include <signal.h>\n\
 static void __sal_on_trap(int sig) { _Exit(128 + sig); }\n\
@@ -42,16 +32,14 @@ __attribute__((constructor)) static void __sal_trap_ctor(void) {\n\
         let out = Command::new(&bin_path).arg(case).output().expect("run C trap");
         assert!(!out.status.success(), "C trap `{case}` should abort");
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn run_rs_cases(tag: &str, sal_src: &str, rs_main: &str, ok_cases: &[&str], trap_cases: &[&str]) {
-    let module = parse_module(sal_src).unwrap_or_else(|e| panic!("parse {tag}: {e}"));
-    check_module(&module).unwrap_or_else(|e| panic!("check {tag}: {e:?}"));
+    let module = check_sal(sal_src);
     let emitted = emit_module(&module, EmitTarget::Rust).unwrap_or_else(|e| panic!("emit Rust {tag}: {e}"));
-    let dir = temp_dir(&format!("rs_{tag}"));
-    let src_path = dir.join("prog.rs");
-    let bin_path = dir.join("prog");
+    let dir = TempDir::new(&format!("emit_rs_{tag}"));
+    let src_path = dir.path().join("prog.rs");
+    let bin_path = dir.path().join("prog");
     fs::write(&src_path, format!("{emitted}\n{rs_main}\n")).expect("write Rust source");
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let rc = Command::new(rustc)
@@ -67,7 +55,6 @@ fn run_rs_cases(tag: &str, sal_src: &str, rs_main: &str, ok_cases: &[&str], trap
         let out = Command::new(&bin_path).arg(case).output().expect("run Rust trap");
         assert!(!out.status.success(), "Rust trap `{case}` should panic");
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 const ARITH_SAL: &str = "\

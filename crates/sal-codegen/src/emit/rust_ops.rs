@@ -1,10 +1,11 @@
-use super::rust_expr::{
-    RsFnState, TARGET, emit_rs_expr, emit_rs_place, rs_resolve_expr_ty, rs_type,
-};
+use super::rust_expr::{RsFnState, TARGET, emit_rs_expr, emit_rs_place, rs_type};
 use super::rust_runtime::{RsUses, rs_int_info};
-use super::super::{CastKind, EmitContext, EmitError, check_call_aliasing, classify_cast, unsupported};
-use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr, UnaryOp};
-use sal_core::numeric::{Decimal128, IntWidth};
+use super::super::{
+    CastKind, EmitContext, EmitError, check_call_aliasing, classify_cast, parse_decimal_lit,
+    resolve_ctor_field, try_parse_decimal_expr, unsupported,
+};
+use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr};
+use sal_core::numeric::IntWidth;
 
 pub fn rs_int_lit_typed(n: i128, width: Option<IntWidth>) -> Result<String, EmitError> {
     if let Some(w) = width {
@@ -31,9 +32,7 @@ pub fn rs_int_lit_typed(n: i128, width: Option<IntWidth>) -> Result<String, Emit
 }
 
 pub fn rs_decimal_lit(raw: &str, neg: bool, uses: &mut RsUses) -> Result<String, EmitError> {
-    let text = if neg { format!("-{raw}") } else { raw.to_string() };
-    let dec = Decimal128::parse_str(&text)
-        .map_err(|_| unsupported(TARGET, format!("invalid Decimal literal `{text}`")))?;
+    let dec = parse_decimal_lit(raw, neg, TARGET)?;
     uses.uses_decimal = true;
     Ok(format!("SalDecimal {{ mantissa: {}_i128, scale: {}_u8 }}", dec.mantissa(), dec.scale()))
 }
@@ -96,10 +95,7 @@ fn emit_rs_ctor_fields(
 ) -> Result<String, EmitError> {
     let mut rendered = Vec::with_capacity(args.len());
     for (idx, a) in args.iter().enumerate() {
-        let field = match &a.name {
-            Some(n) => fields.iter().find(|f| f.name == *n),
-            None => fields.get(idx),
-        };
+        let field = resolve_ctor_field(a, idx, fields);
         let v = emit_rs_expr(&a.expr, field.map(|f| &f.ty), ctx, st, uses)?;
         rendered.push(match field {
             Some(f) => format!("{}: {v}", f.name),
@@ -118,7 +114,8 @@ pub fn emit_rs_call(
 ) -> Result<String, EmitError> {
     check_call_aliasing(args, TARGET)?;
     if callee == "arrayLength" && args.len() == 1 {
-        let arr_ty = rs_resolve_expr_ty(&args[0].expr, ctx, &st.locals)
+        let arr_ty = ctx
+            .infer_expr_type(&args[0].expr, &st.locals)
             .ok_or_else(|| unsupported(TARGET, "arrayLength on unknown type"))?;
         if matches!(ctx.resolve_base(&arr_ty), TypeExpr::Array { .. }) {
             return Ok(format!("({}.len() as i64)", emit_rs_place(&args[0].expr, ctx, st, uses)?));
@@ -126,7 +123,8 @@ pub fn emit_rs_call(
         return Err(unsupported(TARGET, "arrayLength on non-Array"));
     }
     if callee == "arrayGet" && args.len() == 2 {
-        let arr_ty = rs_resolve_expr_ty(&args[0].expr, ctx, &st.locals)
+        let arr_ty = ctx
+            .infer_expr_type(&args[0].expr, &st.locals)
             .ok_or_else(|| unsupported(TARGET, "arrayGet on unknown type"))?;
         if matches!(ctx.resolve_base(&arr_ty), TypeExpr::Array { .. }) {
             let arr = emit_rs_place(&args[0].expr, ctx, st, uses)?;
@@ -195,21 +193,15 @@ pub fn emit_rs_cast(
     st: &RsFnState<'_>,
     uses: &mut RsUses,
 ) -> Result<String, EmitError> {
-    let dst_base = ctx.resolve_base(ty);
-    if matches!(dst_base, TypeExpr::Named(n) if n == "Decimal") {
-        match expr {
-            Expr::FloatLit(_, raw, _) => return rs_decimal_lit(raw, false, uses),
-            Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => {
-                if let Expr::FloatLit(_, raw, _) = inner.as_ref() {
-                    return rs_decimal_lit(raw, true, uses);
-                }
-                if let Expr::IntLit(n, _) = inner.as_ref() {
-                    return rs_decimal_lit(&n.to_string(), true, uses);
-                }
-            }
-            Expr::IntLit(n, _) => return rs_decimal_lit(&n.to_string(), false, uses),
-            _ => {}
-        }
+    if ctx.is_decimal(ty)
+        && let Some(dec) = try_parse_decimal_expr(expr, TARGET)?
+    {
+        uses.uses_decimal = true;
+        return Ok(format!(
+            "SalDecimal {{ mantissa: {}_i128, scale: {}_u8 }}",
+            dec.mantissa(),
+            dec.scale()
+        ));
     }
     let dst_rs = rs_type(ty, ctx, uses)?;
     match classify_cast(expr, ty, ctx, &st.locals) {
@@ -225,9 +217,12 @@ pub fn emit_rs_cast(
         }
         CastKind::Unsupported => {}
     }
-    let src_ty = rs_resolve_expr_ty(expr, ctx, &st.locals)
+    let src_ty = ctx
+        .infer_expr_type(expr, &st.locals)
         .ok_or_else(|| unsupported(TARGET, format!("cast to `{ty}`")))?;
-    let (TypeExpr::Named(sn), TypeExpr::Named(dn)) = (ctx.resolve_base(&src_ty), dst_base) else {
+    let (TypeExpr::Named(sn), TypeExpr::Named(dn)) =
+        (ctx.resolve_base(&src_ty), ctx.resolve_base(ty))
+    else {
         return Err(unsupported(TARGET, format!("cast to `{ty}`")));
     };
     let inner = emit_rs_expr(expr, Some(&src_ty), ctx, st, uses)?;

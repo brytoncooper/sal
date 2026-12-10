@@ -1,9 +1,10 @@
 use super::EmitError;
 use sal_core::ast::{
-    BinOp, CallArg, ChoiceDecl, Expr, FnSig, Item, ParamMode, RecordDecl, TypeExpr,
-    UnaryOp,
+    BinOp, CallArg, ChoiceDecl, ChoiceVariant, Expr, Field, FnSig, Item, ParamMode, RecordDecl,
+    TypeExpr, UnaryOp,
 };
-use sal_core::numeric::IntWidth;
+use sal_core::builtins::lookup_builtin;
+use sal_core::numeric::{Decimal128, IntWidth};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn unsupported(target: &'static str, construct: impl Into<String>) -> EmitError {
@@ -74,6 +75,21 @@ impl EmitContext {
 
     pub fn is_record_type(&self, ty: &TypeExpr) -> bool {
         matches!(self.resolve_base(ty), TypeExpr::Named(n) if self.records.contains_key(n))
+    }
+
+    pub fn is_decimal(&self, ty: &TypeExpr) -> bool {
+        matches!(self.resolve_base(ty), TypeExpr::Named(n) if n == "Decimal")
+    }
+
+    pub fn is_float32(&self, ty: &TypeExpr) -> bool {
+        matches!(self.resolve_base(ty), TypeExpr::Named(n) if n == "Float32")
+    }
+
+    pub fn int_width(&self, ty: &TypeExpr) -> Option<IntWidth> {
+        match self.resolve_base(ty) {
+            TypeExpr::Named(n) => IntWidth::from_type_name(n),
+            _ => None,
+        }
     }
 
     pub fn infer_expr_type(
@@ -149,6 +165,9 @@ impl EmitContext {
             }
             return None;
         }
+        if let Some(spec) = lookup_builtin(callee) {
+            return Some(TypeExpr::named(spec.ret));
+        }
         if self.records.contains_key(callee) {
             return Some(TypeExpr::named(callee));
         }
@@ -158,6 +177,112 @@ impl EmitContext {
         self.variants
             .get(callee)
             .map(|c| TypeExpr::named(c.clone()))
+    }
+
+    pub fn binary_operand_type(
+        &self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        expected: Option<&TypeExpr>,
+        locals: &BTreeMap<String, TypeExpr>,
+    ) -> Option<TypeExpr> {
+        let is_arith = matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+        );
+        if !lhs.is_untyped_numeric() {
+            self.infer_expr_type(lhs, locals)
+        } else if !rhs.is_untyped_numeric() {
+            self.infer_expr_type(rhs, locals)
+        } else if is_arith {
+            expected
+                .cloned()
+                .or_else(|| self.infer_expr_type(lhs, locals))
+        } else {
+            self.infer_expr_type(lhs, locals)
+        }
+    }
+
+    pub fn resolve_variant_pattern<'a>(
+        &'a self,
+        scr_ty: &TypeExpr,
+        name: &str,
+        target: &'static str,
+    ) -> Result<(&'a ChoiceDecl, &'a ChoiceVariant), EmitError> {
+        let TypeExpr::Named(cname) = self.resolve_base(scr_ty) else {
+            return Err(unsupported(
+                target,
+                format!("variant pattern `{name}` on non-choice"),
+            ));
+        };
+        let ch = self
+            .choices
+            .get(cname)
+            .ok_or_else(|| unsupported(target, format!("unknown choice `{cname}`")))?;
+        let variant = ch
+            .variants
+            .iter()
+            .find(|v| v.name == name)
+            .ok_or_else(|| unsupported(target, format!("unknown variant `{name}`")))?;
+        Ok((ch, variant))
+    }
+}
+
+pub fn choice_has_payload(ch: &ChoiceDecl) -> bool {
+    ch.variants.iter().any(|v| !v.fields.is_empty())
+}
+
+pub fn parse_decimal_lit(
+    raw: &str,
+    neg: bool,
+    target: &'static str,
+) -> Result<Decimal128, EmitError> {
+    let text = if neg {
+        format!("-{raw}")
+    } else {
+        raw.to_string()
+    };
+    Decimal128::parse_str(&text)
+        .map_err(|_| unsupported(target, format!("invalid Decimal literal `{text}`")))
+}
+
+pub fn try_parse_decimal_expr(
+    expr: &Expr,
+    target: &'static str,
+) -> Result<Option<Decimal128>, EmitError> {
+    match expr {
+        Expr::FloatLit(_, raw, _) => parse_decimal_lit(raw, false, target).map(Some),
+        Expr::IntLit(n, _) => parse_decimal_lit(&n.to_string(), false, target).map(Some),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+            ..
+        } => match inner.as_ref() {
+            Expr::FloatLit(_, raw, _) => parse_decimal_lit(raw, true, target).map(Some),
+            Expr::IntLit(n, _) => parse_decimal_lit(&n.to_string(), true, target).map(Some),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+pub fn format_f32_lit(raw: &str, suffix: &str) -> String {
+    if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+        format!("{raw}{suffix}")
+    } else {
+        format!("{raw}.0{suffix}")
+    }
+}
+
+pub fn resolve_ctor_field<'a>(
+    arg: &CallArg,
+    idx: usize,
+    fields: &'a [Field],
+) -> Option<&'a Field> {
+    match &arg.name {
+        Some(n) => fields.iter().find(|f| f.name == *n),
+        None => fields.get(idx),
     }
 }
 
@@ -270,7 +395,7 @@ pub fn check_call_aliasing(args: &[CallArg], target: &'static str) -> Result<(),
 }
 
 pub fn check_choice_no_payload(ch: &ChoiceDecl, target: &'static str) -> Result<(), EmitError> {
-    if ch.variants.iter().any(|v| !v.fields.is_empty()) {
+    if choice_has_payload(ch) {
         return Err(unsupported(
             target,
             format!("choice `{}` with payload fields", ch.name),
@@ -306,9 +431,19 @@ pub fn module_uses_decimal(items: &[&Item], ctx: &EmitContext) -> bool {
             ty_uses_decimal(&f.sig.ret, ctx)
                 || f.sig.params.iter().any(|p| ty_uses_decimal(&p.ty, ctx))
         }
-        Item::ExternFn(sig) => {
-            ty_uses_decimal(&sig.ret, ctx) || sig.params.iter().any(|p| ty_uses_decimal(&p.ty, ctx))
+        Item::ExternFn(s) => {
+            ty_uses_decimal(&s.ret, ctx) || s.params.iter().any(|p| ty_uses_decimal(&p.ty, ctx))
         }
         Item::Interface(_) => false,
     })
+}
+
+pub fn escape_quoted_str(s: &str, mut extra: impl FnMut(&mut String, char) -> bool) -> String {
+    const ESC: [(char, &str); 5] = [('\\', "\\\\"), ('"', "\\\""), ('\n', "\\n"), ('\r', "\\r"), ('\t', "\\t")];
+    let mut out = String::from('"');
+    for ch in s.chars() {
+        if let Some((_, e)) = ESC.iter().find(|(k, _)| *k == ch) { out.push_str(e); }
+        else if !extra(&mut out, ch) { out.push(ch); }
+    }
+    out.push('"'); out
 }

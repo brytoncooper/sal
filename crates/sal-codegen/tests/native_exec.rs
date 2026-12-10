@@ -1,11 +1,12 @@
+mod common;
+
+use common::check_sal;
 use sal_codegen::{EmitTarget, compile_module_native, emit_module};
-use sal_core::{check_module, parse_module};
+use sal_core::parse_module;
 
 #[test]
 fn executes_bank_natively_via_cranelift() {
-    let src = include_str!("../../../examples/bank.sal");
-    let module = parse_module(src).expect("parse bank.sal");
-    check_module(&module).expect("check bank.sal");
+    let module = check_sal(include_str!("../../../examples/bank.sal"));
 
     let compiled = compile_module_native(&module).expect("compile native");
     assert_eq!(compiled.call_i64("transferDemo", &[1000, 250]).unwrap(), 250);
@@ -16,9 +17,7 @@ fn executes_bank_natively_via_cranelift() {
 
 #[test]
 fn executes_plc_interlock_natively() {
-    let src = include_str!("../../../examples/plc_interlock.sal");
-    let module = parse_module(src).expect("parse plc_interlock.sal");
-    check_module(&module).expect("check plc_interlock.sal");
+    let module = check_sal(include_str!("../../../examples/plc_interlock.sal"));
 
     let compiled = compile_module_native(&module).expect("compile native");
     // E-stop active => motor MUST stay off

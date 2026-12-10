@@ -159,25 +159,6 @@ pub fn classify_js_num(ty: &TypeExpr, ctx: &EmitContext) -> Option<JsNumKind> {
     }
 }
 
-pub fn is_decimal_ty(ty: &TypeExpr, ctx: &EmitContext) -> bool {
-    matches!(ctx.resolve_base(ty), TypeExpr::Named(n) if n == "Decimal")
-}
-
-pub fn is_float32_ty(ty: &TypeExpr, ctx: &EmitContext) -> bool {
-    matches!(ctx.resolve_base(ty), TypeExpr::Named(n) if n == "Float32")
-}
-
-pub fn int_width_of(ty: &TypeExpr, ctx: &EmitContext) -> Option<IntWidth> {
-    match ctx.resolve_base(ty) {
-        TypeExpr::Named(n) => IntWidth::from_type_name(n),
-        _ => None,
-    }
-}
-
-pub fn is_numeric_ty(ty: &TypeExpr, ctx: &EmitContext) -> bool {
-    classify_js_num(ty, ctx).is_some()
-}
-
 pub fn is_composite_ty(ty: &TypeExpr, ctx: &EmitContext) -> bool {
     matches!(
         ctx.resolve_base(ty),
@@ -220,7 +201,7 @@ pub fn resolve_expr_type(
 ) -> Option<TypeExpr> {
     if expr.is_untyped_numeric()
         && let Some(exp) = expected
-        && is_numeric_ty(exp, ctx)
+        && classify_js_num(exp, ctx).is_some()
     {
         return Some(exp.clone());
     }
@@ -237,7 +218,7 @@ pub fn resolve_expr_type(
                 resolve_expr_type(rhs, expected, ctx, locals)
             } else {
                 expected
-                    .filter(|t| is_numeric_ty(t, ctx))
+                    .filter(|t| classify_js_num(t, ctx).is_some())
                     .cloned()
                     .or_else(|| ctx.infer_expr_type(expr, locals))
             }
@@ -251,9 +232,9 @@ pub fn resolve_expr_type(
 
 fn expr_uses_decimal(expr: &Expr, ctx: &EmitContext) -> bool {
     match expr {
-        Expr::Cast { expr: inner, ty, .. } => is_decimal_ty(ty, ctx) || expr_uses_decimal(inner, ctx),
+        Expr::Cast { expr: inner, ty, .. } => ctx.is_decimal(ty) || expr_uses_decimal(inner, ctx),
         Expr::UnitWrap { expr: inner, unit, .. } => {
-            ctx.units.get(unit).is_some_and(|b| is_decimal_ty(b, ctx)) || expr_uses_decimal(inner, ctx)
+            ctx.units.get(unit).is_some_and(|b| ctx.is_decimal(b)) || expr_uses_decimal(inner, ctx)
         }
         Expr::Unary { expr: inner, .. } | Expr::FieldAccess { base: inner, .. } => expr_uses_decimal(inner, ctx),
         Expr::Binary { lhs, rhs, .. } => expr_uses_decimal(lhs, ctx) || expr_uses_decimal(rhs, ctx),
@@ -265,7 +246,7 @@ fn expr_uses_decimal(expr: &Expr, ctx: &EmitContext) -> bool {
 fn stmts_use_decimal(stmts: &[Stmt], ctx: &EmitContext) -> bool {
     stmts.iter().any(|s| match s {
         Stmt::Let { ty, value, .. } => {
-            ty.as_ref().is_some_and(|t| is_decimal_ty(t, ctx)) || expr_uses_decimal(value, ctx)
+            ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) || expr_uses_decimal(value, ctx)
         }
         Stmt::Assign { target, value, .. } => expr_uses_decimal(target, ctx) || expr_uses_decimal(value, ctx),
         Stmt::If { cond, then_body, else_body, .. } => {

@@ -1,7 +1,10 @@
-use super::c_expr::{CFnState, TARGET, c_choice_has_payload, c_infer_type, c_type, emit_c_expr};
+use super::c_expr::{CFnState, TARGET, c_type, emit_c_expr};
 use super::c_runtime::{CUses, c_width_suffix, c_width_type};
-use super::super::{CastKind, EmitContext, EmitError, check_call_aliasing, classify_cast, unsupported};
-use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr, UnaryOp};
+use super::super::{
+    CastKind, EmitContext, EmitError, check_call_aliasing, choice_has_payload, classify_cast,
+    resolve_ctor_field, try_parse_decimal_expr, unsupported,
+};
+use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr};
 use sal_core::numeric::{Decimal128, IntWidth};
 
 pub fn c_int_lit_typed(n: i128, width: Option<IntWidth>) -> Result<String, EmitError> {
@@ -31,16 +34,13 @@ pub fn c_int_lit_typed(n: i128, width: Option<IntWidth>) -> Result<String, EmitE
     }
 }
 
-pub fn c_decimal_lit(raw: &str, neg: bool, uses: &mut CUses) -> Result<String, EmitError> {
-    let text = if neg { format!("-{raw}") } else { raw.to_string() };
-    let dec = Decimal128::parse_str(&text)
-        .map_err(|_| unsupported(TARGET, format!("invalid Decimal literal `{text}`")))?;
+pub fn c_decimal_lit(dec: Decimal128, uses: &mut CUses) -> String {
     uses.uses_decimal = true;
     let m = dec.mantissa();
     let mag = m.unsigned_abs();
     let hi = (mag >> 64) as u64;
     let lo = mag as u64;
-    Ok(format!("sal_dec_lit({}, {hi}ULL, {lo}ULL, {})", m < 0, dec.scale()))
+    format!("sal_dec_lit({}, {hi}ULL, {lo}ULL, {})", m < 0, dec.scale())
 }
 
 fn emit_c_dec_builtin(
@@ -102,10 +102,7 @@ fn emit_c_ctor_fields(
 ) -> Result<String, EmitError> {
     let mut inits = Vec::with_capacity(args.len());
     for (idx, a) in args.iter().enumerate() {
-        let field = match &a.name {
-            Some(n) => fields.iter().find(|f| f.name == *n),
-            None => fields.get(idx),
-        };
+        let field = resolve_ctor_field(a, idx, fields);
         let v = emit_c_expr(&a.expr, field.map(|f| &f.ty), ctx, st, uses)?;
         inits.push(match field {
             Some(f) => format!(".{} = {v}", f.name),
@@ -124,7 +121,8 @@ pub fn emit_c_call(
 ) -> Result<String, EmitError> {
     check_call_aliasing(args, TARGET)?;
     if callee == "arrayLength" && args.len() == 1 {
-        let arr_ty = c_infer_type(&args[0].expr, ctx, &st.locals)
+        let arr_ty = ctx
+            .infer_expr_type(&args[0].expr, &st.locals)
             .ok_or_else(|| unsupported(TARGET, "arrayLength on unknown type"))?;
         if let TypeExpr::Array { size, .. } = ctx.resolve_base(&arr_ty) {
             return Ok(format!("{size}LL"));
@@ -132,7 +130,8 @@ pub fn emit_c_call(
         return Err(unsupported(TARGET, "arrayLength on non-Array"));
     }
     if callee == "arrayGet" && args.len() == 2 {
-        let arr_ty = c_infer_type(&args[0].expr, ctx, &st.locals)
+        let arr_ty = ctx
+            .infer_expr_type(&args[0].expr, &st.locals)
             .ok_or_else(|| unsupported(TARGET, "arrayGet on unknown type"))?;
         if let TypeExpr::Array { size, .. } = ctx.resolve_base(&arr_ty)
             && let Expr::IntLit(idx, _) = args[1].expr
@@ -153,7 +152,7 @@ pub fn emit_c_call(
         && let Some(ch) = ctx.choices.get(choice_name)
         && let Some(variant) = ch.variants.iter().find(|v| v.name == callee)
     {
-        if !c_choice_has_payload(ch) {
+        if !choice_has_payload(ch) {
             return Ok(format!("{choice_name}_{callee}"));
         }
         if variant.fields.is_empty() {
@@ -211,22 +210,12 @@ pub fn emit_c_cast(
     st: &CFnState<'_>,
     uses: &mut CUses,
 ) -> Result<String, EmitError> {
-    let dst_base = ctx.resolve_base(ty);
-    if matches!(dst_base, TypeExpr::Named(n) if n == "Decimal") {
-        match expr {
-            Expr::FloatLit(_, raw, _) => return c_decimal_lit(raw, false, uses),
-            Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => {
-                if let Expr::FloatLit(_, raw, _) = inner.as_ref() {
-                    return c_decimal_lit(raw, true, uses);
-                }
-                if let Expr::IntLit(n, _) = inner.as_ref() {
-                    return c_decimal_lit(&n.to_string(), true, uses);
-                }
-            }
-            Expr::IntLit(n, _) => return c_decimal_lit(&n.to_string(), false, uses),
-            _ => {}
-        }
+    if ctx.is_decimal(ty)
+        && let Some(dec) = try_parse_decimal_expr(expr, TARGET)?
+    {
+        return Ok(c_decimal_lit(dec, uses));
     }
+    let dst_base = ctx.resolve_base(ty);
     let dst_c = c_type(ty, ctx, uses)?;
     match classify_cast(expr, ty, ctx, &st.locals) {
         CastKind::Identity | CastKind::IntWiden { .. } | CastKind::FloatWiden => {
@@ -234,7 +223,8 @@ pub fn emit_c_cast(
         }
         CastKind::Unsupported => {}
     }
-    let src_ty = c_infer_type(expr, ctx, &st.locals)
+    let src_ty = ctx
+        .infer_expr_type(expr, &st.locals)
         .ok_or_else(|| unsupported(TARGET, format!("cast to `{ty}`")))?;
     let (TypeExpr::Named(sn), TypeExpr::Named(dn)) = (ctx.resolve_base(&src_ty), dst_base) else {
         return Err(unsupported(TARGET, format!("cast to `{ty}`")));

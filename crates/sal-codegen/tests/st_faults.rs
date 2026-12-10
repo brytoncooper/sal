@@ -1,18 +1,18 @@
+mod common;
+
+use common::check_sal;
 use sal_codegen::{EmitTarget, emit_module};
-use sal_core::{check_module, parse_module};
 
 #[test]
 fn checked_faults_stop_nested_calls_before_their_results_are_used() {
-    let module = parse_module(
+    let module = check_sal(
         "function quotient(leftOperand: Int, rightOperand: Int) returns Int do
            return leftOperand / rightOperand
          end
          function entry() returns Int do
            return quotient(1, 0) + quotient(2, 1)
          end",
-    )
-    .expect("parse module");
-    check_module(&module).expect("check module");
+    );
     let st = emit_module(&module, EmitTarget::St).expect("emit ST");
     let fault_parameters = "VAR_IN_OUT\n    SAL_FAULT : BOOL;\n    SAL_FAULT_CODE : DINT;\nEND_VAR";
     assert_eq!(st.matches(fault_parameters).count(), 4, "{st}");
@@ -39,7 +39,7 @@ fn checked_faults_stop_nested_calls_before_their_results_are_used() {
 
 #[test]
 fn checked_casts_and_loop_conditions_are_guarded_in_place() {
-    let module = parse_module(
+    let module = check_sal(
         "function narrow(value: Float) returns Int do
            return value as Int
          end
@@ -50,9 +50,7 @@ fn checked_casts_and_loop_conditions_are_guarded_in_place() {
            end
            return 0
          end",
-    )
-    .expect("parse module");
-    check_module(&module).expect("check module");
+    );
     let st = emit_module(&module, EmitTarget::St).expect("emit ST");
     assert!(st.contains("SAL_LREAL_TO_LINT := TRUNC(v);"), "{st}");
     assert!(st.contains("SAL_FAULT_CODE := 3;"), "{st}");
@@ -75,7 +73,7 @@ fn checked_casts_and_loop_conditions_are_guarded_in_place() {
 
 #[test]
 fn hoisted_calls_preserve_reads_before_edit_arguments_run() {
-    let module = parse_module(
+    let module = check_sal(
         "function bump(edit counter: Int) returns Int do
            counter = counter + 1
            return counter
@@ -84,9 +82,7 @@ fn hoisted_calls_preserve_reads_before_edit_arguments_run() {
            let mut counter: Int = 1
            return counter + bump(edit counter)
          end",
-    )
-    .expect("parse module");
-    check_module(&module).expect("check module");
+    );
     let st = emit_module(&module, EmitTarget::St).expect("emit ST");
     let (_, entry) = st.split_once("FUNCTION entry : LINT").expect("entry");
     let (before, after) = entry

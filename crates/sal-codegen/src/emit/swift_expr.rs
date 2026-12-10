@@ -1,6 +1,6 @@
 use super::swift_call::emit_swift_call;
 use super::{TARGET, swift_type};
-use crate::emit::{EmitContext, EmitError, unsupported};
+use crate::emit::{EmitContext, EmitError, escape_quoted_str, unsupported};
 use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
@@ -19,109 +19,18 @@ pub fn swift_int_name(w: IntWidth) -> &'static str {
     }
 }
 
-pub fn swift_builtin_ret(name: &str) -> Option<TypeExpr> {
-    let ty = match name {
-        "decimalFromInt" | "decimalFromScaled" | "decimalAdd" | "decimalSub" | "decimalMul" => {
-            "Decimal"
-        }
-        "decimalEquals" | "decimalLessThan" | "stringEquals" => "Bool",
-        "decimalMantissa" | "decimalScale" | "stringLength" | "bytesLength" => "Int",
-        "stringConcat" => "String",
-        "bytesGet" => "UInt8",
-        _ => return None,
-    };
-    Some(TypeExpr::named(ty))
-}
-
-pub fn infer_swift_type(
-    expr: &Expr,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Option<TypeExpr> {
-    match expr {
-        Expr::Call { callee, args, .. } => {
-            if let Some(bt) = swift_builtin_ret(callee) {
-                return Some(bt);
-            }
-            if callee == "arrayGet"
-                && args.len() == 2
-                && let Some(arr_ty) = infer_swift_type(&args[0].expr, ctx, locals)
-                && let TypeExpr::Array { elem, .. } = ctx.resolve_base(&arr_ty)
-            {
-                return Some((**elem).clone());
-            }
-            ctx.infer_call_type(callee, args, locals)
-        }
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr: inner,
-            ..
-        } => infer_swift_type(inner, ctx, locals),
-        Expr::Binary { op, lhs, rhs, .. } => match op {
-            BinOp::Eq
-            | BinOp::Ne
-            | BinOp::Lt
-            | BinOp::Le
-            | BinOp::Gt
-            | BinOp::Ge
-            | BinOp::And
-            | BinOp::Or => Some(TypeExpr::named("Bool")),
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                if lhs.is_untyped_numeric() && !rhs.is_untyped_numeric() {
-                    infer_swift_type(rhs, ctx, locals)
-                } else {
-                    infer_swift_type(lhs, ctx, locals)
-                }
-            }
-        },
-        Expr::FieldAccess { base, field, .. } => {
-            let base_ty = infer_swift_type(base, ctx, locals)?;
-            let TypeExpr::Named(rec_name) = ctx.resolve_base(&base_ty) else {
-                return None;
-            };
-            ctx.records
-                .get(rec_name)?
-                .fields
-                .iter()
-                .find(|f| f.name == *field)
-                .map(|f| f.ty.clone())
-        }
-        _ => ctx.infer_expr_type(expr, locals),
-    }
-}
-
-pub fn swift_is_decimal(ty: &TypeExpr, ctx: &EmitContext) -> bool {
-    matches!(ctx.resolve_base(ty), TypeExpr::Named(n) if n == "Decimal")
-}
-
-pub fn swift_is_numeric(ty: &TypeExpr, ctx: &EmitContext) -> bool {
-    matches!(
-        ctx.resolve_base(ty),
-        TypeExpr::Named(n)
-            if IntWidth::from_type_name(n).is_some()
-                || matches!(n.as_str(), "Float" | "Float32" | "Float64" | "Decimal")
-    )
-}
-
 pub fn emit_swift_str_lit(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
-            }
-            c => out.push(c),
+    escape_quoted_str(s, |out, c| match c {
+        '\0' => {
+            out.push_str("\\0");
+            true
         }
-    }
-    out.push('"');
-    out
+        c if c.is_control() => {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            true
+        }
+        _ => false,
+    })
 }
 
 pub fn format_swift_width_lit(w: IntWidth, n: i128) -> String {
@@ -182,12 +91,11 @@ pub fn emit_swift_float_lit(
         return Err(unsupported(TARGET, "non-finite float literal"));
     }
     let signed = if neg { format!("-{raw}") } else { raw.to_string() };
-    if let Some(exp) = expected {
-        match ctx.resolve_base(exp) {
-            TypeExpr::Named(n) if n == "Decimal" => return Ok(format!("salDecLit(\"{signed}\")")),
-            TypeExpr::Named(n) if n == "Float32" => return Ok(format!("Float({signed})")),
-            _ => {}
-        }
+    if expected.is_some_and(|e| ctx.is_decimal(e)) {
+        return Ok(format!("salDecLit(\"{signed}\")"));
+    }
+    if expected.is_some_and(|e| ctx.is_float32(e)) {
+        return Ok(format!("Float({signed})"));
     }
     Ok(format!("Double({signed})"))
 }
@@ -200,7 +108,7 @@ pub fn emit_swift_cast(
 ) -> Result<String, EmitError> {
     let dst_swift = swift_type(ty, ctx)?;
     let dst_base = ctx.resolve_base(ty);
-    if swift_is_decimal(dst_base, ctx) {
+    if ctx.is_decimal(dst_base) {
         if let Expr::FloatLit(v, raw, _) = expr {
             return emit_swift_float_lit(*v, raw, false, Some(dst_base), ctx);
         }
@@ -214,7 +122,7 @@ pub fn emit_swift_cast(
             return emit_swift_float_lit(*v, raw, true, Some(dst_base), ctx);
         }
     }
-    let Some(src_ty) = infer_swift_type(expr, ctx, locals) else {
+    let Some(src_ty) = ctx.infer_expr_type(expr, locals) else {
         return Err(unsupported(TARGET, format!("cast to `{ty}`")));
     };
     let src_base = ctx.resolve_base(&src_ty);
@@ -269,18 +177,10 @@ pub fn emit_swift_binary(
         let tok = if op == BinOp::And { "&&" } else { "||" };
         return Ok(format!("(({l}) {tok} ({r}))"));
     }
-    let op_ty = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
-        && expected.is_some_and(|t| swift_is_numeric(t, ctx))
-    {
-        expected.cloned()
-    } else if lhs.is_untyped_numeric() && !rhs.is_untyped_numeric() {
-        infer_swift_type(rhs, ctx, locals)
-    } else {
-        infer_swift_type(lhs, ctx, locals).or_else(|| infer_swift_type(rhs, ctx, locals))
-    };
+    let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, locals);
     let l = emit_swift_expr(lhs, op_ty.as_ref(), ctx, locals)?;
     let r = emit_swift_expr(rhs, op_ty.as_ref(), ctx, locals)?;
-    if op_ty.as_ref().is_some_and(|t| swift_is_decimal(t, ctx)) {
+    if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
         match op {
             BinOp::Add => return Ok(format!("salDecAdd({l}, {r})")),
             BinOp::Sub => return Ok(format!("salDecSub({l}, {r})")),
@@ -302,9 +202,7 @@ pub fn emit_swift_binary(
         let helper = if op == BinOp::Div { "salDiv" } else { "salRem" };
         return Ok(format!("{helper}({l}, {r})"));
     }
-    if let Some(TypeExpr::Named(name)) = op_ty.as_ref().map(|ty| ctx.resolve_base(ty))
-        && let Some(width) = IntWidth::from_type_name(name)
-    {
+    if let Some(width) = op_ty.as_ref().and_then(|ty| ctx.int_width(ty)) {
         // Swift diagnoses a guaranteed overflow in a literal operator at compile
         // time. Reporting overflow explicitly keeps SAL's runtime fault semantics.
         let method = match op {
@@ -379,14 +277,11 @@ pub fn emit_swift_expr(
                 if let Expr::FloatLit(v, raw, _) = expr.as_ref() {
                     return emit_swift_float_lit(*v, raw, true, expected, ctx);
                 }
-                let inner_ty = infer_swift_type(expr, ctx, locals).or_else(|| expected.cloned());
+                let inner_ty = ctx.infer_expr_type(expr, locals).or_else(|| expected.cloned());
                 let inner = emit_swift_expr(expr, inner_ty.as_ref(), ctx, locals)?;
-                if inner_ty.as_ref().is_some_and(|t| swift_is_decimal(t, ctx)) {
+                if inner_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
                     Ok(format!("salCheckDec(-({inner}))"))
-                } else if let Some(TypeExpr::Named(name)) =
-                    inner_ty.as_ref().map(|ty| ctx.resolve_base(ty))
-                    && let Some(width) = IntWidth::from_type_name(name)
-                {
+                } else if let Some(width) = inner_ty.as_ref().and_then(|ty| ctx.int_width(ty)) {
                     Ok(emit_swift_checked_int(
                         width,
                         &format!("({inner}).multipliedReportingOverflow(by: -1)"),

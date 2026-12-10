@@ -1,14 +1,14 @@
-use sal_codegen::{EmitError, EmitTarget, emit_module};
+mod common;
+
+use common::{TempDir, assert_emit_unsupported, check_sal};
+use sal_codegen::{EmitTarget, emit_module};
 use sal_core::ast::{
     CallArg, Expr, FnDecl, FnSig, Item, Module, Param, ParamMode, Span, Stmt, TypeExpr,
 };
-use sal_core::{check_module, parse_module};
+use sal_core::parse_module;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+use std::process::Command;
 
 fn find_swiftc() -> Option<PathBuf> {
     ["swiftc", "/home/admin/.local/bin/swiftc"].into_iter().find_map(|cand| {
@@ -16,30 +16,22 @@ fn find_swiftc() -> Option<PathBuf> {
     })
 }
 
-fn compile_and_run_swift(tag: &str, sal_src: &str, driver_swift: &str) -> Output {
+fn compile_swift(tag: &str, sal_src: &str, driver_swift: &str) -> (TempDir, PathBuf) {
     let swiftc = find_swiftc().expect("swiftc must be installed to execute Swift tests");
-    let module = parse_module(sal_src).unwrap_or_else(|e| panic!("{tag} parse failed: {e}"));
-    check_module(&module).unwrap_or_else(|e| panic!("{tag} check failed: {e}"));
+    let module = check_sal(sal_src);
     let emitted = emit_module(&module, EmitTarget::Swift).unwrap_or_else(|e| panic!("{tag} emit swift failed: {e}"));
     let full_src = format!("{emitted}\n// --- Driver ---\n{driver_swift}\n");
-    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("sal-w1-emit-sk-{}-{tag}-{id}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create swift temp dir");
-    let src_path = dir.join("main.swift");
-    let bin_path = dir.join("main_bin");
+    let dir = TempDir::new(&format!("emit_sk_{tag}"));
+    let (src_path, bin_path) = (dir.path().join("main.swift"), dir.path().join("main_bin"));
     fs::write(&src_path, &full_src).expect("write swift source");
     let compile = Command::new(&swiftc).args(["-O"]).arg(&src_path).arg("-o").arg(&bin_path).output().expect("spawn swiftc");
-    if !compile.status.success() {
-        let _ = fs::remove_dir_all(&dir);
-        panic!("{tag}: swiftc failed:\n{full_src}\n--- STDERR ---\n{}", String::from_utf8_lossy(&compile.stderr));
-    }
-    let run = Command::new(&bin_path).output().expect("run swift binary");
-    let _ = fs::remove_dir_all(&dir);
-    run
+    assert!(compile.status.success(), "{tag}: swiftc failed:\n{full_src}\n--- STDERR ---\n{}", String::from_utf8_lossy(&compile.stderr));
+    (dir, bin_path)
 }
 
 fn assert_swift_ok(tag: &str, sal_src: &str, driver_swift: &str, expected: &str) {
-    let out = compile_and_run_swift(tag, sal_src, driver_swift);
+    let (_dir, bin_path) = compile_swift(tag, sal_src, driver_swift);
+    let out = Command::new(&bin_path).output().expect("run swift binary");
     assert!(
         out.status.success(),
         "{tag}: failed ({:?}):\nstdout: {}\nstderr: {}",
@@ -51,17 +43,7 @@ fn assert_swift_ok(tag: &str, sal_src: &str, driver_swift: &str, expected: &str)
 }
 
 fn run_swift_bin(tag: &str, sal_src: &str, driver_swift: &str, ok_case: (&str, &str), trap_cases: &[&str]) {
-    let swiftc = find_swiftc().expect("swiftc must be installed to execute Swift tests");
-    let module = parse_module(sal_src).unwrap_or_else(|e| panic!("{tag} parse failed: {e}"));
-    check_module(&module).unwrap_or_else(|e| panic!("{tag} check failed: {e}"));
-    let emitted = emit_module(&module, EmitTarget::Swift).unwrap_or_else(|e| panic!("{tag} emit swift failed: {e}"));
-    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("sal-w1-emit-sk-{}-{tag}-{id}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create swift temp dir");
-    let (src_path, bin_path) = (dir.join("main.swift"), dir.join("main_bin"));
-    fs::write(&src_path, format!("{emitted}\n{driver_swift}\n")).expect("write swift source");
-    let comp = Command::new(&swiftc).args(["-O"]).arg(&src_path).arg("-o").arg(&bin_path).output().expect("spawn swiftc");
-    assert!(comp.status.success(), "{tag}: swiftc failed:\n{emitted}\n{}", String::from_utf8_lossy(&comp.stderr));
+    let (_dir, bin_path) = compile_swift(tag, sal_src, driver_swift);
     let ok = Command::new(&bin_path).arg(ok_case.0).output().expect("run swift ok");
     assert!(ok.status.success(), "{tag} `{}` failed: {}", ok_case.0, String::from_utf8_lossy(&ok.stderr));
     assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), ok_case.1, "{tag} stdout mismatch");
@@ -69,7 +51,6 @@ fn run_swift_bin(tag: &str, sal_src: &str, driver_swift: &str, ok_case: (&str, &
         let out = Command::new(&bin_path).arg(tc).output().expect("run swift trap");
         assert!(!out.status.success(), "{tag} `{tc}` should trap, got `{}`", String::from_utf8_lossy(&out.stdout));
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -319,8 +300,7 @@ do
   return d as Int
 end
 "#;
-    let module = parse_module(sal).expect("parse kotlin module");
-    check_module(&module).expect("check kotlin module");
+    let module = check_sal(sal);
     let kt = emit_module(&module, EmitTarget::Kotlin).expect("emit kotlin");
 
     for needle in [
@@ -369,13 +349,9 @@ fn swift_and_kotlin_fail_closed_on_unsupported_constructs() {
         ("listNew", "function f() returns Int\n  effects [alloc]\ndo\n  let xs = listNew()\n  return listLength(xs)\nend\n"),
     ];
     for (needle, src) in cases {
-        let m = parse_module(src).unwrap_or_else(|e| panic!("{needle}: {e}"));
-        check_module(&m).unwrap_or_else(|e| panic!("{needle}: {e}"));
+        let m = check_sal(src);
         for (target, tname) in [(EmitTarget::Swift, "swift"), (EmitTarget::Kotlin, "kotlin")] {
-            let EmitError::Unsupported { target: t, construct } =
-                emit_module(&m, target).expect_err("should fail closed");
-            assert_eq!(t, tname);
-            assert!(construct.contains(needle), "{t}: got `{construct}`");
+            assert_emit_unsupported(&m, target, tname, needle);
         }
     }
     let span = Span::default();
@@ -436,8 +412,7 @@ function runGuarded() returns Int\n  effects none\ndo\n\
 function remI64(a: Int, b: Int) returns Int\n  effects none\ndo\n  return a % b\nend\n";
     let driver = "switch CommandLine.arguments[1] {\ncase \"ok\": print(runGuarded())\ncase \"rem_zero\": print(remI64(10, 0))\ncase \"rem_ov\": print(remI64(Int64.min, -1))\ndefault: fatalError()\n}\n";
     run_swift_bin("ast_reg", sal, driver, ("ok", "52"), &["rem_zero", "rem_ov"]);
-    let m = parse_module(sal).expect("parse ast_reg");
-    check_module(&m).expect("check ast_reg");
+    let m = check_sal(sal);
     let kt = emit_module(&m, EmitTarget::Kotlin).expect("emit ast_reg kotlin");
     assert!(kt.contains("fun assignFrom(src: Rec0)"), "Kotlin missing assignFrom:\n{kt}");
     assert!(kt.contains("r.assignFrom(Rec0(f0 = 42L))"), "Kotlin missing r.assignFrom:\n{kt}");

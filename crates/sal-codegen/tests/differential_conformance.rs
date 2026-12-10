@@ -1,12 +1,12 @@
+mod common;
 mod diff_gen;
 
+use common::{check_sal, encode_hex, run_node_stdin};
 use diff_gen::{eval_program, generate_program, render_sal};
 use sal_codegen::{compile_module_native, compile_module_wasm};
 use sal_core::{check_module, parse_module};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::process::{Command, Stdio};
 
 const ORACLE_INVALID_CASES: [(&str, &str, &str, &str); 10] = [
     (
@@ -76,11 +76,7 @@ fn run_wasm_entry_batch(modules: &[(&str, &str, &[i64], &[u8])]) -> BTreeMap<Str
     for (name, fn_name, args, bytes) in modules {
         assert!(bytes.starts_with(b"\0asm\x01\0\0\0"), "{name}: bad WASM magic");
         let args_str: Vec<String> = args.iter().map(ToString::to_string).collect();
-        let _ = write!(stdin_buf, "{name}:{fn_name}:{}:", args_str.join(","));
-        for byte in *bytes {
-            let _ = write!(stdin_buf, "{byte:02x}");
-        }
-        stdin_buf.push('\n');
+        let _ = writeln!(stdin_buf, "{name}:{fn_name}:{}:{}", args_str.join(","), encode_hex(bytes));
     }
     let script = "\
 const fs = require('fs');\n\
@@ -106,28 +102,9 @@ const lines = fs.readFileSync(0, 'utf8').trim().split('\\n').filter(Boolean);\n\
   process.stdout.write(out.join('\\n') + '\\n');\n\
 })().catch((err) => { console.error(err); process.exit(1); });\n";
 
-    let mut child = Command::new("node")
-        .arg("-e")
-        .arg(script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn node for WASM differential execution");
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_buf.as_bytes())
-            .expect("write WASM batch payload");
-    }
-    let output = child.wait_with_output().expect("wait node WASM batch");
-    assert!(
-        output.status.success(),
-        "node WASM batch failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    let stdout = run_node_stdin(script, &stdin_buf, "node WASM batch");
     let mut results = BTreeMap::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in stdout.lines() {
         if let Some((name, val)) = line.split_once('=') {
             let parsed = if let Some(num) = val.strip_prefix("ok:") {
                 Some(num.parse::<i64>().expect("parse WASM i64 output"))
@@ -216,8 +193,7 @@ fn lean_oracle_corpus_conformance() {
     let mut wasm_blobs: Vec<(&str, &str, &[i64], Vec<u8>)> =
         Vec::with_capacity(runnable_valid.len());
     for (name, fn_name, args, src, expected) in runnable_valid {
-        let module = parse_module(src).unwrap_or_else(|e| panic!("{name}: parse: {e}"));
-        check_module(&module).unwrap_or_else(|e| panic!("{name}: check: {e}"));
+        let module = check_sal(src);
         let native = compile_module_native(&module).unwrap_or_else(|e| panic!("{name}: jit: {e}"));
         let jit_val = native.call_i64(fn_name, args).ok();
         assert_eq!(jit_val, expected, "{name}: Cranelift JIT != checked spec");
@@ -225,9 +201,8 @@ fn lean_oracle_corpus_conformance() {
         wasm_blobs.push((name, fn_name, args, wasm.bytes));
     }
 
-    for (name, src) in check_only_valid {
-        let module = parse_module(src).unwrap_or_else(|e| panic!("{name}: parse: {e}"));
-        check_module(&module).unwrap_or_else(|e| panic!("{name}: check: {e}"));
+    for (_name, src) in check_only_valid {
+        let _ = check_sal(src);
     }
 
     let batch_refs: Vec<(&str, &str, &[i64], &[u8])> = wasm_blobs
@@ -260,10 +235,7 @@ fn seeded_differential_jit_wasm_and_interpreter_120_programs() {
         let ref_val = eval_program(&prog);
         let name = format!("prog_{idx:03}");
 
-        let module = parse_module(&src)
-            .unwrap_or_else(|e| panic!("{name} (seed={seed}): parse failed: {e}\n{src}"));
-        check_module(&module)
-            .unwrap_or_else(|e| panic!("{name} (seed={seed}): check failed: {e}\n{src}"));
+        let module = check_sal(&src);
         let native = compile_module_native(&module)
             .unwrap_or_else(|e| panic!("{name} (seed={seed}): JIT compile failed: {e}\n{src}"));
         let jit_val = native.call_i64("entry", &[]).ok();
@@ -318,8 +290,7 @@ fn short_circuit_and_block_scoping_conformance() {
 
     let mut wasm_blobs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(cases.len());
     for (name, src, expected) in cases {
-        let module = parse_module(src).unwrap_or_else(|e| panic!("{name}: parse: {e}"));
-        check_module(&module).unwrap_or_else(|e| panic!("{name}: check: {e}"));
+        let module = check_sal(src);
         let native = compile_module_native(&module).unwrap_or_else(|e| panic!("{name}: jit: {e}"));
         let jit_val = native
             .call_i64("entry", &[])

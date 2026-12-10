@@ -106,7 +106,7 @@ pub fn emit_swift_match(
     fc: &mut SwiftFnCtx<'_>,
 ) -> Result<(), EmitError> {
     let pad = " ".repeat(indent);
-    let scr_ty = swift_expr::infer_swift_type(scrutinee, fc.ctx, &fc.locals);
+    let scr_ty = fc.ctx.infer_expr_type(scrutinee, &fc.locals);
     let scr = swift_expr::emit_swift_expr(scrutinee, None, fc.ctx, &fc.locals)?;
     let _ = writeln!(out, "{pad}switch {scr} {{");
     let mut has_wildcard = false;
@@ -130,21 +130,10 @@ pub fn emit_swift_match(
             }
             Pattern::Variant { name, bindings } => {
                 covered_variants.insert(name.as_str());
-                let ch_name = fc
-                    .ctx
-                    .variants
-                    .get(name)
+                let scr_t = scr_ty
+                    .as_ref()
                     .ok_or_else(|| unsupported(TARGET, format!("unknown variant `{name}`")))?;
-                let choice = fc
-                    .ctx
-                    .choices
-                    .get(ch_name)
-                    .ok_or_else(|| unsupported(TARGET, format!("unknown choice `{ch_name}`")))?;
-                let variant = choice
-                    .variants
-                    .iter()
-                    .find(|v| v.name == *name)
-                    .ok_or_else(|| unsupported(TARGET, format!("unknown variant `{name}`")))?;
+                let (_, variant) = fc.ctx.resolve_variant_pattern(scr_t, name, TARGET)?;
                 if bindings.is_empty() {
                     let _ = writeln!(out, "{pad}case .{name}:");
                 } else {
@@ -210,7 +199,7 @@ pub fn emit_swift_stmt(
                 }
                 None => {
                     let r = swift_expr::emit_swift_expr(value, None, fc.ctx, &fc.locals)?;
-                    let inferred = swift_expr::infer_swift_type(value, fc.ctx, &fc.locals)
+                    let inferred = fc.ctx.infer_expr_type(value, &fc.locals)
                         .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?;
                     let _ = swift_type(&inferred, fc.ctx)?;
                     (inferred, r)
@@ -226,7 +215,7 @@ pub fn emit_swift_stmt(
             }
         }
         Stmt::Assign { target, value, .. } => {
-            let tgt_ty = swift_expr::infer_swift_type(target, fc.ctx, &fc.locals);
+            let tgt_ty = fc.ctx.infer_expr_type(target, &fc.locals);
             let lhs = swift_expr::emit_swift_expr(target, None, fc.ctx, &fc.locals)?;
             let rhs = swift_expr::emit_swift_expr(value, tgt_ty.as_ref(), fc.ctx, &fc.locals)?;
             if lhs == rhs {
@@ -274,7 +263,7 @@ pub fn emit_swift_stmt(
         },
         Stmt::Expr { expr, .. } => {
             let v = swift_expr::emit_swift_expr(expr, None, fc.ctx, &fc.locals)?;
-            let is_void = swift_expr::infer_swift_type(expr, fc.ctx, &fc.locals)
+            let is_void = fc.ctx.infer_expr_type(expr, &fc.locals)
                 .is_some_and(|t| matches!(fc.ctx.resolve_base(&t), TypeExpr::Named(n) if n == "Unit"));
             if is_void {
                 let _ = writeln!(out, "{pad}{v}");

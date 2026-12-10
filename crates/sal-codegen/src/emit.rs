@@ -10,7 +10,8 @@ mod wgsl;
 
 use common::{
     CastKind, EmitContext, check_call_aliasing, check_choice_no_payload, check_not_must,
-    classify_cast, module_uses_decimal, unsupported,
+    choice_has_payload, classify_cast, const_int_literal, escape_quoted_str, format_f32_lit, module_uses_decimal,
+    parse_decimal_lit, resolve_ctor_field, try_parse_decimal_expr, unsupported,
 };
 use sal_core::ast::Module;
 use std::fmt;

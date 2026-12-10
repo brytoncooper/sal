@@ -1,12 +1,9 @@
-use sal_codegen::runtime::{reset_runtime_state, sal_rt_live_allocations};
+mod common;
+
+use common::{lock_and_reset, parse_wasm_sections, run_node_wasm_with_loader};
+use sal_codegen::runtime::sal_rt_live_allocations;
 use sal_codegen::wasm::run_wasm_with_runtime;
 use sal_codegen::{WasmError, compile_module_wasm};
-use sal_core::{check_module, parse_module};
-use std::io::Write;
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError};
-
-static WASM_RT_LOCK: Mutex<()> = Mutex::new(());
 
 const DECIMAL_PARITY_SAL: &str = "\
 function decPointOnePlusTwo() returns Bool do return (0.1 as Decimal) + 0.2 == 0.3 end\n\
@@ -114,75 +111,10 @@ function decimalEditCheck() returns Int\ndo\n\
   let mut acc: Decimal = 0.0\n  let mut i = 0\n  while i < 10\n    addDec(edit acc, 0.1)\n    i = i + 1\n  end\n\
   if acc != 1.0\n    return -4\n  end\n  return ((d + bx.amt + acc) * 10.0) as Int\nend\n";
 
-fn check_sal(src: &str) -> sal_core::Module {
-    let module = parse_module(src).unwrap_or_else(|e| panic!("parse failed: {e}"));
-    check_module(&module).unwrap_or_else(|e| panic!("check failed: {e}"));
-    module
-}
-
-fn wasm_section_ids(bytes: &[u8]) -> Vec<u8> {
-    let mut pos = 8usize;
-    let mut ids = Vec::new();
-    while pos < bytes.len() {
-        ids.push(bytes[pos]);
-        pos += 1;
-        let (mut len, mut shift) = (0usize, 0u32);
-        loop {
-            let b = bytes[pos];
-            pos += 1;
-            len |= usize::from(b & 0x7F) << shift;
-            if b & 0x80 == 0 { break; }
-            shift += 7;
-        }
-        pos += len;
-    }
-    ids
-}
-
-fn run_es_loader_check(wasm_bytes: &[u8], js_loader: &str, script_body: &str) {
-    let hex: String = wasm_bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let loader_hex: String = js_loader.bytes().map(|b| format!("{b:02x}")).collect();
-    let js = format!(
-        "const fs = require('fs');\n\
-         const [hex, loaderHex] = fs.readFileSync(0, 'utf8').split('\\n');\n\
-         const bytes = Uint8Array.from(Buffer.from(hex.trim(), 'hex'));\n\
-         const loaderSrc = Buffer.from(loaderHex.trim(), 'hex').toString('utf8');\n\
-         const url = 'data:text/javascript;base64,' + Buffer.from(loaderSrc, 'utf8').toString('base64');\n\
-         function mustTrap(label, fn) {{\n\
-           let trapped = false;\n\
-           try {{ fn(); }} catch (err) {{ trapped = err instanceof WebAssembly.RuntimeError; }}\n\
-           if (!trapped) throw new Error('expected WASM trap for ' + label);\n\
-         }}\n\
-         (async () => {{\n\
-           const mod = await import(url);\n\
-           const loaded = await mod.instantiateSal(bytes);\n\
-           {script_body}\n\
-         }})().catch((err) => {{ console.error(err); process.exit(1); }});\n"
-    );
-    let mut child = Command::new("node")
-        .args(["-e", &js])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn node for ES loader parity check");
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(format!("{hex}\n{loader_hex}\n").as_bytes()).expect("write payload");
-    }
-    let out = child.wait_with_output().expect("wait node");
-    assert!(
-        out.status.success(),
-        "ES loader failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-}
-
 #[test]
 fn wasm_decimal_exactness_traps_and_zero_leaks() {
-    let _guard = WASM_RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
-    let artifact = compile_module_wasm(&check_sal(DECIMAL_PARITY_SAL)).expect("compile WASM dec");
+    let _guard = lock_and_reset();
+    let artifact = compile_module_wasm(&common::check_sal(DECIMAL_PARITY_SAL)).expect("compile WASM dec");
 
     assert_eq!(run_wasm_with_runtime(&artifact.bytes, "decPointOnePlusTwo", &[]).expect("0.1+0.2"), 1);
     assert_eq!(run_wasm_with_runtime(&artifact.bytes, "decReversedUntyped", &[]).expect("rev"), 1);
@@ -213,9 +145,10 @@ fn wasm_decimal_exactness_traps_and_zero_leaks() {
     assert_eq!(run_wasm_with_runtime(&artifact.bytes, "decPointOnePlusTwo", &[]).expect("post-trap"), 1);
     assert_eq!(sal_rt_live_allocations(), 0);
 
-    run_es_loader_check(
+    run_node_wasm_with_loader(
         &artifact.bytes,
         &artifact.js_loader,
+        false,
         "if (loaded.decPointOnePlusTwo() !== 1n) throw new Error('es 0.1+0.2');\n\
          if (loaded.decFromIntEq() !== 1n) throw new Error('es fromInt');\n\
          if (loaded.decWide128Lit() !== 1n) throw new Error('es 128-bit');\n\
@@ -229,8 +162,8 @@ fn wasm_decimal_exactness_traps_and_zero_leaks() {
 
 #[test]
 fn wasm_nested_record_choice_and_self_aliasing() {
-    let artifact = compile_module_wasm(&check_sal(NESTED_RECORD_CHOICE_SAL)).expect("compile nested");
-    assert_eq!(wasm_section_ids(&artifact.bytes), vec![1, 3, 5, 6, 7, 10]);
+    let artifact = compile_module_wasm(&common::check_sal(NESTED_RECORD_CHOICE_SAL)).expect("compile nested");
+    assert_eq!(parse_wasm_sections(&artifact.bytes).into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![1, 3, 5, 6, 7, 10]);
     assert_eq!(run_wasm_with_runtime(&artifact.bytes, "nestedRecordAndEdit", &[]).expect("rec"), 1_910_917);
     assert_eq!(run_wasm_with_runtime(&artifact.bytes, "nestedChoiceAndMatch", &[]).expect("choice"), 1_168);
 
@@ -241,16 +174,15 @@ record Inner\n  x: Int\nend\n\
 function testDeclOrder() returns Int\ndo\n\
   let o = Outer(opt: SomeInner(inner: Inner(x: 42)), n: 8)\n\
   match o.opt\n    case SomeInner(i)\n      return i.x + o.n\n    case NoInner\n      return 0\n  end\n  return -1\nend\n";
-    let ooo = compile_module_wasm(&check_sal(out_of_order)).expect("compile out-of-order");
-    assert_eq!(wasm_section_ids(&ooo.bytes), vec![1, 3, 5, 6, 7, 10]);
+    let ooo = compile_module_wasm(&common::check_sal(out_of_order)).expect("compile out-of-order");
+    assert_eq!(parse_wasm_sections(&ooo.bytes).into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![1, 3, 5, 6, 7, 10]);
     assert_eq!(run_wasm_with_runtime(&ooo.bytes, "testDeclOrder", &[]).expect("decl order"), 50);
 }
 
 #[test]
 fn wasm_nested_decimal_record_choice_zero_leaks() {
-    let _guard = WASM_RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
-    let artifact = compile_module_wasm(&check_sal(NESTED_DECIMAL_WALLET_SAL)).expect("compile wallet");
+    let _guard = lock_and_reset();
+    let artifact = compile_module_wasm(&common::check_sal(NESTED_DECIMAL_WALLET_SAL)).expect("compile wallet");
     assert_eq!(run_wasm_with_runtime(&artifact.bytes, "nestedDecimalWalletCheck", &[]).expect("wallet"), 105);
     assert_eq!(sal_rt_live_allocations(), 0, "nestedDecimalWalletCheck leaked handles");
     let peak = run_wasm_with_runtime(&artifact.bytes, "loopNestedDecimalPeak", &[]).expect("peak");
@@ -260,33 +192,34 @@ fn wasm_nested_decimal_record_choice_zero_leaks() {
 
 #[test]
 fn wasm_scalar_edit_params_and_value_semantics() {
-    let _guard = WASM_RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
+    let _guard = lock_and_reset();
     let pure_scalar = "\
 function inc(edit x: Int) returns Unit do x = x + 1 end\n\
 function runPure() returns Int\ndo\n  let mut n = 41\n  inc(edit n)\n  return n\nend\n";
-    let pure = compile_module_wasm(&check_sal(pure_scalar)).expect("compile pure scalar edit");
-    assert_eq!(wasm_section_ids(&pure.bytes), vec![1, 3, 5, 6, 7, 10]);
+    let pure = compile_module_wasm(&common::check_sal(pure_scalar)).expect("compile pure scalar edit");
+    assert_eq!(parse_wasm_sections(&pure.bytes).into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![1, 3, 5, 6, 7, 10]);
     assert_eq!(run_wasm_with_runtime(&pure.bytes, "runPure", &[]).expect("runPure"), 42);
-    run_es_loader_check(
+    run_node_wasm_with_loader(
         &pure.bytes,
         &pure.js_loader,
+        false,
         "if (loaded.runPure() !== 42n) throw new Error('es runPure');\n\
          const mem = new BigInt64Array(loaded.memory.buffer);\n\
          mem[0] = 41n; loaded.inc(0);\n\
          if (mem[0] !== 42n) throw new Error('es direct inc: ' + mem[0]);",
     );
 
-    let artifact = compile_module_wasm(&check_sal(SCALAR_EDIT_WASM_SAL)).expect("compile scalar edit");
+    let artifact = compile_module_wasm(&common::check_sal(SCALAR_EDIT_WASM_SAL)).expect("compile scalar edit");
     assert_eq!(run_wasm_with_runtime(&artifact.bytes, "scalarEditTypesCheck", &[]).expect("types"), 470);
     assert_eq!(run_wasm_with_runtime(&artifact.bytes, "decimalEditCheck", &[]).expect("dec"), 35);
     assert_eq!(sal_rt_live_allocations(), 0, "decimalEditCheck leaked handles");
     assert_eq!(run_wasm_with_runtime(&artifact.bytes, "valueSemanticsCheck", &[]).expect("vsc"), 162);
     assert_eq!(sal_rt_live_allocations(), 0, "valueSemanticsCheck leaked handles");
 
-    run_es_loader_check(
+    run_node_wasm_with_loader(
         &artifact.bytes,
         &artifact.js_loader,
+        false,
         "if (loaded.scalarEditTypesCheck() !== 470n) throw new Error('es types');\n\
          if (loaded.decimalEditCheck() !== 35n) throw new Error('es dec');\n\
          if (loaded.valueSemanticsCheck() !== 162n) throw new Error('es valueSemanticsCheck');\n\

@@ -1,28 +1,19 @@
+mod common;
+
 use sal_codegen::runtime::{
-    reset_runtime_state, sal_rt_list_clone, sal_rt_list_drop, sal_rt_list_get, sal_rt_list_len,
-    sal_rt_list_new, sal_rt_list_push, sal_rt_list_rc, sal_rt_list_set, sal_rt_live_allocations,
-    sal_rt_map_clone, sal_rt_map_drop, sal_rt_map_get, sal_rt_map_has, sal_rt_map_len,
-    sal_rt_map_new, sal_rt_map_rc, sal_rt_map_set, sal_rt_pool_alloc, sal_rt_pool_capacity,
-    sal_rt_pool_free, sal_rt_pool_get, sal_rt_pool_is_live, sal_rt_pool_len, sal_rt_pool_new,
+    sal_rt_list_clone, sal_rt_list_drop, sal_rt_list_get, sal_rt_list_len, sal_rt_list_new,
+    sal_rt_list_push, sal_rt_list_rc, sal_rt_list_set, sal_rt_live_allocations, sal_rt_map_clone,
+    sal_rt_map_drop, sal_rt_map_get, sal_rt_map_has, sal_rt_map_len, sal_rt_map_new,
+    sal_rt_map_rc, sal_rt_map_set, sal_rt_pool_alloc, sal_rt_pool_capacity, sal_rt_pool_free,
+    sal_rt_pool_get, sal_rt_pool_is_live, sal_rt_pool_len, sal_rt_pool_new,
     sal_rt_pool_new_bounded, sal_rt_pool_set,
 };
 use sal_codegen::{compile_module_native, compile_module_object};
 use sal_core::{check_module, parse_module};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
-static POOL_COW_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_and_reset() -> MutexGuard<'static, ()> {
-    let guard = POOL_COW_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
-    guard
-}
 
 #[test]
 fn runtime_pool_bounded_oom_and_aba_safety() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
 
     assert_eq!(sal_rt_pool_new_bounded(-1), 0);
     assert_eq!(sal_rt_pool_capacity(0), 0);
@@ -94,7 +85,7 @@ fn runtime_pool_bounded_oom_and_aba_safety() {
 
 #[test]
 fn runtime_list_cow_value_semantics_and_zero_leaks() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
     assert_eq!(sal_rt_live_allocations(), 0);
 
     let a = sal_rt_list_new();
@@ -160,7 +151,7 @@ fn runtime_list_cow_value_semantics_and_zero_leaks() {
 
 #[test]
 fn runtime_map_cow_value_semantics_and_zero_leaks() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
     assert_eq!(sal_rt_live_allocations(), 0);
 
     let m1 = sal_rt_map_new();
@@ -207,7 +198,7 @@ fn runtime_map_cow_value_semantics_and_zero_leaks() {
 
 #[test]
 fn jit_executes_generational_pool_aba_and_oom() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
     let src = r#"
 function poolZeroCap() returns Int
   effects [alloc]
@@ -248,8 +239,7 @@ do
   return poolGet(p, newId) + poolGet(p, id1) + poolCapacity(p)
 end
 "#;
-    let module = parse_module(src).expect("parse pool JIT module");
-    check_module(&module).expect("check pool JIT module");
+    let module = common::check_sal(src);
     let compiled = compile_module_native(&module).expect("compile pool JIT module");
 
     assert_eq!(compiled.call_i64("poolZeroCap", &[]).unwrap(), 1);
@@ -258,7 +248,7 @@ end
 
 #[test]
 fn jit_executes_cow_list_map_and_zero_leaks() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
     let src = r#"
 extern function sal_rt_live_allocations() returns Int
 
@@ -310,8 +300,7 @@ do
   return -1
 end
 "#;
-    let module = parse_module(src).expect("parse CoW JIT module");
-    check_module(&module).expect("check CoW JIT module");
+    let module = common::check_sal(src);
     let compiled = compile_module_native(&module).expect("compile CoW JIT module");
 
     assert_eq!(compiled.call_i64("listCowDemo", &[]).unwrap(), 10_099);
@@ -350,8 +339,7 @@ do
   return 0
 end
 "#;
-    let pure_mod = parse_module(pure_src).expect("parse pure Pool/CoW module");
-    check_module(&pure_mod).expect("pure read builtins + alloc lifecycle builtins check cleanly");
+    let pure_mod = common::check_sal(pure_src);
     let obj = compile_module_object(&pure_mod).expect("AOT compile Pool/CoW builtins");
     assert!(obj.object_bytes.len() >= 16);
     assert!(obj.exports.contains(&"pureInspect".to_string()));

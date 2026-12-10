@@ -1,5 +1,5 @@
 use super::kotlin_expr::{
-    emit_kt_expr, emit_kt_float_lit, kt_is_decimal, kt_to_method, resolve_kt_expr_ty,
+    emit_kt_expr, emit_kt_float_lit, kt_to_method,
 };
 use super::{TARGET, kt_type};
 use crate::emit::{EmitContext, EmitError, check_call_aliasing, unsupported};
@@ -50,7 +50,7 @@ pub fn emit_kt_cast(
 ) -> Result<String, EmitError> {
     let _ = kt_type(ty, ctx)?;
     let dst_base = ctx.resolve_base(ty);
-    if kt_is_decimal(dst_base, ctx) {
+    if ctx.is_decimal(dst_base) {
         if let Expr::FloatLit(v, raw, _) = expr {
             return emit_kt_float_lit(*v, raw, false, Some(dst_base), ctx);
         }
@@ -60,7 +60,7 @@ pub fn emit_kt_cast(
             return emit_kt_float_lit(*v, raw, true, Some(dst_base), ctx);
         }
     }
-    let Some(src_ty) = resolve_kt_expr_ty(expr, ctx, locals) else {
+    let Some(src_ty) = ctx.infer_expr_type(expr, locals) else {
         return Err(unsupported(TARGET, format!("cast to `{ty}`")));
     };
     let src_base = ctx.resolve_base(&src_ty);

@@ -8,13 +8,10 @@ mod rust_ops;
 mod rust_runtime;
 
 use super::{EmitContext, EmitError, check_not_must, unsupported};
-use rust_expr::{
-    RsFnState, TARGET, emit_rs_expr, emit_rs_place, rs_resolve_expr_ty, rs_type,
-};
+use rust_expr::{RsFnState, TARGET, emit_rs_expr, emit_rs_place, rs_type};
 use rust_ops::rs_int_lit_typed;
 use rust_runtime::{RsUses, emit_rs_preamble};
 use sal_core::ast::{Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr};
-use sal_core::numeric::IntWidth;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -31,7 +28,6 @@ fn emit_rs_match_arm(
     let saved_l = st.locals.clone();
     let saved_m = st.scalar_muts.clone();
     let saved_r = st.ref_records.clone();
-    let scr_base = ctx.resolve_base(scr_ty);
     match &arm.pattern {
         Pattern::Wildcard => {
             let _ = writeln!(out, "{pad}_ => {{");
@@ -40,27 +36,13 @@ fn emit_rs_match_arm(
             let _ = writeln!(out, "{pad}{b} => {{");
         }
         Pattern::Int(n) => {
-            let w = match scr_base {
-                TypeExpr::Named(name) => IntWidth::from_type_name(name),
-                _ => None,
-            };
-            let lit = rs_int_lit_typed(*n, w)?;
+            let lit = rs_int_lit_typed(*n, ctx.int_width(scr_ty))?;
             let pat = lit.trim_start_matches('(').trim_end_matches(')');
             let _ = writeln!(out, "{pad}{pat} => {{");
         }
         Pattern::Variant { name, bindings } => {
-            let TypeExpr::Named(cname) = scr_base else {
-                return Err(unsupported(TARGET, format!("variant pattern `{name}` on non-choice")));
-            };
-            let ch = ctx
-                .choices
-                .get(cname)
-                .ok_or_else(|| unsupported(TARGET, format!("unknown choice `{cname}`")))?;
-            let variant = ch
-                .variants
-                .iter()
-                .find(|v| v.name == *name)
-                .ok_or_else(|| unsupported(TARGET, format!("unknown variant `{name}`")))?;
+            let (ch, variant) = ctx.resolve_variant_pattern(scr_ty, name, TARGET)?;
+            let cname = &ch.name;
             if variant.fields.is_empty() {
                 let _ = writeln!(out, "{pad}{cname}::{name} => {{");
             } else {
@@ -89,7 +71,7 @@ fn emit_rs_match_arm(
     Ok(())
 }
 
-pub fn emit_rs_match(
+fn emit_rs_match(
     out: &mut String,
     scrutinee: &Expr,
     arms: &[MatchArm],
@@ -99,7 +81,8 @@ pub fn emit_rs_match(
     uses: &mut RsUses,
 ) -> Result<(), EmitError> {
     let pad = " ".repeat(indent);
-    let scr_ty = rs_resolve_expr_ty(scrutinee, ctx, &st.locals)
+    let scr_ty = ctx
+        .infer_expr_type(scrutinee, &st.locals)
         .ok_or_else(|| unsupported(TARGET, "match on unknown scrutinee type"))?;
     let scr_expr = emit_rs_expr(scrutinee, Some(&scr_ty), ctx, st, uses)?;
     if scr_expr.contains('{') {
@@ -134,7 +117,8 @@ fn emit_rs_stmt(
                 st.ref_records.remove(name.as_str());
                 st.locals.insert(name.clone(), t.clone());
             } else {
-                let inferred = rs_resolve_expr_ty(value, ctx, &st.locals)
+                let inferred = ctx
+                    .infer_expr_type(value, &st.locals)
                     .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?;
                 let _ = rs_type(&inferred, ctx, uses)?;
                 let _ = writeln!(out, "{pad}let {m}{name} = {rhs};");
@@ -144,7 +128,7 @@ fn emit_rs_stmt(
             }
         }
         Stmt::Assign { target, value, .. } => {
-            let target_ty = rs_resolve_expr_ty(target, ctx, &st.locals);
+            let target_ty = ctx.infer_expr_type(target, &st.locals);
             let lhs = match target {
                 Expr::Var(v, _) if st.ref_records.contains(v.as_str()) => format!("*{v}"),
                 _ => emit_rs_place(target, ctx, st, uses)?,

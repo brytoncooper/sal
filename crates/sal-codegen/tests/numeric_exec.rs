@@ -1,47 +1,16 @@
+mod common;
+
+use common::{TempDir, check_sal, lock_and_reset, node_available, run_node_wasm};
 use sal_codegen::aot::link_c_harness;
-use sal_codegen::runtime::reset_runtime_state;
 use sal_codegen::{
     EmitTarget, compile_module_native, compile_module_object, compile_module_wasm, emit_module,
 };
-use sal_core::{check_module, parse_module};
 use std::fs;
 use std::process::Command;
-use std::sync::{Mutex, PoisonError};
-
-static RT_LOCK: Mutex<()> = Mutex::new(());
-
-fn node_available() -> bool {
-    Command::new("node")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-fn run_node_wasm(bytes: &[u8], script_body: &str) {
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let script = format!(
-        "const bytes = Uint8Array.from(Buffer.from('{hex}', 'hex'));\n\
-         WebAssembly.instantiate(bytes, {{}}).then(({{ instance }}) => {{\n\
-           const e = instance.exports;\n\
-           {script_body}\n\
-         }}).catch((err) => {{ console.error(err); process.exit(1); }});\n"
-    );
-    let out = Command::new("node")
-        .args(["-e", &script])
-        .output()
-        .expect("spawn node");
-    assert!(
-        out.status.success(),
-        "node WASM check failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 #[test]
 fn executes_exact_decimal_and_bytes_on_cranelift_jit() {
-    let _guard = RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
+    let _guard = lock_and_reset();
 
     let src = r#"
 function decimalAdditionExact() returns Bool
@@ -95,8 +64,7 @@ do
   return -1
 end
 "#;
-    let module = parse_module(src).expect("parse decimal+bytes module");
-    check_module(&module).expect("check decimal+bytes module");
+    let module = check_sal(src);
     let compiled = compile_module_native(&module).expect("compile decimal+bytes JIT");
 
     assert_eq!(compiled.call_i64("decimalAdditionExact", &[]).expect("call"), 1);
@@ -154,8 +122,7 @@ do
   return sum16 as Int
 end
 "#;
-    let module = parse_module(src).expect("parse exact width module");
-    check_module(&module).expect("check exact width module");
+    let module = check_sal(src);
 
     // 1. Cranelift JIT execution
     let jit = compile_module_native(&module).expect("compile exact widths JIT");
@@ -190,10 +157,9 @@ end
     let aot = compile_module_object(&module).expect("compile exact widths AOT");
     assert!(aot.object_bytes.len() >= 16);
     if Command::new("cc").arg("--version").output().is_ok_and(|o| o.status.success()) {
-        let dir = std::env::temp_dir().join(format!("sal_numeric_aot_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let obj = dir.join("numeric.o");
-        let exe = dir.join("numeric_exe");
+        let dir = TempDir::new("numeric_aot");
+        let obj = dir.path().join("numeric.o");
+        let exe = dir.path().join("numeric_exe");
         fs::write(&obj, &aot.object_bytes).expect("write aot .o");
         let c_main = r#"
 #include <stdint.h>
@@ -210,7 +176,6 @@ int main(void) {
 "#;
         link_c_harness(&obj, c_main, &exe).expect("link AOT numeric harness");
         let status = Command::new(&exe).status().expect("run AOT numeric exe");
-        let _ = fs::remove_dir_all(&dir);
         assert!(status.success(), "AOT native unsigned check failed: {status}");
     }
 }
@@ -224,8 +189,7 @@ record HardwareFrame
   ratio: Float32
 end
 "#;
-    let hw_mod = parse_module(hw_src).expect("parse hardware emitter fixture");
-    check_module(&hw_mod).expect("check hardware emitter fixture");
+    let hw_mod = check_sal(hw_src);
     let c_out = emit_module(&hw_mod, EmitTarget::C).expect("emit C hardware frame");
     assert!(c_out.contains("uint8_t tag;"), "C:\n{c_out}");
     assert!(c_out.contains("uint8_t payload[16];"), "C:\n{c_out}");
@@ -241,32 +205,26 @@ end
     );
     assert!(emit_module(&hw_mod, EmitTarget::Wgsl).is_err(), "WGSL must reject UInt8");
 
-    let gpu_mod = parse_module(
+    let gpu_mod = check_sal(
         "record GpuFrame\n  tag: UInt32\n  lanes: Array<Float32, 4>\n  ratio: Float32\nend\n",
-    )
-    .expect("parse gpu frame");
-    check_module(&gpu_mod).expect("check gpu frame");
+    );
     let wgsl_out = emit_module(&gpu_mod, EmitTarget::Wgsl).expect("emit WGSL gpu frame");
     assert!(wgsl_out.contains("struct GpuFrame"), "WGSL:\n{wgsl_out}");
     assert!(wgsl_out.contains("array<f32, 4>"), "WGSL:\n{wgsl_out}");
 
-    let dec_mod = parse_module(
+    let dec_mod = check_sal(
         "record DecFrame\n  tag: UInt8\n  payload: Array<UInt8, 16>\n  amount: Decimal\n  ratio: Float32\nend\n",
-    )
-    .expect("parse decimal frame");
-    check_module(&dec_mod).expect("check decimal frame");
+    );
     assert!(emit_module(&dec_mod, EmitTarget::C).expect("emit C dec").contains("SalDecimal amount;"));
     assert!(emit_module(&dec_mod, EmitTarget::Rust).expect("emit Rust dec").contains("pub amount: SalDecimal"));
     assert!(emit_module(&dec_mod, EmitTarget::Js).is_err(), "JS must reject fixed-size Array");
     assert!(emit_module(&dec_mod, EmitTarget::St).is_err(), "ST must reject Decimal");
     assert!(emit_module(&dec_mod, EmitTarget::Wgsl).is_err(), "WGSL must reject Decimal");
 
-    let js_dec_mod = parse_module(
+    let js_dec_mod = check_sal(
         "record PriceTag\n  tag: UInt8\n  amount: Decimal\n  ratio: Float32\nend\n\
          function addTax(p: PriceTag) returns Decimal\n  effects none\ndo\n  return p.amount + 0.25\nend\n",
-    )
-    .expect("parse js decimal module");
-    check_module(&js_dec_mod).expect("check js decimal module");
+    );
     assert!(emit_module(&js_dec_mod, EmitTarget::Js).expect("emit JS dec").contains("salDecAdd"));
 
     let full_src = r#"
@@ -278,8 +236,7 @@ record Frame
   ratio: Float32
 end
 "#;
-    let full_mod = parse_module(full_src).expect("parse emitter fixture");
-    check_module(&full_mod).expect("check emitter fixture");
+    let full_mod = check_sal(full_src);
     let rs_full = emit_module(&full_mod, EmitTarget::Rust).expect("emit Rust full frame");
     assert!(rs_full.contains("pub amount: SalDecimal"), "Rust:\n{rs_full}");
     assert!(rs_full.contains("pub raw: Vec<u8>"), "Rust:\n{rs_full}");

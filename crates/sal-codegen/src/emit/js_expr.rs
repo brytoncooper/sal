@@ -1,8 +1,9 @@
-use super::super::{EmitContext, EmitError, check_call_aliasing, unsupported};
+use super::super::{
+    EmitContext, EmitError, check_call_aliasing, const_int_literal, resolve_ctor_field, unsupported,
+};
 use super::js_runtime::{
     JsNumKind, TARGET, classify_js_num, emit_decimal_int, emit_decimal_lit, int_bounds_args,
-    int_width_of, is_composite_ty, is_decimal_ty, is_float32_ty, is_fresh_ctor, is_numeric_ty,
-    resolve_expr_type, validate_js_type,
+    is_composite_ty, is_fresh_ctor, resolve_expr_type, validate_js_type,
 };
 use sal_core::ast::{BinOp, CallArg, Expr, Field, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
@@ -20,11 +21,8 @@ fn emit_ctor_fields(
         parts.push(format!("tag: {t:?}"));
     }
     for (idx, a) in args.iter().enumerate() {
-        let field = match &a.name {
-            Some(n) => fields.iter().find(|f| f.name == *n),
-            None => fields.get(idx),
-        }
-        .ok_or_else(|| unsupported(TARGET, format!("constructor field at index {idx}")))?;
+        let field = resolve_ctor_field(a, idx, fields)
+            .ok_or_else(|| unsupported(TARGET, format!("constructor field at index {idx}")))?;
         let mut val = emit_js_expr(&a.expr, Some(&field.ty), ctx, locals)?;
         if is_composite_ty(&field.ty, ctx) && !is_fresh_ctor(&a.expr, ctx) {
             val = format!("salClone({val})");
@@ -69,7 +67,7 @@ fn emit_js_cast(
 ) -> Result<String, EmitError> {
     validate_js_type(ty, ctx)?;
     let dst_base = ctx.resolve_base(ty);
-    if is_decimal_ty(dst_base, ctx) {
+    if ctx.is_decimal(dst_base) {
         match expr {
             Expr::FloatLit(_, raw, _) => return emit_decimal_lit(raw, false),
             Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => {
@@ -80,24 +78,17 @@ fn emit_js_cast(
             _ => {}
         }
     }
-    if let Some(dw) = int_width_of(dst_base, ctx) {
-        let lit = match expr {
-            Expr::IntLit(n, _) => Some(*n),
-            Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => match inner.as_ref() {
-                Expr::IntLit(n, _) => n.checked_neg(),
-                _ => None,
-            },
-            _ => None,
+    if let Some(dw) = ctx.int_width(dst_base)
+        && let Some(n) = const_int_literal(expr)
+    {
+        return if dw.in_range(n) {
+            Ok(format!("{n}n"))
+        } else {
+            Ok(format!("salCastInt({n}n, {})", int_bounds_args(dw)))
         };
-        if let Some(n) = lit {
-            return if dw.in_range(n) {
-                Ok(format!("{n}n"))
-            } else {
-                Ok(format!("salCastInt({n}n, {})", int_bounds_args(dw)))
-            };
-        }
     }
-    let src_ty = resolve_expr_type(expr, None, ctx, locals)
+    let src_ty = ctx
+        .infer_expr_type(expr, locals)
         .ok_or_else(|| unsupported(TARGET, format!("cast to `{ty}`")))?;
     let src_base = ctx.resolve_base(&src_ty);
     if src_base == dst_base {
@@ -154,20 +145,11 @@ fn emit_js_binary(
         let r = emit_js_expr(rhs, Some(&bool_ty), ctx, locals)?;
         return Ok(format!("({l} {} {r})", if op == BinOp::And { "&&" } else { "||" }));
     }
-    let op_ty = if !lhs.is_untyped_numeric() {
-        resolve_expr_type(lhs, expected, ctx, locals)
-    } else if !rhs.is_untyped_numeric() {
-        resolve_expr_type(rhs, expected, ctx, locals)
-    } else {
-        expected
-            .filter(|t| is_numeric_ty(t, ctx))
-            .cloned()
-            .or_else(|| resolve_expr_type(lhs, expected, ctx, locals))
-    };
+    let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, locals);
     let l = emit_js_expr(lhs, op_ty.as_ref(), ctx, locals)?;
     let r = emit_js_expr(rhs, op_ty.as_ref(), ctx, locals)?;
     if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) {
-        if let Some(w) = op_ty.as_ref().and_then(|t| int_width_of(t, ctx)) {
+        if let Some(w) = op_ty.as_ref().and_then(|t| ctx.int_width(t)) {
             let helper = match op {
                 BinOp::Add => "salAdd",
                 BinOp::Sub => "salSub",
@@ -178,7 +160,7 @@ fn emit_js_binary(
             };
             return Ok(format!("{helper}({l}, {r}, {})", int_bounds_args(w)));
         }
-        if op_ty.as_ref().is_some_and(|t| is_decimal_ty(t, ctx)) {
+        if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
             let helper = match op {
                 BinOp::Add => "salDecAdd",
                 BinOp::Sub => "salDecSub",
@@ -187,12 +169,12 @@ fn emit_js_binary(
             };
             return Ok(format!("{helper}({l}, {r})"));
         }
-        if op_ty.as_ref().is_some_and(|t| is_float32_ty(t, ctx)) {
+        if op_ty.as_ref().is_some_and(|t| ctx.is_float32(t)) {
             return Ok(format!("Math.fround(({l}) {op} ({r}))"));
         }
         return Ok(format!("(({l}) {op} ({r}))"));
     }
-    if op_ty.as_ref().is_some_and(|t| is_decimal_ty(t, ctx)) {
+    if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
         let cmp = match op {
             BinOp::Eq => "=== 0",
             BinOp::Ne => "!== 0",
@@ -235,7 +217,7 @@ fn emit_js_neg(
         let neg = n
             .checked_neg()
             .ok_or_else(|| unsupported(TARGET, format!("integer literal `-{n}` overflow")))?;
-        if expected.is_some_and(|t| is_decimal_ty(t, ctx)) {
+        if expected.is_some_and(|t| ctx.is_decimal(t)) {
             return emit_decimal_int(neg);
         }
         if !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&neg) {
@@ -244,13 +226,13 @@ fn emit_js_neg(
         return Ok(format!("{neg}n"));
     }
     if let Expr::FloatLit(v, raw, _) = inner {
-        if expected.is_some_and(|t| is_decimal_ty(t, ctx)) {
+        if expected.is_some_and(|t| ctx.is_decimal(t)) {
             return emit_decimal_lit(raw, true);
         }
         if !v.is_finite() {
             return Err(unsupported(TARGET, "non-finite float literal"));
         }
-        return Ok(if expected.is_some_and(|t| is_float32_ty(t, ctx)) {
+        return Ok(if expected.is_some_and(|t| ctx.is_float32(t)) {
             format!("Math.fround(-({raw}))")
         } else {
             format!("-({raw})")
@@ -258,13 +240,13 @@ fn emit_js_neg(
     }
     let ty = resolve_expr_type(inner, expected, ctx, locals);
     let val = emit_js_expr(inner, ty.as_ref(), ctx, locals)?;
-    if let Some(w) = ty.as_ref().and_then(|t| int_width_of(t, ctx)) {
+    if let Some(w) = ty.as_ref().and_then(|t| ctx.int_width(t)) {
         return Ok(format!("salNeg({val}, {})", int_bounds_args(w)));
     }
-    if ty.as_ref().is_some_and(|t| is_decimal_ty(t, ctx)) {
+    if ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
         return Ok(format!("salDecNeg({val})"));
     }
-    if ty.as_ref().is_some_and(|t| is_float32_ty(t, ctx)) {
+    if ty.as_ref().is_some_and(|t| ctx.is_float32(t)) {
         return Ok(format!("Math.fround(-({val}))"));
     }
     Ok(format!("-({val})"))
@@ -278,7 +260,7 @@ pub fn emit_js_expr(
 ) -> Result<String, EmitError> {
     match expr {
         Expr::IntLit(n, _) => {
-            if expected.is_some_and(|t| is_decimal_ty(t, ctx)) {
+            if expected.is_some_and(|t| ctx.is_decimal(t)) {
                 return emit_decimal_int(*n);
             }
             if !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(n) {
@@ -287,13 +269,13 @@ pub fn emit_js_expr(
             Ok(format!("{n}n"))
         }
         Expr::FloatLit(v, raw, _) => {
-            if expected.is_some_and(|t| is_decimal_ty(t, ctx)) {
+            if expected.is_some_and(|t| ctx.is_decimal(t)) {
                 return emit_decimal_lit(raw, false);
             }
             if !v.is_finite() {
                 return Err(unsupported(TARGET, "non-finite float literal"));
             }
-            Ok(if expected.is_some_and(|t| is_float32_ty(t, ctx)) {
+            Ok(if expected.is_some_and(|t| ctx.is_float32(t)) {
                 format!("Math.fround({raw})")
             } else {
                 raw.clone()

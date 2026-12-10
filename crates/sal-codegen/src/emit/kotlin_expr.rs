@@ -1,6 +1,6 @@
 use super::kotlin_call::{emit_kt_call, emit_kt_cast};
 use super::{TARGET, kt_type};
-use crate::emit::{EmitContext, EmitError, unsupported};
+use crate::emit::{EmitContext, EmitError, escape_quoted_str, format_f32_lit, unsupported};
 use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
@@ -32,81 +32,18 @@ pub fn kt_to_method(w: IntWidth) -> &'static str {
     }
 }
 
-pub fn kt_is_decimal(ty: &TypeExpr, ctx: &EmitContext) -> bool {
-    matches!(ctx.resolve_base(ty), TypeExpr::Named(n) if n == "Decimal")
-}
-
-pub fn resolve_kt_expr_ty(
-    expr: &Expr,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Option<TypeExpr> {
-    match expr {
-        Expr::Call { callee, args, .. } => match callee.as_str() {
-            "decimalFromInt" | "decimalFromScaled" | "decimalAdd" | "decimalSub" | "decimalMul" => {
-                Some(TypeExpr::named("Decimal"))
-            }
-            "decimalEquals" | "decimalLessThan" | "stringEquals" => Some(TypeExpr::named("Bool")),
-            "decimalMantissa" | "decimalScale" | "stringLength" | "bytesLength" => {
-                Some(TypeExpr::named("Int"))
-            }
-            "stringConcat" => Some(TypeExpr::named("String")),
-            "bytesGet" => Some(TypeExpr::named("UInt8")),
-            "arrayGet" if args.len() == 2 => {
-                let arr_ty = resolve_kt_expr_ty(&args[0].expr, ctx, locals)?;
-                match ctx.resolve_base(&arr_ty) {
-                    TypeExpr::Array { elem, .. } => Some((**elem).clone()),
-                    _ => None,
-                }
-            }
-            _ => ctx.infer_call_type(callee, args, locals),
-        },
-        Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => resolve_kt_expr_ty(inner, ctx, locals),
-        Expr::Binary { op, lhs, rhs, .. } => match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                if lhs.is_untyped_numeric() && !rhs.is_untyped_numeric() {
-                    resolve_kt_expr_ty(rhs, ctx, locals)
-                } else {
-                    resolve_kt_expr_ty(lhs, ctx, locals)
-                }
-            }
-            _ => Some(TypeExpr::named("Bool")),
-        },
-        Expr::FieldAccess { base, field, .. } => {
-            let bty = resolve_kt_expr_ty(base, ctx, locals)?;
-            let TypeExpr::Named(rname) = ctx.resolve_base(&bty) else {
-                return None;
-            };
-            ctx.records
-                .get(rname)?
-                .fields
-                .iter()
-                .find(|f| f.name == *field)
-                .map(|f| f.ty.clone())
-        }
-        _ => ctx.infer_expr_type(expr, locals),
-    }
-}
-
 pub fn emit_kt_str_lit(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '$' => out.push_str("\\$"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
+    escape_quoted_str(s, |out, c| match c {
+        '$' => {
+            out.push_str("\\$");
+            true
         }
-    }
-    out.push('"');
-    out
+        c if c.is_control() => {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+            true
+        }
+        _ => false,
+    })
 }
 
 pub fn format_kt_int(w: IntWidth, n: i128) -> String {
@@ -172,12 +109,11 @@ pub fn emit_kt_float_lit(
         return Err(unsupported(TARGET, "non-finite float literal"));
     }
     let lit = if neg { format!("-{raw}") } else { raw.to_string() };
-    if let Some(exp) = expected {
-        match ctx.resolve_base(exp) {
-            TypeExpr::Named(n) if n == "Decimal" => return Ok(format!("salDecLit(\"{lit}\")")),
-            TypeExpr::Named(n) if n == "Float32" => return Ok(format!("{lit}f")),
-            _ => {}
-        }
+    if expected.is_some_and(|e| ctx.is_decimal(e)) {
+        return Ok(format!("salDecLit(\"{lit}\")"));
+    }
+    if expected.is_some_and(|e| ctx.is_float32(e)) {
+        return Ok(format_f32_lit(&lit, "f"));
     }
     Ok(lit)
 }
@@ -197,55 +133,34 @@ pub fn emit_kt_binary(
         return Ok(format!("(({l}) {tok} ({r}))"));
     }
     let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
-    let exp_num = expected.filter(|t| {
-        matches!(
-            ctx.resolve_base(t),
-            TypeExpr::Named(n)
-                if IntWidth::from_type_name(n).is_some()
-                    || matches!(n.as_str(), "Float" | "Float32" | "Float64" | "Decimal")
-        )
-    });
-    let op_ty = if is_arith && exp_num.is_some() {
-        exp_num.cloned()
-    } else if lhs.is_untyped_numeric() && !rhs.is_untyped_numeric() {
-        resolve_kt_expr_ty(rhs, ctx, locals)
-    } else {
-        resolve_kt_expr_ty(lhs, ctx, locals).or_else(|| resolve_kt_expr_ty(rhs, ctx, locals))
-    };
+    let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, locals);
     let l = emit_kt_expr(lhs, op_ty.as_ref(), ctx, locals)?;
     let r = emit_kt_expr(rhs, op_ty.as_ref(), ctx, locals)?;
-    if let Some(t) = op_ty.as_ref() {
-        match ctx.resolve_base(t) {
-            TypeExpr::Named(n) if n == "Decimal" => {
-                return match op {
-                    BinOp::Add => Ok(format!("salDecAdd({l}, {r})")),
-                    BinOp::Sub => Ok(format!("salDecSub({l}, {r})")),
-                    BinOp::Mul => Ok(format!("salDecMul({l}, {r})")),
-                    BinOp::Div | BinOp::Rem => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
-                    BinOp::Eq => Ok(format!("(({l}).compareTo({r}) == 0)")),
-                    BinOp::Ne => Ok(format!("(({l}).compareTo({r}) != 0)")),
-                    BinOp::Lt => Ok(format!("(({l}).compareTo({r}) < 0)")),
-                    BinOp::Le => Ok(format!("(({l}).compareTo({r}) <= 0)")),
-                    BinOp::Gt => Ok(format!("(({l}).compareTo({r}) > 0)")),
-                    BinOp::Ge => Ok(format!("(({l}).compareTo({r}) >= 0)")),
-                    BinOp::And | BinOp::Or => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
-                };
-            }
-            TypeExpr::Named(n) if is_arith => {
-                if let Some(w) = IntWidth::from_type_name(n) {
-                    let fn_op = match op {
-                        BinOp::Add => "Add",
-                        BinOp::Sub => "Sub",
-                        BinOp::Mul => "Mul",
-                        BinOp::Div => "Div",
-                        BinOp::Rem => "Rem",
-                        _ => "",
-                    };
-                    return Ok(format!("sal{fn_op}{}({l}, {r})", kt_int_tag(w)));
-                }
-            }
-            _ => {}
-        }
+    if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
+        return match op {
+            BinOp::Add => Ok(format!("salDecAdd({l}, {r})")),
+            BinOp::Sub => Ok(format!("salDecSub({l}, {r})")),
+            BinOp::Mul => Ok(format!("salDecMul({l}, {r})")),
+            BinOp::Div | BinOp::Rem => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
+            BinOp::Eq => Ok(format!("(({l}).compareTo({r}) == 0)")),
+            BinOp::Ne => Ok(format!("(({l}).compareTo({r}) != 0)")),
+            BinOp::Lt => Ok(format!("(({l}).compareTo({r}) < 0)")),
+            BinOp::Le => Ok(format!("(({l}).compareTo({r}) <= 0)")),
+            BinOp::Gt => Ok(format!("(({l}).compareTo({r}) > 0)")),
+            BinOp::Ge => Ok(format!("(({l}).compareTo({r}) >= 0)")),
+            BinOp::And | BinOp::Or => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
+        };
+    }
+    if is_arith && let Some(w) = op_ty.as_ref().and_then(|t| ctx.int_width(t)) {
+        let fn_op = match op {
+            BinOp::Add => "Add",
+            BinOp::Sub => "Sub",
+            BinOp::Mul => "Mul",
+            BinOp::Div => "Div",
+            BinOp::Rem => "Rem",
+            _ => "",
+        };
+        return Ok(format!("sal{fn_op}{}({l}, {r})", kt_int_tag(w)));
     }
     let tok = match op {
         BinOp::Add => "+",
@@ -308,19 +223,15 @@ pub fn emit_kt_expr(
                 if let Expr::FloatLit(v, raw, _) = expr.as_ref() {
                     return emit_kt_float_lit(*v, raw, true, expected, ctx);
                 }
-                let inner_ty = resolve_kt_expr_ty(expr, ctx, locals).or_else(|| expected.cloned());
+                let inner_ty = ctx.infer_expr_type(expr, locals).or_else(|| expected.cloned());
                 let inner = emit_kt_expr(expr, inner_ty.as_ref(), ctx, locals)?;
-                if let Some(t) = inner_ty.as_ref()
-                    && let TypeExpr::Named(n) = ctx.resolve_base(t)
+                if inner_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
+                    return Ok(format!("salDecNeg({inner})"));
+                }
+                if let Some(w) = inner_ty.as_ref().and_then(|t| ctx.int_width(t))
+                    && w.is_signed()
                 {
-                    if n == "Decimal" {
-                        return Ok(format!("salDecNeg({inner})"));
-                    }
-                    if let Some(w) = IntWidth::from_type_name(n)
-                        && w.is_signed()
-                    {
-                        return Ok(format!("salNeg{}({inner})", kt_int_tag(w)));
-                    }
+                    return Ok(format!("salNeg{}({inner})", kt_int_tag(w)));
                 }
                 Ok(format!("-({inner})"))
             }

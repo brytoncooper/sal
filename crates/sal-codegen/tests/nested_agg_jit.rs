@@ -1,14 +1,12 @@
-use sal_codegen::runtime::{reset_runtime_state, sal_rt_live_allocations};
-use sal_codegen::{JitError, compile_module_native};
-use sal_core::{check_module, parse_module};
-use std::sync::{Mutex, PoisonError};
+mod common;
 
-static NESTED_RT_LOCK: Mutex<()> = Mutex::new(());
+use common::{check_sal, lock_and_reset};
+use sal_codegen::runtime::sal_rt_live_allocations;
+use sal_codegen::{JitError, compile_module_native};
+use sal_core::parse_module;
 
 fn compile_checked(src: &str) -> sal_codegen::CompiledModule {
-    let module = parse_module(src).expect("parse SAL module");
-    check_module(&module).expect("typecheck SAL module");
-    compile_module_native(&module).expect("JIT compile SAL module")
+    compile_module_native(&check_sal(src)).expect("JIT compile SAL module")
 }
 
 #[test]
@@ -328,8 +326,7 @@ end
 
 #[test]
 fn nested_decimal_records_and_choices_zero_leaks() {
-    let _guard = NESTED_RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
+    let _guard = lock_and_reset();
     let jit = compile_checked(NESTED_DEC_SAL);
     // e1=14.5, e2=4.5, e0=1.0, replaced e1=24.5, op(base=4 => 4.5+0.5=5.0, fee=0.5, bonus=3.0 => 8.5)
     // total = 53.0 => * 10 = 530
@@ -362,8 +359,7 @@ fn cyclic_aggregate_layouts_rejected_cleanly() {
 
 #[test]
 fn scalar_edit_params_and_fields_mutate_caller_in_jit() {
-    let _guard = NESTED_RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
+    let _guard = lock_and_reset();
     let src = concat!(
         "unit Cents: Int\nrecord A\n  v: Int\nend\nrecord B\n  a: A\nend\nrecord C\n  b: B\nend\nrecord DecBox\n  amt: Decimal\nend\nrecord Point\n  x: Int\n  y: Int\nend\nchoice Shape\n  Dot\n  Rect(w: Int, h: Int)\nend\nrecord Canvas\n  origin: Point\n  active: Shape\nend\n",
         "function inc(edit x: Int) returns Unit do x = x + 1 end\nfunction inner(edit x: Int) returns Unit do x = x + 3 end\nfunction outer(edit x: Int) returns Unit do inner(edit x) end\nfunction swap(edit a: Int, edit b: Int) returns Unit do\n  let t = a\n  a = b\n  b = t\nend\nfunction bumpU8(edit b: UInt8) returns Unit do b = b + (5 as UInt8) end\nfunction scaleF64(edit f: Float64) returns Unit do f = f * 2.5 end\nfunction flipBool(edit flag: Bool) returns Unit do flag = not flag end\nfunction addCents(edit c: Cents, d: Cents) returns Unit do c = c + d end\nfunction addTax(edit d: Decimal) returns Unit do d = d * (1.1 as Decimal) end\nfunction fwdTax(edit d: Decimal) returns Unit do addTax(edit d) end\n",

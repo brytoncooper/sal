@@ -1,16 +1,14 @@
 mod backend_hardening_helpers;
+mod common;
 
 use backend_hardening_helpers::cluster2::{CLUSTER2_C_MAIN, CLUSTER2_SAL, DECIMAL_CLEANUP_SAL};
 use backend_hardening_helpers::{
     CLUSTER1_C_MAIN, CLUSTER1_SAL, CLUSTER3_C_MAIN, CLUSTER3_SAL, CLUSTER4_SAL,
-    build_aot_harness, check_sal, exec_wasm_js, run_aot_case,
 };
-use sal_codegen::runtime::{reset_runtime_state, sal_rt_live_allocations};
+use common::{check_sal, compile_and_link_aot, lock_and_reset, run_aot_case, run_node_wasm};
+use sal_codegen::runtime::sal_rt_live_allocations;
 use sal_codegen::wasm::run_wasm_with_runtime;
 use sal_codegen::{JitError, WasmError, compile_module_native, compile_module_wasm};
-use std::sync::{Mutex, PoisonError};
-
-static HARDENING_RT_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn cluster1_checked_int_arith_and_narrowing_jit_and_wasm() {
@@ -55,7 +53,7 @@ fn cluster1_checked_int_arith_and_narrowing_jit_and_wasm() {
     assert_eq!(jit.call_i64("castU8ToU16", &[255]).expect("u8->u16"), 255);
 
     let wasm = compile_module_wasm(&module).expect("WASM compile cluster1");
-    exec_wasm_js(
+    run_node_wasm(
         &wasm.bytes,
         "const MIN64 = -(1n << 63n), MAX64 = (1n << 63n) - 1n, MAXU64 = (1n << 64n) - 1n;\n\
          for (const [k, fn] of [\n\
@@ -87,7 +85,7 @@ fn cluster1_checked_int_arith_and_narrowing_jit_and_wasm() {
 #[test]
 fn cluster1_checked_int_arith_and_narrowing_aot() {
     let module = check_sal(CLUSTER1_SAL);
-    let (_dir, exe) = build_aot_harness(&module, CLUSTER1_C_MAIN, "c1");
+    let (_dir, exe) = compile_and_link_aot(&module, CLUSTER1_C_MAIN, "c1", None);
     assert!(run_aot_case(&exe, "0").status.success(), "AOT valid boundary cases failed");
     for case_id in 1..=23 {
         let out = run_aot_case(&exe, &case_id.to_string());
@@ -97,8 +95,7 @@ fn cluster1_checked_int_arith_and_narrowing_aot() {
 
 #[test]
 fn cluster2_decimal_jit_exactness_and_wasm_aot_fail_closed() {
-    let _guard = HARDENING_RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
+    let _guard = lock_and_reset();
     let module = check_sal(CLUSTER2_SAL);
     let jit = compile_module_native(&module).expect("JIT compile cluster2");
     let big_u64 = (1u64 << 63) + 5;
@@ -153,7 +150,7 @@ fn cluster2_decimal_jit_exactness_and_wasm_aot_fail_closed() {
     assert_eq!(sal_rt_live_allocations(), 0, "cluster2 WASM post-trap leaked handles");
 
     // AOT exact Decimal128 parity (JIT == WASM == AOT) + trap parity + zero leaks in binary.
-    let (_dir, exe) = build_aot_harness(&module, CLUSTER2_C_MAIN, "c2");
+    let (_dir, exe) = compile_and_link_aot(&module, CLUSTER2_C_MAIN, "c2", None);
     let ok = run_aot_case(&exe, "0");
     assert!(
         ok.status.success(),
@@ -192,7 +189,7 @@ fn cluster3_float_casts_and_contextual_record_field_widths() {
     }
 
     let wasm = compile_module_wasm(&module).expect("WASM cluster3");
-    exec_wasm_js(
+    run_node_wasm(
         &wasm.bytes,
         "if (e.litF64ToInt() !== 1n || e.litNegF64ToInt() !== -1n) throw new Error('f64 lit');\n\
          if (Math.abs(e.litIntToF32() - 1.0) > 1e-6 || e.litIntToF32Math() !== 3n) throw new Error('f32 lit');\n\
@@ -208,7 +205,7 @@ fn cluster3_float_casts_and_contextual_record_field_widths() {
          ]) mustTrap(k, fn);",
     );
 
-    let (_dir, exe) = build_aot_harness(&module, CLUSTER3_C_MAIN, "c3");
+    let (_dir, exe) = compile_and_link_aot(&module, CLUSTER3_C_MAIN, "c3", None);
     assert!(run_aot_case(&exe, "0").status.success(), "AOT cluster3 valid cases failed");
     for case_id in 1..=10 {
         assert!(!run_aot_case(&exe, &case_id.to_string()).status.success(), "AOT cluster3 case {case_id} must trap");
@@ -235,7 +232,7 @@ int main(void) {
     return 0;
 }
 "#;
-    let (_dir, exe) = build_aot_harness(&module, c_main, "c4");
+    let (_dir, exe) = compile_and_link_aot(&module, c_main, "c4", None);
     assert!(run_aot_case(&exe, "0").status.success(), "AOT cluster4 failed");
 }
 
@@ -303,7 +300,7 @@ end
     assert_eq!(jit.call_i64("multiStmtMatch", &[2, 5, 0]).expect("jit match 2"), 15);
 
     let wasm = compile_module_wasm(&wasm_mod).expect("WASM cluster5");
-    exec_wasm_js(
+    run_node_wasm(
         &wasm.bytes,
         "if (e.runUnitAndSelfAlias() !== 1249n) throw new Error('unit/alias=' + e.runUnitAndSelfAlias());\n\
          if (e.multiStmtMatch(1n, 200n, 1n) !== 117n) throw new Error('match1');\n\
@@ -328,8 +325,7 @@ end
 
 #[test]
 fn jit_decimal_frame_cleanup_zero_leaks() {
-    let _guard = HARDENING_RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
+    let _guard = lock_and_reset();
     let jit = compile_module_native(&check_sal(DECIMAL_CLEANUP_SAL)).expect("JIT compile decimal cleanup");
     for _ in 0..5 {
         assert_eq!(jit.call_i64("sumCheck", &[]).expect("sumCheck"), 1);

@@ -1,6 +1,9 @@
+mod common;
+
 #[path = "diff_gen/numeric.rs"]
 mod numeric_gen;
 
+use common::{check_sal, encode_hex, lock_and_reset, run_node_stdin};
 use numeric_gen::{generate_decimal_program, generate_width_program};
 use sal_codegen::runtime::reset_runtime_state;
 use sal_codegen::{EmitTarget, compile_module_native, compile_module_wasm, emit_module};
@@ -8,21 +11,12 @@ use sal_core::numeric::IntWidth;
 use sal_core::{check_module, parse_module};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError};
-
-static RT_LOCK: Mutex<()> = Mutex::new(());
 
 fn exec_wasm_i64_batch(entries: &[(&str, &[u8])]) -> BTreeMap<String, i64> {
     let mut payload = String::new();
     for (name, wasm_bytes) in entries {
         assert!(wasm_bytes.starts_with(b"\0asm\x01\0\0\0"), "{name}: bad WASM header");
-        let _ = write!(payload, "{name}\t");
-        for byte in *wasm_bytes {
-            let _ = write!(payload, "{byte:02x}");
-        }
-        payload.push('\n');
+        let _ = writeln!(payload, "{name}\t{}", encode_hex(wasm_bytes));
     }
     let script = "\
 const fs = require('fs');\n\
@@ -36,25 +30,9 @@ const rows = fs.readFileSync(0, 'utf8').trim().split('\\n').filter(Boolean);\n\
   }\n\
 })().catch((e) => { console.error(e); process.exit(1); });\n";
 
-    let mut child = Command::new("node")
-        .args(["-e", script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn node for WASM numeric conformance batch");
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(payload.as_bytes()).expect("write WASM numeric batch");
-    }
-    let out = child.wait_with_output().expect("wait node numeric batch");
-    assert!(
-        out.status.success(),
-        "node WASM numeric batch failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
+    let stdout = run_node_stdin(script, &payload, "node WASM numeric batch");
     let mut map = BTreeMap::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in stdout.lines() {
         if let Some((name, val)) = line.split_once('\t') {
             let parsed = val.parse::<i64>().unwrap_or_else(|e| panic!("{name}: parse `{val}`: {e}"));
             map.insert(name.to_string(), parsed);
@@ -92,10 +70,7 @@ fn seeded_exact_width_differential_60_programs_jit_eq_wasm_eq_ref() {
 
     let mut wasm_blobs: Vec<(String, Vec<u8>)> = Vec::with_capacity(programs.len() + 1);
     for prog in &programs {
-        let module = parse_module(&prog.source)
-            .unwrap_or_else(|e| panic!("{}: parse: {e}\n{}", prog.name, prog.source));
-        check_module(&module)
-            .unwrap_or_else(|e| panic!("{}: check: {e}\n{}", prog.name, prog.source));
+        let module = check_sal(&prog.source);
 
         let jit = compile_module_native(&module)
             .unwrap_or_else(|e| panic!("{}: jit compile: {e}", prog.name));
@@ -125,8 +100,7 @@ do
   return scaled as Int
 end
 "#;
-    let float_mod = parse_module(float_src).expect("parse float module");
-    check_module(&float_mod).expect("check float module");
+    let float_mod = check_sal(float_src);
     let float_ref: i64 = 31;
     let float_jit = compile_module_native(&float_mod).expect("jit float module");
     assert_eq!(float_jit.call_i64("entry", &[]).expect("float jit"), float_ref);
@@ -153,15 +127,12 @@ end
 
 #[test]
 fn seeded_decimal128_differential_60_programs_jit_eq_ref() {
-    let _guard = RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_and_reset();
     let programs: Vec<_> = (0..60).map(generate_decimal_program).collect();
 
     for prog in &programs {
         reset_runtime_state();
-        let module = parse_module(&prog.source)
-            .unwrap_or_else(|e| panic!("{}: parse: {e}\n{}", prog.name, prog.source));
-        check_module(&module)
-            .unwrap_or_else(|e| panic!("{}: check: {e}\n{}", prog.name, prog.source));
+        let module = check_sal(&prog.source);
         let jit = compile_module_native(&module)
             .unwrap_or_else(|e| panic!("{}: jit compile: {e}", prog.name));
 
@@ -207,8 +178,7 @@ fn numeric_negative_rejection_matrix() {
 
 #[test]
 fn bytes_and_array_conformance() {
-    let _guard = RT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
+    let _guard = lock_and_reset();
 
     let bytes_src = r#"
 function bytesRoundtrip() returns Int
@@ -231,8 +201,7 @@ do
   return -1
 end
 "#;
-    let bytes_mod = parse_module(bytes_src).expect("parse bytes conformance");
-    check_module(&bytes_mod).expect("check bytes conformance");
+    let bytes_mod = check_sal(bytes_src);
     let bytes_jit = compile_module_native(&bytes_mod).expect("jit bytes conformance");
     assert_eq!(bytes_jit.call_i64("bytesRoundtrip", &[]).expect("bytes run"), 582);
 
@@ -250,8 +219,7 @@ do
   return len == 16 and head >= 0
 end
 "#;
-    let arr_check_mod = parse_module(pure_arr_check_src).expect("parse pure array check");
-    check_module(&arr_check_mod).expect("pure Array<UInt8, 16> must check with effects none");
+    let arr_check_mod = check_sal(pure_arr_check_src);
     assert!(emit_module(&arr_check_mod, EmitTarget::C).expect("emit C").contains("uint8_t payload[16];"));
     assert!(emit_module(&arr_check_mod, EmitTarget::Rust).expect("emit Rust").contains("[u8; 16]"));
 
@@ -264,8 +232,7 @@ do
   return (tag as Int) + 16
 end
 "#;
-    let arr_jit_mod = parse_module(pure_arr_jit_src).expect("parse pure array jit");
-    check_module(&arr_jit_mod).expect("check pure array jit");
+    let arr_jit_mod = check_sal(pure_arr_jit_src);
     let arr_jit = compile_module_native(&arr_jit_mod).expect("compile pure array jit");
     assert!(arr_jit.function_names().contains(&"pureArrayTag"));
 

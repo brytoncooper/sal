@@ -1,3 +1,5 @@
+mod common;
+
 use cranelift_codegen::ir::{AbiParam, InstBuilder, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -18,17 +20,6 @@ use sal_codegen::runtime::{
 };
 use sal_core::numeric::{ArithError, Decimal128};
 use std::collections::BTreeSet;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
-static RUNTIME_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_and_reset() -> MutexGuard<'static, ()> {
-    let guard = RUNTIME_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    reset_runtime_state();
-    guard
-}
 
 fn alloc_str(s: &str) -> i64 {
     let bytes = s.as_bytes();
@@ -44,7 +35,7 @@ fn alloc_dec_str(s: &str) -> i64 {
 
 #[test]
 fn string_ops_and_bounds_safety() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
 
     let h1 = alloc_str("hello");
     let h2 = alloc_str(" world");
@@ -84,7 +75,7 @@ fn string_ops_and_bounds_safety() {
 
 #[test]
 fn list_ops_and_bounds_safety() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
 
     let list = sal_rt_list_new();
     let other = sal_rt_list_new();
@@ -112,7 +103,7 @@ fn list_ops_and_bounds_safety() {
 
 #[test]
 fn pool_arena_ops_and_bounds_safety() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
 
     let pool = sal_rt_pool_new();
     assert_eq!(sal_rt_pool_len(pool), 0);
@@ -141,7 +132,7 @@ fn pool_arena_ops_and_bounds_safety() {
 
 #[test]
 fn map_ops_determinism_and_safety() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
 
     let map = sal_rt_map_new();
     assert_eq!(sal_rt_map_len(map), 0);
@@ -168,7 +159,7 @@ fn map_ops_determinism_and_safety() {
 
 #[test]
 fn io_shims_and_reset_isolation() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
 
     let msg = alloc_str("sal-rt-ok");
     // SAFETY: Slice is valid for 2 readable bytes (tests lossy UTF-8 handling).
@@ -219,7 +210,7 @@ fn runtime_symbols_are_complete_and_unique() {
 
 #[test]
 fn decimal_u64_sticky_error_and_parse_trailing_zeros() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
 
     assert_eq!(
         Decimal128::parse_str("1.00000000000000000000000000000"),
@@ -277,7 +268,7 @@ fn decimal_u64_sticky_error_and_parse_trailing_zeros() {
 
 #[test]
 fn pool_dec_bytes_drop_and_utf8_str_slice() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
 
     let pool = sal_rt_pool_new();
     let dec = sal_rt_dec_from_int(7);
@@ -307,7 +298,7 @@ fn pool_dec_bytes_drop_and_utf8_str_slice() {
 
 #[test]
 fn cranelift_jit_executes_registered_runtime_symbols() -> Result<(), Box<dyn std::error::Error>> {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
 
     let mut flags = settings::builder();
     flags.set("opt_level", "speed")?;
@@ -374,7 +365,7 @@ fn cranelift_jit_executes_registered_runtime_symbols() -> Result<(), Box<dyn std
 
 #[test]
 fn decimal_frame_release_is_thread_isolated() {
-    let _guard = lock_and_reset();
+    let _guard = common::lock_and_reset();
     let b1 = std::sync::Arc::new(std::sync::Barrier::new(2));
     let b2 = std::sync::Arc::new(std::sync::Barrier::new(2));
     let (tb1, tb2) = (std::sync::Arc::clone(&b1), std::sync::Arc::clone(&b2));

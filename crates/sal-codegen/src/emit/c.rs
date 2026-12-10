@@ -7,12 +7,9 @@ mod c_ops;
 #[path = "c_runtime.rs"]
 mod c_runtime;
 
-use super::{EmitContext, EmitError, check_not_must, unsupported};
-use c_expr::{
-    CFnState, TARGET, c_choice_has_payload, c_decl, c_infer_type, c_int_width_of, c_type,
-    emit_c_expr,
-};
 use super::order::types_in_dependency_order;
+use super::{EmitContext, EmitError, check_not_must, choice_has_payload, unsupported};
+use c_expr::{CFnState, TARGET, c_decl, c_type, emit_c_expr};
 use c_ops::c_int_lit_typed;
 use c_runtime::{CUses, emit_c_preamble};
 use sal_core::ast::{
@@ -58,7 +55,6 @@ fn emit_c_match_arm(
     let saved_locals = st.locals.clone();
     let saved_r = st.record_ptrs.clone();
     let saved_s = st.scalar_ptrs.clone();
-    let scr_base = ctx.resolve_base(scr_ty);
     let mut is_wildcard = false;
 
     match &arm.pattern {
@@ -70,23 +66,13 @@ fn emit_c_match_arm(
             let _ = writeln!(out, "{pad}case {}: {{", i32::from(*b));
         }
         Pattern::Int(n) => {
-            let lit = c_int_lit_typed(*n, c_int_width_of(Some(scr_ty), ctx))?;
+            let lit = c_int_lit_typed(*n, ctx.int_width(scr_ty))?;
             let _ = writeln!(out, "{pad}case {lit}: {{");
         }
         Pattern::Variant { name, bindings } => {
-            let TypeExpr::Named(cname) = scr_base else {
-                return Err(unsupported(TARGET, format!("variant pattern `{name}` on non-choice")));
-            };
-            let ch = ctx
-                .choices
-                .get(cname)
-                .ok_or_else(|| unsupported(TARGET, format!("unknown choice `{cname}`")))?;
-            let variant = ch
-                .variants
-                .iter()
-                .find(|v| v.name == *name)
-                .ok_or_else(|| unsupported(TARGET, format!("unknown variant `{name}`")))?;
-            if c_choice_has_payload(ch) {
+            let (ch, variant) = ctx.resolve_variant_pattern(scr_ty, name, TARGET)?;
+            let cname = &ch.name;
+            if choice_has_payload(ch) {
                 let _ = writeln!(out, "{pad}case {cname}_TAG_{name}: {{");
                 for (bname, field) in bindings.iter().zip(variant.fields.iter()) {
                     if bname == "_" {
@@ -140,19 +126,17 @@ pub fn emit_c_match(
     uses: &mut CUses,
 ) -> Result<(), EmitError> {
     let pad = " ".repeat(indent);
-    let scr_ty = c_infer_type(scrutinee, ctx, &st.locals)
+    let scr_ty = ctx
+        .infer_expr_type(scrutinee, &st.locals)
         .ok_or_else(|| unsupported(TARGET, "match on unknown scrutinee type"))?;
     let scr_c = c_type(&scr_ty, ctx, uses)?;
     let scr_expr = emit_c_expr(scrutinee, Some(&scr_ty), ctx, st, uses)?;
     let tmp = format!("sal_m{}", st.tmp_counter);
     st.tmp_counter += 1;
     let _ = writeln!(out, "{pad}{scr_c} {tmp} = {scr_expr};");
-    let scr_base = ctx.resolve_base(&scr_ty);
-    let sw_expr = match scr_base {
+    let sw_expr = match ctx.resolve_base(&scr_ty) {
         TypeExpr::Named(n) if n == "Bool" => format!("(int)({tmp})"),
-        TypeExpr::Named(n)
-            if ctx.choices.get(n).is_some_and(c_choice_has_payload) =>
-        {
+        TypeExpr::Named(n) if ctx.choices.get(n).is_some_and(choice_has_payload) => {
             format!("{tmp}.tag")
         }
         _ => tmp.clone(),
@@ -189,7 +173,8 @@ fn emit_c_stmt(
             let rhs = emit_c_expr(value, ty.as_ref(), ctx, st, uses)?;
             let var_ty = match ty {
                 Some(t) => t.clone(),
-                None => c_infer_type(value, ctx, &st.locals)
+                None => ctx
+                    .infer_expr_type(value, &st.locals)
                     .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?,
             };
             let decl = c_decl(&var_ty, name, ctx, uses)?;
@@ -199,7 +184,7 @@ fn emit_c_stmt(
             st.locals.insert(name.clone(), var_ty);
         }
         Stmt::Assign { target, value, .. } => {
-            let target_ty = c_infer_type(target, ctx, &st.locals);
+            let target_ty = ctx.infer_expr_type(target, &st.locals);
             let lhs = emit_c_expr(target, None, ctx, st, uses)?;
             let rhs = emit_c_expr(value, target_ty.as_ref(), ctx, st, uses)?;
             let _ = writeln!(out, "{pad}{lhs} = {rhs};");
@@ -265,7 +250,7 @@ fn emit_c_choice(
     ctx: &EmitContext,
     uses: &mut CUses,
 ) -> Result<(), EmitError> {
-    if !c_choice_has_payload(c) {
+    if !choice_has_payload(c) {
         let _ = writeln!(out, "typedef enum {{");
         for v in &c.variants {
             let _ = writeln!(out, "    {}_{},", c.name, v.name);

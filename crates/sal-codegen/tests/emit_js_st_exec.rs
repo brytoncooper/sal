@@ -1,28 +1,20 @@
+mod common;
+
+use common::{TempDir, check_sal, node_available};
 use sal_codegen::{EmitError, EmitTarget, emit_module};
-use sal_core::{check_module, parse_module};
 use std::fs;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn run_node_esm(js_module: &str, harness: &str) {
     assert!(
-        Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success()),
+        node_available(),
         "node runtime is required to execute JS emitter conformance tests"
     );
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "sal_js_exec_{}_{seq}.mjs",
-        std::process::id()
-    ));
+    let dir = TempDir::new("js_exec");
+    let path = dir.path().join("prog.mjs");
     let combined = format!("{js_module}\n// --- test harness ---\n{harness}\n");
     fs::write(&path, &combined).expect("write temp mjs");
     let out = Command::new("node").arg(&path).output().expect("spawn node");
-    let _ = fs::remove_file(&path);
     assert!(
         out.status.success(),
         "node execution failed!\nstdout:\n{}\nstderr:\n{}\n--- emitted JS ---\n{js_module}",
@@ -46,8 +38,7 @@ function negI8(a: Int8) returns Int8\n  effects none\ndo\n  return -a\nend\n\
 function narrowI16ToI8(x: Int16) returns Int8\n  effects none\ndo\n  return x as Int8\nend\n\
 function floatToU8(x: Float64) returns UInt8\n  effects none\ndo\n  return x as UInt8\nend\n\
 function floatToI64(x: Float64) returns Int64\n  effects none\ndo\n  return x as Int64\nend\n";
-    let module = parse_module(src).expect("parse js int module");
-    check_module(&module).expect("check js int module");
+    let module = check_sal(src);
     let js = emit_module(&module, EmitTarget::Js).expect("emit js int module");
 
     run_node_esm(
@@ -108,8 +99,7 @@ function shapeArea(s: Shape) returns Int\n  effects none\ndo\n\
 function makeRect(w: Int, h: Int) returns Shape\n  effects none\ndo\n  return Rect(w: w, h: h)\nend\n\
 function widthOnly(s: Shape) returns Int\n  effects none\ndo\n\
   match s\n    case Rect(w, _)\n      return w\n    else\n      return -1\n  end\nend\n";
-    let module = parse_module(src).expect("parse js match module");
-    check_module(&module).expect("check js match module");
+    let module = check_sal(src);
     let js = emit_module(&module, EmitTarget::Js).expect("emit js match module");
 
     run_node_esm(
@@ -155,8 +145,7 @@ function readDoesNotMutateHost(o: Outer) returns Int\n  effects none\ndo\n\
 function eqOuter(a: Outer, b: Outer) returns Bool\n  effects none\ndo\n  return a == b\nend\n\
 function extractBoxed(p: Payload) returns Int\n  effects none\ndo\n\
   match p\n    case NoneVal\n      return 0\n    case Boxed(inn)\n      let mut m = inn\n      m.x = m.x + 100\n      return m.x\n  end\nend\n";
-    let module = parse_module(src).expect("parse js mvs module");
-    check_module(&module).expect("check js mvs module");
+    let module = check_sal(src);
     let js = emit_module(&module, EmitTarget::Js).expect("emit js mvs module");
 
     run_node_esm(
@@ -192,8 +181,7 @@ function decToI8(d: Decimal) returns Int8\n  effects none\ndo\n  return d as Int
 function floatToDec(f: Float64) returns Decimal\n  effects none\ndo\n  return f as Decimal\nend\n\
 function u64ToDec(u: UInt64) returns Decimal\n  effects none\ndo\n  return u as Decimal\nend\n\
 function makeInvoice() returns Invoice\n  effects none\ndo\n  return Invoice(total: (0.1 + 0.2) Money)\nend\n";
-    let module = parse_module(src).expect("parse js decimal module");
-    check_module(&module).expect("check js decimal module");
+    let module = check_sal(src);
     let js = emit_module(&module, EmitTarget::Js).expect("emit js decimal module");
 
     run_node_esm(
@@ -247,8 +235,7 @@ function buildOuter(a: Int, b: Int, c: UInt8) returns Outer\n  effects none\ndo\
 function checkedMath(a: Int8, b: Int8, w: Int16, u: UInt8) returns Int\n  effects none\ndo\n\
   let q: Int8 = a / b\n  let n: Int8 = w as Int8\n  let wide: Int16 = u as Int16\n\
   return (q as Int) + (n as Int) + (wide as Int)\nend\n";
-    let module = parse_module(src).expect("parse st module");
-    check_module(&module).expect("check st module");
+    let module = check_sal(src);
     let st = emit_module(&module, EmitTarget::St).expect("emit st module");
 
     // Topological STRUCT ordering: Inner must appear before Outer
@@ -289,11 +276,9 @@ function checkedMath(a: Int8, b: Int8, w: Int16, u: UInt8) returns Int\n  effect
     assert!(st.contains("USINT_TO_INT(u)"), "widening should stay direct:\n{st}");
 
     // Decimal stays fail-closed on ST
-    let dec_mod = parse_module(
+    let dec_mod = check_sal(
         "function price(a: Decimal, b: Decimal) returns Decimal\n  effects none\ndo\n  return a + b\nend\n",
-    )
-    .expect("parse st decimal");
-    check_module(&dec_mod).expect("check st decimal");
+    );
     let err = emit_module(&dec_mod, EmitTarget::St).expect_err("ST must reject Decimal");
     assert_eq!(
         err,
@@ -304,9 +289,7 @@ function checkedMath(a: Int8, b: Int8, w: Int16, u: UInt8) returns Int\n  effect
     );
 
     // Payload Choice stays fail-closed on ST
-    let payload_mod =
-        parse_module("choice Ev\n  Empty\n  Click(x: Int)\nend\n").expect("parse payload choice");
-    check_module(&payload_mod).expect("check payload choice");
+    let payload_mod = check_sal("choice Ev\n  Empty\n  Click(x: Int)\nend\n");
     let err = emit_module(&payload_mod, EmitTarget::St).expect_err("ST must reject payload choice");
     assert!(
         matches!(err, EmitError::Unsupported { target: "st", ref construct } if construct.contains("payload")),

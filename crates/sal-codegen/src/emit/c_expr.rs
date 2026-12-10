@@ -1,8 +1,9 @@
 use super::c_ops::{c_decimal_lit, c_int_lit_typed, emit_c_call, emit_c_cast};
 use super::c_runtime::{CUses, c_width_suffix};
-use super::super::{EmitContext, EmitError, unsupported};
-use sal_core::ast::{BinOp, ChoiceDecl, Expr, TypeExpr, UnaryOp};
-use sal_core::numeric::IntWidth;
+use super::super::{
+    EmitContext, EmitError, choice_has_payload, format_f32_lit, parse_decimal_lit, unsupported,
+};
+use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const TARGET: &str = "c";
@@ -13,10 +14,6 @@ pub struct CFnState<'a> {
     pub locals: BTreeMap<String, TypeExpr>,
     pub ret_ty: &'a TypeExpr,
     pub tmp_counter: usize,
-}
-
-pub fn c_choice_has_payload(ch: &ChoiceDecl) -> bool {
-    ch.variants.iter().any(|v| !v.fields.is_empty())
 }
 
 pub fn c_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut CUses) -> Result<String, EmitError> {
@@ -67,54 +64,9 @@ pub fn c_decl(
     }
 }
 
-pub fn c_infer_type(
-    expr: &Expr,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Option<TypeExpr> {
-    match expr {
-        Expr::Call { callee, .. } => match callee.as_str() {
-            "decimalFromInt" | "decimalFromScaled" | "decimalAdd" | "decimalSub"
-            | "decimalMul" => Some(TypeExpr::named("Decimal")),
-            "decimalEquals" | "decimalLessThan" => Some(TypeExpr::named("Bool")),
-            "decimalMantissa" | "decimalScale" => Some(TypeExpr::named("Int")),
-            _ => ctx.infer_expr_type(expr, locals),
-        },
-        Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => c_infer_type(inner, ctx, locals),
-        Expr::Binary { op, lhs, rhs, .. } => match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                if lhs.is_untyped_numeric() && !rhs.is_untyped_numeric() {
-                    c_infer_type(rhs, ctx, locals)
-                } else {
-                    c_infer_type(lhs, ctx, locals)
-                }
-            }
-            _ => Some(TypeExpr::named("Bool")),
-        },
-        _ => ctx.infer_expr_type(expr, locals),
-    }
-}
-
-fn c_is_decimal(ty: Option<&TypeExpr>, ctx: &EmitContext) -> bool {
-    ty.is_some_and(|t| matches!(ctx.resolve_base(t), TypeExpr::Named(n) if n == "Decimal"))
-}
-
-pub fn c_int_width_of(ty: Option<&TypeExpr>, ctx: &EmitContext) -> Option<IntWidth> {
-    match ctx.resolve_base(ty?) {
-        TypeExpr::Named(n) => IntWidth::from_type_name(n),
-        _ => None,
-    }
-}
-
 fn c_float_lit(raw: &str, expected: Option<&TypeExpr>, ctx: &EmitContext) -> String {
-    let is_f32 =
-        expected.is_some_and(|t| matches!(ctx.resolve_base(t), TypeExpr::Named(n) if n == "Float32"));
-    if is_f32 {
-        if raw.contains('.') || raw.contains('e') || raw.contains('E') {
-            format!("{raw}f")
-        } else {
-            format!("{raw}.0f")
-        }
+    if expected.is_some_and(|t| ctx.is_float32(t)) {
+        format_f32_lit(raw, "f")
     } else {
         raw.to_string()
     }
@@ -137,15 +89,7 @@ fn emit_c_binary(
         return Ok(format!("({l} {op_s} {r})"));
     }
     let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
-    let op_ty = if !lhs.is_untyped_numeric() {
-        c_infer_type(lhs, ctx, &st.locals)
-    } else if !rhs.is_untyped_numeric() {
-        c_infer_type(rhs, ctx, &st.locals)
-    } else if is_arith {
-        expected.cloned().or_else(|| c_infer_type(lhs, ctx, &st.locals))
-    } else {
-        c_infer_type(lhs, ctx, &st.locals)
-    };
+    let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, &st.locals);
     if matches!(op, BinOp::Eq | BinOp::Ne)
         && op_ty.as_ref().is_some_and(|t| ctx.resolve_base(t) == &TypeExpr::named("String"))
     {
@@ -153,7 +97,7 @@ fn emit_c_binary(
     }
     let l = emit_c_expr(lhs, op_ty.as_ref(), ctx, st, uses)?;
     let r = emit_c_expr(rhs, op_ty.as_ref(), ctx, st, uses)?;
-    if c_is_decimal(op_ty.as_ref(), ctx) {
+    if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
         uses.uses_decimal = true;
         return match op {
             BinOp::Add => Ok(format!("sal_dec_add({l}, {r})")),
@@ -169,7 +113,7 @@ fn emit_c_binary(
         };
     }
     if is_arith
-        && let Some(w) = c_int_width_of(op_ty.as_ref(), ctx)
+        && let Some(w) = op_ty.as_ref().and_then(|t| ctx.int_width(t))
     {
         uses.arith_widths.insert(w);
         let tag = match op {
@@ -193,17 +137,17 @@ pub fn emit_c_expr(
 ) -> Result<String, EmitError> {
     match expr {
         Expr::IntLit(n, _) => {
-            if c_is_decimal(expected, ctx) {
-                return c_decimal_lit(&n.to_string(), false, uses);
+            if expected.is_some_and(|t| ctx.is_decimal(t)) {
+                return Ok(c_decimal_lit(parse_decimal_lit(&n.to_string(), false, TARGET)?, uses));
             }
-            c_int_lit_typed(*n, c_int_width_of(expected, ctx))
+            c_int_lit_typed(*n, expected.and_then(|t| ctx.int_width(t)))
         }
         Expr::FloatLit(v, raw, _) => {
             if !v.is_finite() {
                 return Err(unsupported(TARGET, "non-finite float literal"));
             }
-            if c_is_decimal(expected, ctx) {
-                return c_decimal_lit(raw, false, uses);
+            if expected.is_some_and(|t| ctx.is_decimal(t)) {
+                return Ok(c_decimal_lit(parse_decimal_lit(raw, false, TARGET)?, uses));
             }
             Ok(c_float_lit(raw, expected, ctx))
         }
@@ -214,7 +158,7 @@ pub fn emit_c_expr(
                 && let Some(choice) = ctx.variants.get(v)
                 && let Some(ch) = ctx.choices.get(choice)
             {
-                return Ok(if c_choice_has_payload(ch) {
+                return Ok(if choice_has_payload(ch) {
                     format!("({choice}){{ .tag = {choice}_TAG_{v} }}")
                 } else {
                     format!("{choice}_{v}")
@@ -243,27 +187,27 @@ pub fn emit_c_expr(
         Expr::Unary { op: UnaryOp::Neg, expr, .. } => {
             if let Expr::IntLit(n, _) = expr.as_ref() {
                 let neg = n.checked_neg().ok_or_else(|| unsupported(TARGET, "int literal overflow"))?;
-                if c_is_decimal(expected, ctx) {
-                    return c_decimal_lit(&n.to_string(), true, uses);
+                if expected.is_some_and(|t| ctx.is_decimal(t)) {
+                    return Ok(c_decimal_lit(parse_decimal_lit(&n.to_string(), true, TARGET)?, uses));
                 }
-                return c_int_lit_typed(neg, c_int_width_of(expected, ctx));
+                return c_int_lit_typed(neg, expected.and_then(|t| ctx.int_width(t)));
             }
             if let Expr::FloatLit(v, raw, _) = expr.as_ref() {
                 if !v.is_finite() {
                     return Err(unsupported(TARGET, "non-finite float literal"));
                 }
-                if c_is_decimal(expected, ctx) {
-                    return c_decimal_lit(raw, true, uses);
+                if expected.is_some_and(|t| ctx.is_decimal(t)) {
+                    return Ok(c_decimal_lit(parse_decimal_lit(raw, true, TARGET)?, uses));
                 }
                 return Ok(format!("-({})", c_float_lit(raw, expected, ctx)));
             }
-            let val_ty = c_infer_type(expr, ctx, &st.locals).or_else(|| expected.cloned());
+            let val_ty = ctx.infer_expr_type(expr, &st.locals).or_else(|| expected.cloned());
             let inner = emit_c_expr(expr, val_ty.as_ref(), ctx, st, uses)?;
-            if c_is_decimal(val_ty.as_ref(), ctx) {
+            if val_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
                 uses.uses_decimal = true;
                 return Ok(format!("sal_dec_neg({inner})"));
             }
-            if let Some(w) = c_int_width_of(val_ty.as_ref(), ctx) && w.is_signed() {
+            if let Some(w) = val_ty.as_ref().and_then(|t| ctx.int_width(t)) && w.is_signed() {
                 uses.arith_widths.insert(w);
                 return Ok(format!("sal_neg_{}({inner})", c_width_suffix(w)));
             }

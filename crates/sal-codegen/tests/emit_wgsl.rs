@@ -1,26 +1,18 @@
-use sal_codegen::{EmitError, EmitTarget, emit_module};
+mod common;
+
+use common::{assert_emit_unsupported, check_sal};
+use sal_codegen::{EmitTarget, emit_module};
 use sal_core::ast::{
     CallArg, Expr, FnDecl, FnSig, Item, Module, Param, ParamMode, Span, Stmt, TypeExpr,
 };
-use sal_core::{check_module, parse_module};
+use sal_core::parse_module;
 
 fn assert_wgsl_unsupported(module: &Module, substr: &str) {
-    match emit_module(module, EmitTarget::Wgsl) {
-        Ok(out) => panic!("expected wgsl emitter to reject `{substr}`, got:\n{out}"),
-        Err(EmitError::Unsupported { target, construct }) => {
-            assert_eq!(target, "wgsl");
-            assert!(
-                construct.contains(substr),
-                "expected `{substr}` in construct `{construct}`"
-            );
-        }
-    }
+    assert_emit_unsupported(module, EmitTarget::Wgsl, "wgsl", substr);
 }
 
 fn check_and_emit(src: &str) -> String {
-    let module = parse_module(src).expect("parse SAL GPU kernel");
-    check_module(&module).expect("check SAL GPU kernel");
-    emit_module(&module, EmitTarget::Wgsl).expect("emit WGSL")
+    emit_module(&check_sal(src), EmitTarget::Wgsl).expect("emit WGSL")
 }
 
 #[test]
@@ -181,8 +173,7 @@ fn rejects_effectful_functions() {
         let src = format!(
             "function impure(x: Float32) returns Float32\n  effects [{eff}]\ndo\n  return x\nend\n"
         );
-        let module = parse_module(&src).expect("parse effectful fn");
-        check_module(&module).expect("check effectful fn");
+        let module = check_sal(&src);
         assert_wgsl_unsupported(&module, "effectful");
     }
 }
@@ -246,8 +237,7 @@ function fact(n: Int32) returns Int32\n  effects none\ndo\n\
   if n <= 1\n    return 1\n  end\n\
   return n * fact(n - 1)\n\
 end\n";
-    let direct = parse_module(direct_src).expect("parse direct recursion");
-    check_module(&direct).expect("check direct recursion");
+    let direct = check_sal(direct_src);
     assert_wgsl_unsupported(&direct, "recursive call");
 
     let mutual_src = "\
@@ -259,8 +249,7 @@ function pong(n: Int32) returns Int32\n  effects none\ndo\n\
   if n <= 0\n    return 1\n  end\n\
   return ping(n - 1)\n\
 end\n";
-    let mutual = parse_module(mutual_src).expect("parse mutual recursion");
-    check_module(&mutual).expect("check mutual recursion");
+    let mutual = check_sal(mutual_src);
     assert_wgsl_unsupported(&mutual, "recursive call");
 }
 

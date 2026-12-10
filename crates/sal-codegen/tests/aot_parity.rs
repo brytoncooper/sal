@@ -1,59 +1,7 @@
-use sal_codegen::aot::{build_runtime_staticlib, link_c_harness, link_c_harness_with_libs};
-use sal_codegen::compile_module_object;
-use sal_core::{check_module, parse_module};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
-static PARITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct ParityTempDir(PathBuf);
-
-impl Drop for ParityTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn new_temp_dir(label: &str) -> ParityTempDir {
-    let seq = PARITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("sal_aot_parity_{label}_{}_{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create parity temp dir");
-    ParityTempDir(dir)
-}
-
-fn compile_and_link_aot(
-    sal_src: &str,
-    c_main: &str,
-    label: &str,
-    shared_rt: Option<(&Path, &[String])>,
-) -> (ParityTempDir, PathBuf) {
-    let module = parse_module(sal_src).unwrap_or_else(|e| panic!("parse failed ({label}): {e}"));
-    check_module(&module).unwrap_or_else(|e| panic!("check failed ({label}): {e}"));
-    let artifact = compile_module_object(&module)
-        .unwrap_or_else(|e| panic!("AOT compile failed ({label}): {e}"));
-    let dir = new_temp_dir(label);
-    let obj_path = dir.0.join("mod.o");
-    let exe_path = dir.0.join("runner");
-    fs::write(&obj_path, &artifact.object_bytes).expect("write .o");
-    match shared_rt {
-        Some((rt_lib, flags)) => {
-            link_c_harness_with_libs(&obj_path, &[rt_lib], flags, c_main, &exe_path)
-                .unwrap_or_else(|e| panic!("link_c_harness_with_libs failed ({label}): {e}"));
-        }
-        None => {
-            link_c_harness(&obj_path, c_main, &exe_path)
-                .unwrap_or_else(|e| panic!("link_c_harness failed ({label}): {e}"));
-        }
-    }
-    (dir, exe_path)
-}
-
-fn run_case(exe: &Path, arg: &str) -> Output {
-    Command::new(exe).arg(arg).output().expect("execute AOT binary")
-}
+use common::{TempDir, check_sal, compile_and_link_aot, run_aot_case};
+use sal_codegen::aot::build_runtime_staticlib;
 
 const DECIMAL_SAL: &str = "\
 extern function sal_rt_live_allocations() returns Int\n\
@@ -247,8 +195,8 @@ int main(void) {
 
 #[test]
 fn aot_decimal_exactness_builtins_casts_traps_and_zero_leaks() {
-    let (_dir, exe) = compile_and_link_aot(DECIMAL_SAL, DECIMAL_C_MAIN, "decimal", None);
-    let ok = run_case(&exe, "0");
+    let (_dir, exe) = compile_and_link_aot(&check_sal(DECIMAL_SAL), DECIMAL_C_MAIN, "decimal", None);
+    let ok = run_aot_case(&exe, "0");
     assert!(
         ok.status.success(),
         "AOT decimal exactness/leak check failed ({}): {}",
@@ -266,7 +214,7 @@ fn aot_decimal_exactness_builtins_casts_traps_and_zero_leaks() {
         ("8", "Float Inf as Decimal"),
         ("9", "Float NaN as Decimal"),
     ] {
-        let out = run_case(&exe, mode);
+        let out = run_aot_case(&exe, mode);
         assert!(
             !out.status.success(),
             "expected non-zero trap exit for {label} (mode {mode}), got success"
@@ -276,17 +224,17 @@ fn aot_decimal_exactness_builtins_casts_traps_and_zero_leaks() {
 
 #[test]
 fn aot_nested_records_choices_mutations_and_decimal_aggregates() {
-    let rt_dir = new_temp_dir("rt_cache");
-    let rt_archive = rt_dir.0.join("libsal_rt.a");
+    let rt_dir = TempDir::new("rt_cache");
+    let rt_archive = rt_dir.path().join("libsal_rt.a");
     let flags = build_runtime_staticlib(&rt_archive).expect("build runtime staticlib");
     let nested_src = format!("{NESTED_SAL}\n{NESTED_DEC_SAL}");
     let (_dir, exe) = compile_and_link_aot(
-        &nested_src,
+        &check_sal(&nested_src),
         NESTED_C_MAIN,
         "nested",
         Some((&rt_archive, &flags)),
     );
-    let out = run_case(&exe, "0");
+    let out = run_aot_case(&exe, "0");
     assert!(
         out.status.success(),
         "AOT nested records/choices/decimal check failed ({}): {}",
@@ -297,8 +245,8 @@ fn aot_nested_records_choices_mutations_and_decimal_aggregates() {
 
 #[test]
 fn aot_scalar_edit_params_and_value_semantics() {
-    let (_dir, exe) = compile_and_link_aot(SCALAR_EDIT_SAL, SCALAR_EDIT_C_MAIN, "scalar_edit", None);
-    let out = run_case(&exe, "0");
+    let (_dir, exe) = compile_and_link_aot(&check_sal(SCALAR_EDIT_SAL), SCALAR_EDIT_C_MAIN, "scalar_edit", None);
+    let out = run_aot_case(&exe, "0");
     assert!(
         out.status.success(),
         "AOT scalar edit check failed ({}): {}",

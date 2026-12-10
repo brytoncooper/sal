@@ -1,8 +1,7 @@
 use super::rust_ops::{emit_rs_call, emit_rs_cast, rs_decimal_lit, rs_int_lit_typed};
 use super::rust_runtime::{RsUses, rs_int_info};
-use super::super::{EmitContext, EmitError, unsupported};
+use super::super::{EmitContext, EmitError, format_f32_lit, unsupported};
 use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
-use sal_core::numeric::IntWidth;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const TARGET: &str = "rust";
@@ -50,7 +49,7 @@ pub fn rs_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut RsUses) -> Result<St
     }
 }
 
-pub fn rs_needs_clone(ty: &TypeExpr, ctx: &EmitContext) -> bool {
+fn rs_needs_clone(ty: &TypeExpr, ctx: &EmitContext) -> bool {
     matches!(
         ctx.resolve_base(ty),
         TypeExpr::Named(n)
@@ -59,64 +58,6 @@ pub fn rs_needs_clone(ty: &TypeExpr, ctx: &EmitContext) -> bool {
                 || ctx.records.contains_key(n)
                 || ctx.choices.contains_key(n)
     )
-}
-
-pub fn rs_resolve_expr_ty(
-    expr: &Expr,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Option<TypeExpr> {
-    if let Expr::Call { callee, .. } = expr {
-        let builtin = match callee.as_str() {
-            "decimalFromInt" | "decimalFromScaled" | "decimalAdd" | "decimalSub"
-            | "decimalMul" => Some("Decimal"),
-            "decimalEquals" | "decimalLessThan" => Some("Bool"),
-            "decimalMantissa" | "decimalScale" => Some("Int"),
-            _ => None,
-        };
-        if let Some(name) = builtin {
-            return Some(TypeExpr::named(name));
-        }
-    }
-    if let Expr::Binary { op, lhs, rhs, .. } = expr {
-        return match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                let chosen = if lhs.is_untyped_numeric() && !rhs.is_untyped_numeric() {
-                    rhs
-                } else {
-                    lhs
-                };
-                rs_resolve_expr_ty(chosen, ctx, locals)
-            }
-            _ => Some(TypeExpr::named("Bool")),
-        };
-    }
-    if let Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } = expr {
-        return rs_resolve_expr_ty(inner, ctx, locals);
-    }
-    ctx.infer_expr_type(expr, locals)
-}
-
-fn rs_width_and_dec(ty: Option<&TypeExpr>, ctx: &EmitContext) -> (Option<IntWidth>, bool) {
-    match ty.map(|t| ctx.resolve_base(t)) {
-        Some(TypeExpr::Named(n)) if n == "Decimal" => (None, true),
-        Some(TypeExpr::Named(n)) => (IntWidth::from_type_name(n), false),
-        _ => (None, false),
-    }
-}
-
-fn rs_float_lit(raw: &str, expected: Option<&TypeExpr>, ctx: &EmitContext) -> String {
-    let is_f32 =
-        expected.is_some_and(|t| matches!(ctx.resolve_base(t), TypeExpr::Named(n) if n == "Float32"));
-    if is_f32 {
-        if raw.contains('.') || raw.contains('e') || raw.contains('E') {
-            format!("{raw}_f32")
-        } else {
-            format!("{raw}.0_f32")
-        }
-    } else {
-        raw.to_string()
-    }
 }
 
 pub fn emit_rs_place(
@@ -157,19 +98,10 @@ fn emit_rs_binary(
         return Ok(format!("({l} {op_s} {r})"));
     }
     let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
-    let op_ty = if !lhs.is_untyped_numeric() {
-        rs_resolve_expr_ty(lhs, ctx, &st.locals)
-    } else if !rhs.is_untyped_numeric() {
-        rs_resolve_expr_ty(rhs, ctx, &st.locals)
-    } else if is_arith {
-        expected.cloned().or_else(|| rs_resolve_expr_ty(lhs, ctx, &st.locals))
-    } else {
-        rs_resolve_expr_ty(lhs, ctx, &st.locals)
-    };
+    let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, &st.locals);
     let l = emit_rs_expr(lhs, op_ty.as_ref(), ctx, st, uses)?;
     let r = emit_rs_expr(rhs, op_ty.as_ref(), ctx, st, uses)?;
-    let (int_w, is_dec) = rs_width_and_dec(op_ty.as_ref(), ctx);
-    if is_dec {
+    if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
         uses.uses_decimal = true;
         return match op {
             BinOp::Add => Ok(format!("({l}).add({r})")),
@@ -180,7 +112,7 @@ fn emit_rs_binary(
         };
     }
     if is_arith
-        && let Some(w) = int_w
+        && let Some(w) = op_ty.as_ref().and_then(|t| ctx.int_width(t))
     {
         uses.arith_widths.insert(w);
         let (rt, _) = rs_int_info(w);
@@ -203,7 +135,8 @@ pub fn emit_rs_expr(
     st: &RsFnState<'_>,
     uses: &mut RsUses,
 ) -> Result<String, EmitError> {
-    let (exp_w, exp_dec) = rs_width_and_dec(expected, ctx);
+    let exp_dec = expected.is_some_and(|t| ctx.is_decimal(t));
+    let exp_w = expected.and_then(|t| ctx.int_width(t));
     match expr {
         Expr::IntLit(n, _) => {
             if exp_dec {
@@ -218,7 +151,11 @@ pub fn emit_rs_expr(
             if exp_dec {
                 return rs_decimal_lit(raw, false, uses);
             }
-            Ok(rs_float_lit(raw, expected, ctx))
+            if expected.is_some_and(|t| ctx.is_float32(t)) {
+                Ok(format_f32_lit(raw, "_f32"))
+            } else {
+                Ok(raw.to_string())
+            }
         }
         Expr::BoolLit(b, _) => Ok(b.to_string()),
         Expr::StrLit(s, _) => Ok(format!("{s:?}.to_string()")),
@@ -263,16 +200,22 @@ pub fn emit_rs_expr(
                 if exp_dec {
                     return rs_decimal_lit(raw, true, uses);
                 }
-                return Ok(format!("-({})", rs_float_lit(raw, expected, ctx)));
+                let lit = if expected.is_some_and(|t| ctx.is_float32(t)) {
+                    format_f32_lit(raw, "_f32")
+                } else {
+                    raw.to_string()
+                };
+                return Ok(format!("-({lit})"));
             }
-            let val_ty = rs_resolve_expr_ty(expr, ctx, &st.locals).or_else(|| expected.cloned());
+            let val_ty = ctx.infer_expr_type(expr, &st.locals).or_else(|| expected.cloned());
             let inner = emit_rs_expr(expr, val_ty.as_ref(), ctx, st, uses)?;
-            let (vw, vdec) = rs_width_and_dec(val_ty.as_ref(), ctx);
-            if vdec {
+            if val_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
                 uses.uses_decimal = true;
                 return Ok(format!("({inner}).neg()"));
             }
-            if let Some(w) = vw && w.is_signed() {
+            if let Some(w) = val_ty.as_ref().and_then(|t| ctx.int_width(t))
+                && w.is_signed()
+            {
                 uses.arith_widths.insert(w);
                 let (rt, _) = rs_int_info(w);
                 return Ok(format!("sal_neg_{rt}({inner})"));
@@ -282,7 +225,8 @@ pub fn emit_rs_expr(
         Expr::Binary { op, lhs, rhs, .. } => emit_rs_binary(*op, lhs, rhs, expected, ctx, st, uses),
         Expr::FieldAccess { base, field, .. } => {
             let place = format!("{}.{field}", emit_rs_place(base, ctx, st, uses)?);
-            let clone_it = rs_resolve_expr_ty(expr, ctx, &st.locals)
+            let clone_it = ctx
+                .infer_expr_type(expr, &st.locals)
                 .is_some_and(|t| rs_needs_clone(&t, ctx));
             Ok(if clone_it { format!("({place}).clone()") } else { place })
         }

@@ -108,7 +108,7 @@ pub fn emit_kt_match(
     fc: &mut KtFnCtx<'_>,
 ) -> Result<(), EmitError> {
     let pad = " ".repeat(indent);
-    let scr_ty = kotlin_expr::resolve_kt_expr_ty(scrutinee, fc.ctx, &fc.locals);
+    let scr_ty = fc.ctx.infer_expr_type(scrutinee, &fc.locals);
     let scr = kotlin_expr::emit_kt_expr(scrutinee, None, fc.ctx, &fc.locals)?;
     let tmp = format!("__sal_m{}", fc.match_seq);
     fc.match_seq += 1;
@@ -129,22 +129,11 @@ pub fn emit_kt_match(
                 let _ = writeln!(out, "{pad}    {lit} -> {{");
             }
             Pattern::Variant { name, bindings } => {
-                let ch_name = fc
-                    .ctx
-                    .variants
-                    .get(name)
+                let scr_t = scr_ty
+                    .as_ref()
                     .ok_or_else(|| unsupported(TARGET, format!("unknown variant `{name}`")))?;
-                let choice = fc
-                    .ctx
-                    .choices
-                    .get(ch_name)
-                    .ok_or_else(|| unsupported(TARGET, format!("unknown choice `{ch_name}`")))?;
-                let variant = choice
-                    .variants
-                    .iter()
-                    .find(|v| v.name == *name)
-                    .ok_or_else(|| unsupported(TARGET, format!("unknown variant `{name}`")))?;
-                let _ = writeln!(out, "{pad}    is {ch_name}.{name} -> {{");
+                let (choice, variant) = fc.ctx.resolve_variant_pattern(scr_t, name, TARGET)?;
+                let _ = writeln!(out, "{pad}    is {}.{name} -> {{", choice.name);
                 if !bindings.is_empty() {
                     if bindings.len() != variant.fields.len() {
                         return Err(unsupported(
@@ -196,7 +185,7 @@ pub fn emit_kt_stmt(
                 }
                 None => {
                     let r = kotlin_expr::emit_kt_expr(value, None, fc.ctx, &fc.locals)?;
-                    let inferred = kotlin_expr::resolve_kt_expr_ty(value, fc.ctx, &fc.locals)
+                    let inferred = fc.ctx.infer_expr_type(value, &fc.locals)
                         .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?;
                     let _ = kt_type(&inferred, fc.ctx)?;
                     (inferred, r)
@@ -214,7 +203,7 @@ pub fn emit_kt_stmt(
             }
         }
         Stmt::Assign { target, value, .. } => {
-            let tgt_ty = kotlin_expr::resolve_kt_expr_ty(target, fc.ctx, &fc.locals);
+            let tgt_ty = fc.ctx.infer_expr_type(target, &fc.locals);
             let raw = kotlin_expr::emit_kt_expr(value, tgt_ty.as_ref(), fc.ctx, &fc.locals)?;
             if let Expr::Var(v, _) = target
                 && fc.edit_records.contains(v.as_str())

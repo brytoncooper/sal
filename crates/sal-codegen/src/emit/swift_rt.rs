@@ -1,15 +1,14 @@
-use super::swift_expr::swift_is_decimal;
 use crate::emit::EmitContext;
 use sal_core::ast::{Expr, Stmt};
 
 pub fn swift_expr_uses_dec(expr: &Expr, ctx: &EmitContext) -> bool {
     match expr {
         Expr::UnitWrap { unit, expr, .. } => {
-            ctx.units.get(unit).is_some_and(|b| swift_is_decimal(b, ctx))
+            ctx.units.get(unit).is_some_and(|b| ctx.is_decimal(b))
                 || swift_expr_uses_dec(expr, ctx)
         }
         Expr::Cast { expr, ty, .. } => {
-            swift_is_decimal(ty, ctx) || swift_expr_uses_dec(expr, ctx)
+            ctx.is_decimal(ty) || swift_expr_uses_dec(expr, ctx)
         }
         Expr::Unary { expr, .. } | Expr::FieldAccess { base: expr, .. } => {
             swift_expr_uses_dec(expr, ctx)
@@ -27,7 +26,7 @@ pub fn swift_expr_uses_dec(expr: &Expr, ctx: &EmitContext) -> bool {
 pub fn swift_stmts_use_dec(stmts: &[Stmt], ctx: &EmitContext) -> bool {
     stmts.iter().any(|s| match s {
         Stmt::Let { ty, value, .. } => {
-            ty.as_ref().is_some_and(|t| swift_is_decimal(t, ctx))
+            ty.as_ref().is_some_and(|t| ctx.is_decimal(t))
                 || swift_expr_uses_dec(value, ctx)
         }
         Stmt::Assign { target, value, .. } => {
