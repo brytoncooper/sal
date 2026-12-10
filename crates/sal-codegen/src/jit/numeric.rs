@@ -2,13 +2,13 @@
 //! Cranelift JIT lowering helpers.
 
 use super::builtins::BuiltinCache;
-use super::checked::TrapSink;
+use super::checked::{ClifTargetMode, TrapSink};
 use super::checked_cast::{emit_checked_int_cast, emit_non_dec_cast};
 use super::{JitError, unwrap_unit_type};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
-use cranelift_jit::JITModule;
+use cranelift_module::Module as ClifModule;
 use sal_core::ast::{BinOp, TypeExpr};
 use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
@@ -100,14 +100,15 @@ pub fn narrow_i64_to_scalar(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn lower_decimal_binop(
+pub fn lower_decimal_binop<M: ClifModule>(
+    mode: ClifTargetMode,
     fn_name: &str,
     ret_clif_ty: Type,
     op: BinOp,
     l: Value,
     r: Value,
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut M,
     builtins: &mut BuiltinCache,
 ) -> Result<(Value, ClifScalar), JitError> {
     match op {
@@ -118,7 +119,7 @@ pub fn lower_decimal_binop(
                 _ => "sal_rt_dec_mul",
             };
             let out = builtins.call_rt_i64(fn_name, sym, &[l, r], builder, jit_module)?;
-            let mut trap = TrapSink::Jit { fn_name, ret_clif_ty, jit_module, builtins };
+            let mut trap = TrapSink { mode, fn_name, ret_clif_ty, module: jit_module, builtins };
             trap.emit_bail_if_arith_error(builder).map_err(|message| JitError::Lower {
                 function: fn_name.to_string(),
                 message,
@@ -160,14 +161,15 @@ pub fn lower_decimal_binop(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn lower_numeric_cast(
+pub fn lower_numeric_cast<M: ClifModule>(
+    mode: ClifTargetMode,
     fn_name: &str,
     ret_clif_ty: Type,
     val: Value,
     src: ClifScalar,
     dst: ClifScalar,
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut M,
     builtins: &mut BuiltinCache,
 ) -> Result<(Value, ClifScalar), JitError> {
     if src == dst {
@@ -180,14 +182,14 @@ pub fn lower_numeric_cast(
     let converted = match (src, dst) {
         (ClifScalar::Int(IntWidth::UInt64), ClifScalar::Decimal) => {
             let h = builtins.call_rt_i64(fn_name, "sal_rt_dec_from_u64", &[val], builder, jit_module)?;
-            let mut trap = TrapSink::Jit { fn_name, ret_clif_ty, jit_module, builtins };
+            let mut trap = TrapSink { mode, fn_name, ret_clif_ty, module: jit_module, builtins };
             trap.emit_bail_if_arith_error(builder).map_err(map_err)?;
             h
         }
         (ClifScalar::Int(_), ClifScalar::Decimal) => {
             let wide = widen_int_to_i64(builder, val, src);
             let h = builtins.call_rt_i64(fn_name, "sal_rt_dec_from_int", &[wide], builder, jit_module)?;
-            let mut trap = TrapSink::Jit { fn_name, ret_clif_ty, jit_module, builtins };
+            let mut trap = TrapSink { mode, fn_name, ret_clif_ty, module: jit_module, builtins };
             trap.emit_bail_if_arith_error(builder).map_err(map_err)?;
             h
         }
@@ -198,7 +200,7 @@ pub fn lower_numeric_cast(
                 ("sal_rt_dec_to_u64", IntWidth::UInt64)
             };
             let raw = builtins.call_rt_i64(fn_name, sym, &[val], builder, jit_module)?;
-            let mut trap = TrapSink::Jit { fn_name, ret_clif_ty, jit_module, builtins };
+            let mut trap = TrapSink { mode, fn_name, ret_clif_ty, module: jit_module, builtins };
             trap.emit_bail_if_arith_error(builder).map_err(&map_err)?;
             emit_checked_int_cast(builder, raw, src_w, dw, &mut trap).map_err(map_err)?
         }
@@ -215,7 +217,7 @@ pub fn lower_numeric_cast(
                 builder,
                 jit_module,
             )?;
-            let mut trap = TrapSink::Jit { fn_name, ret_clif_ty, jit_module, builtins };
+            let mut trap = TrapSink { mode, fn_name, ret_clif_ty, module: jit_module, builtins };
             trap.emit_bail_if_arith_error(builder).map_err(map_err)?;
             h
         }
@@ -229,7 +231,7 @@ pub fn lower_numeric_cast(
             }
         }
         _ => {
-            let mut trap = TrapSink::Jit { fn_name, ret_clif_ty, jit_module, builtins };
+            let mut trap = TrapSink { mode, fn_name, ret_clif_ty, module: jit_module, builtins };
             emit_non_dec_cast(builder, val, src, dst, &mut trap).map_err(map_err)?
         }
     };

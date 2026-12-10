@@ -1,5 +1,5 @@
 use super::builtins::BuiltinCache;
-use super::checked::TrapSink;
+use super::checked::{ClifTargetMode, TrapSink};
 use super::choice::{ChoiceLayout, offset_ptr};
 use super::dec_scope::{DecFrameMode, dec_frame_mode, emit_dec_mark, emit_dec_release, type_may_contain_decimal};
 use super::numeric::lower_zero_scalar;
@@ -7,8 +7,7 @@ use super::{ClifScalar, JitError, JitType, clif_type_of, jit_type_of, scalar_of_
 use cranelift_codegen::ir::{Block, Function, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type, Value, types};
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_jit::JITModule;
-use cranelift_module::FuncId;
+use cranelift_module::{FuncId, Module as ClifModule};
 use sal_core::ast::{ChoiceDecl, Expr, FnDecl, FnSig, ParamMode, RecordDecl, Stmt, TypeExpr};
 use std::collections::BTreeMap;
 
@@ -41,12 +40,13 @@ pub struct LowerEnv<'a> {
     pub ptr_ty: Type,
     pub frontend_config: TargetFrontendConfig,
     pub module_uses_decimal: bool,
+    pub mode: ClifTargetMode,
 }
 
-pub struct FnLowerer<'a, 'b, 'c> {
+pub struct FnLowerer<'a, 'b, 'c, M: ClifModule> {
     pub fn_name: &'a str,
     pub builder: &'b mut FunctionBuilder<'c>,
-    pub jit_module: &'b mut JITModule,
+    pub jit_module: &'b mut M,
     pub env: &'a LowerEnv<'a>,
     pub builtins: &'b mut BuiltinCache,
     pub locals: BTreeMap<String, LocalSlot>,
@@ -58,7 +58,7 @@ pub struct FnLowerer<'a, 'b, 'c> {
     pub terminated: bool,
 }
 
-impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
+impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
     pub fn err<T>(&self, msg: impl Into<String>) -> Result<T, JitError> {
         Err(JitError::Lower { function: self.fn_name.to_string(), message: msg.into() })
     }
@@ -72,7 +72,7 @@ impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
 
     pub fn bail_if_arith_error(&mut self) -> Result<(), JitError> {
         let (fn_name, ret_clif_ty) = (self.fn_name, self.ret_clif_ty());
-        let mut trap = TrapSink::Jit { fn_name, ret_clif_ty, jit_module: self.jit_module, builtins: self.builtins };
+        let mut trap = TrapSink { mode: self.env.mode, fn_name, ret_clif_ty, module: self.jit_module, builtins: self.builtins };
         trap.emit_bail_if_arith_error(self.builder)
             .map_err(|message| JitError::Lower { function: fn_name.to_string(), message })
     }
@@ -351,10 +351,10 @@ impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
     }
 }
 
-pub fn lower_function(
+pub fn lower_function<M: ClifModule>(
     func: &mut Function,
     fn_ctx: &mut FunctionBuilderContext,
-    jit_module: &mut JITModule,
+    jit_module: &mut M,
     env: &LowerEnv<'_>,
     builtins: &mut BuiltinCache,
     f: &FnDecl,

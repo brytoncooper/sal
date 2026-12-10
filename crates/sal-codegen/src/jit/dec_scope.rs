@@ -6,7 +6,7 @@ use super::{ClifScalar, JitError, JitType, unwrap_unit_type};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, types};
 use cranelift_frontend::FunctionBuilder;
-use cranelift_jit::JITModule;
+use cranelift_module::Module as ClifModule;
 use sal_core::ast::{Expr, FnDecl, Item, Module, ParamMode, Stmt, TypeExpr};
 use std::collections::BTreeSet;
 
@@ -160,11 +160,11 @@ pub fn dec_frame_mode(f: &FnDecl, ret_ty: &JitType, env: &LowerEnv<'_>) -> DecFr
     DecFrameMode::ReleaseAll
 }
 
-pub fn emit_dec_mark(
+pub fn emit_dec_mark<M: ClifModule>(
     fn_name: &str,
     mode: DecFrameMode,
     builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
+    jit_module: &mut M,
     builtins: &mut BuiltinCache,
 ) -> Result<Option<Value>, JitError> {
     if mode == DecFrameMode::Skip {
@@ -174,8 +174,8 @@ pub fn emit_dec_mark(
     Ok(Some(mark))
 }
 
-pub fn emit_dec_release(
-    lowerer: &mut FnLowerer<'_, '_, '_>,
+pub fn emit_dec_release<M: ClifModule>(
+    lowerer: &mut FnLowerer<'_, '_, '_, M>,
     ret_val: Option<Value>,
 ) -> Result<(), JitError> {
     let Some(mark_val) = lowerer.dec_mark else {
@@ -240,8 +240,8 @@ fn jit_type_contains_decimal(
     }
 }
 
-pub fn emit_keep_agg_decimals(
-    lowerer: &mut FnLowerer<'_, '_, '_>,
+pub fn emit_keep_agg_decimals<M: ClifModule>(
+    lowerer: &mut FnLowerer<'_, '_, '_, M>,
     base: Value,
     base_off: i32,
     ty: &JitType,

@@ -1,6 +1,6 @@
 //! Hostile byte/UTF-8/deep-nesting/token-soup fuzzer asserting zero panics and zero stack overflows.
 
-use crate::r#gen::{generate_core_program, render_core_sal};
+use crate::gen_ast::{generate_ast_program, render_ast_program};
 use crate::rng::Rng;
 use crate::shrink::BugRegistry;
 use crate::telemetry::Telemetry;
@@ -104,8 +104,8 @@ fn gen_token_soup(rng: &mut Rng) -> String {
 
 fn gen_mutated_valid(rng: &mut Rng) -> String {
     let seed = rng.next_u64();
-    let prog = generate_core_program(rng, seed, true);
-    let mut bytes = render_core_sal(&prog).into_bytes();
+    let prog = generate_ast_program(rng, seed, true);
+    let mut bytes = render_ast_program(&prog).into_bytes();
     let flips = 1 + rng.range(8);
     for _ in 0..flips {
         if bytes.is_empty() {

@@ -6,19 +6,34 @@ use super::numeric::{ClifScalar, clif_type_of};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{InstBuilder, TrapCode, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
-use cranelift_jit::JITModule;
+use cranelift_module::{Linkage, Module as ClifModule};
 use sal_core::ast::{BinOp, Expr, UnaryOp};
 use sal_core::numeric::IntWidth;
 
-/// Backend-specific trap handler shared across Cranelift JIT and AOT lowering.
-pub(crate) enum TrapSink<'a, 'b> {
+/// Target trap and literal-linkage policy shared across Cranelift JIT and AOT lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClifTargetMode {
+    Jit,
     Aot,
-    Jit {
-        fn_name: &'a str,
-        ret_clif_ty: Type,
-        jit_module: &'b mut JITModule,
-        builtins: &'b mut BuiltinCache,
-    },
+}
+
+impl ClifTargetMode {
+    #[must_use]
+    pub const fn data_linkage(self) -> Linkage {
+        match self {
+            Self::Jit => Linkage::Preemptible,
+            Self::Aot => Linkage::Local,
+        }
+    }
+}
+
+/// Backend-specific trap handler shared across Cranelift JIT and AOT lowering.
+pub(crate) struct TrapSink<'a, 'b, M: ClifModule> {
+    pub mode: ClifTargetMode,
+    pub fn_name: &'a str,
+    pub ret_clif_ty: Type,
+    pub module: &'b mut M,
+    pub builtins: &'b mut BuiltinCache,
 }
 
 pub fn zero_for_clif_type(builder: &mut FunctionBuilder<'_>, ty: Type) -> Value {
@@ -31,7 +46,7 @@ pub fn zero_for_clif_type(builder: &mut FunctionBuilder<'_>, ty: Type) -> Value 
     }
 }
 
-impl<'a, 'b> TrapSink<'a, 'b> {
+impl<'a, 'b, M: ClifModule> TrapSink<'a, 'b, M> {
     pub fn emit_trap_if(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -43,20 +58,16 @@ impl<'a, 'b> TrapSink<'a, 'b> {
         builder.ins().brif(cond, trap_blk, &[], ok_blk, &[]);
         builder.switch_to_block(trap_blk);
         builder.seal_block(trap_blk);
-        match self {
-            Self::Aot => {
+        match self.mode {
+            ClifTargetMode::Aot => {
                 builder.ins().trap(code);
             }
-            Self::Jit {
-                fn_name,
-                ret_clif_ty,
-                jit_module,
-                builtins,
-            } => {
-                let _ = builtins
-                    .call_rt_i64(fn_name, "sal_rt_set_arith_error", &[], builder, jit_module)
+            ClifTargetMode::Jit => {
+                let _ = self
+                    .builtins
+                    .call_rt_i64(self.fn_name, "sal_rt_set_arith_error", &[], builder, self.module)
                     .map_err(|e| e.to_string())?;
-                let zero = zero_for_clif_type(builder, *ret_clif_ty);
+                let zero = zero_for_clif_type(builder, self.ret_clif_ty);
                 builder.ins().return_(&[zero]);
             }
         }
@@ -69,25 +80,25 @@ impl<'a, 'b> TrapSink<'a, 'b> {
         &mut self,
         builder: &mut FunctionBuilder<'_>,
     ) -> Result<(), String> {
-        let Self::Jit {
-            fn_name,
-            ret_clif_ty,
-            jit_module,
-            builtins,
-        } = self
-        else {
-            return Ok(());
-        };
-        let had = builtins
-            .call_rt_i64(fn_name, "sal_rt_has_arith_error", &[], builder, jit_module)
+        let had = self
+            .builtins
+            .call_rt_i64(self.fn_name, "sal_rt_has_arith_error", &[], builder, self.module)
             .map_err(|e| e.to_string())?;
+        let cond = builder.ins().icmp_imm_s(IntCC::NotEqual, had, 0);
         let trap_blk = builder.create_block();
         let ok_blk = builder.create_block();
-        builder.ins().brif(had, trap_blk, &[], ok_blk, &[]);
+        builder.ins().brif(cond, trap_blk, &[], ok_blk, &[]);
         builder.switch_to_block(trap_blk);
         builder.seal_block(trap_blk);
-        let zero = zero_for_clif_type(builder, *ret_clif_ty);
-        builder.ins().return_(&[zero]);
+        match self.mode {
+            ClifTargetMode::Aot => {
+                builder.ins().trap(TrapCode::INTEGER_OVERFLOW);
+            }
+            ClifTargetMode::Jit => {
+                let zero = zero_for_clif_type(builder, self.ret_clif_ty);
+                builder.ins().return_(&[zero]);
+            }
+        }
         builder.switch_to_block(ok_blk);
         builder.seal_block(ok_blk);
         Ok(())
@@ -126,13 +137,13 @@ pub fn is_float_lit_expr(expr: &Expr) -> bool {
     }
 }
 
-pub fn emit_sub64_arith(
+pub fn emit_sub64_arith<M: ClifModule>(
     builder: &mut FunctionBuilder<'_>,
     op: BinOp,
     width: IntWidth,
     l: Value,
     r: Value,
-    trap: &mut TrapSink<'_, '_>,
+    trap: &mut TrapSink<'_, '_, M>,
 ) -> Result<Value, String> {
     let signed = width.is_signed();
     let clif_ty = clif_type_of(ClifScalar::Int(width));
@@ -176,13 +187,13 @@ pub fn emit_sub64_arith(
     Ok(builder.ins().ireduce(clif_ty, res64))
 }
 
-pub fn emit_i64_arith(
+pub fn emit_i64_arith<M: ClifModule>(
     builder: &mut FunctionBuilder<'_>,
     op: BinOp,
     signed: bool,
     l: Value,
     r: Value,
-    trap: &mut TrapSink<'_, '_>,
+    trap: &mut TrapSink<'_, '_, M>,
 ) -> Result<Value, String> {
     if signed {
         match op {
@@ -237,13 +248,13 @@ pub fn emit_i64_arith(
     }
 }
 
-pub fn emit_checked_div_rem(
+pub fn emit_checked_div_rem<M: ClifModule>(
     builder: &mut FunctionBuilder<'_>,
     op: BinOp,
     width: IntWidth,
     l: Value,
     r: Value,
-    trap: &mut TrapSink<'_, '_>,
+    trap: &mut TrapSink<'_, '_, M>,
 ) -> Result<Value, String> {
     let signed = width.is_signed();
     let clif_ty = clif_type_of(ClifScalar::Int(width));
@@ -286,13 +297,13 @@ pub fn emit_checked_div_rem(
     })
 }
 
-pub fn emit_checked_int_binop(
+pub fn emit_checked_int_binop<M: ClifModule>(
     builder: &mut FunctionBuilder<'_>,
     op: BinOp,
     width: IntWidth,
     l: Value,
     r: Value,
-    trap: &mut TrapSink<'_, '_>,
+    trap: &mut TrapSink<'_, '_, M>,
 ) -> Result<(Value, ClifScalar), String> {
     let signed = width.is_signed();
     match op {
@@ -328,11 +339,11 @@ pub fn emit_checked_int_binop(
     }
 }
 
-pub fn emit_checked_int_neg(
+pub fn emit_checked_int_neg<M: ClifModule>(
     builder: &mut FunctionBuilder<'_>,
     width: IntWidth,
     val: Value,
-    trap: &mut TrapSink<'_, '_>,
+    trap: &mut TrapSink<'_, '_, M>,
 ) -> Result<Value, String> {
     if !width.is_signed() {
         return Err(format!("cannot negate unsigned integer width `{width:?}`"));

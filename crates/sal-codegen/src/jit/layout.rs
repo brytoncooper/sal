@@ -2,7 +2,7 @@
 
 use super::choice::{ChoiceLayout, VariantFieldLayout, VariantLayout};
 use super::lower::{RecordFieldLayout, RecordLayout};
-use super::{ClifScalar, JitError, JitType, scalar_of_type_expr, unwrap_unit_type};
+use super::{JitError, JitType, scalar_of_type_expr, unwrap_unit_type};
 use sal_core::ast::{ChoiceDecl, RecordDecl, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -137,14 +137,9 @@ fn resolve_choice(st: &mut LayoutBuilder<'_>, name: &str) -> Result<u32, JitErro
         for field in &variant.fields {
             let (kind, field_size) = field_kind_and_size(st, &field.ty)?;
             let offset = offset_i32(cursor, name)?;
-            let scalar = match &kind {
-                JitType::Scalar(s) => *s,
-                JitType::Record(_) | JitType::Choice(_) => ClifScalar::Handle,
-            };
             fields.push(VariantFieldLayout {
                 name: field.name.clone(),
                 offset,
-                scalar,
                 kind,
             });
             cursor = checked_advance(cursor, field_size, name)?;

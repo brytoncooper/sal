@@ -10,11 +10,6 @@ pub mod diff_exec;
 pub mod diff_faults;
 pub mod diff_modes;
 pub mod diff_wave1;
-
-#[path = "gen.rs"]
-pub mod r#gen;
-
-pub mod gen_eval;
 pub mod gen_numeric;
 pub mod gen_rich;
 pub mod gen_wave1;

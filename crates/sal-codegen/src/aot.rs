@@ -1,29 +1,22 @@
 #![forbid(unsafe_code)]
 //! Standalone native AOT object file builder (`cranelift-object`) and system linker helpers.
 
-mod agg;
-mod dec_scope;
-mod decimal;
-mod expr;
-mod layout;
 mod link;
-mod lower;
-mod match_stmt;
-mod place;
 
 pub use link::build_runtime_staticlib;
 
-use crate::jit::{ClifScalar, clif_type_of, unwrap_unit_type};
-use cranelift_codegen::ir::{AbiParam, Signature, Type};
+use crate::jit::builtins::BuiltinCache;
+use crate::jit::checked::ClifTargetMode;
+use crate::jit::dec_scope::module_uses_decimal;
+use crate::jit::layout::build_aggregate_layouts;
+use crate::jit::lower::{LowerEnv, RecordLayout, lower_function};
+use crate::jit::{ChoiceLayout, JitError, JitType, clif_type_of, jit_type_of, unwrap_unit_type};
+use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_module::{FuncId, Linkage, Module as ClifModule};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use dec_scope::aot_module_uses_decimal;
-use decimal::AotRuntimeImports;
-use layout::{AotChoiceMeta, AotRecordMeta, AotTypeKind, build_aggregate_layouts, classify_aot_type};
 use link::{object_needs_sal_runtime, run_tool_capture};
-use lower::{AotContext, AotFnMeta, lower_object_fn};
 use sal_core::ast::{ChoiceDecl, FnDecl, FnSig, Item, Module, ParamMode, RecordDecl, TypeExpr};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -62,23 +55,25 @@ pub struct AotArtifact {
     pub exports: Vec<String>,
 }
 
-struct DeclaredObjectFns<'a> {
-    funcs: BTreeMap<String, AotFnMeta<'a>>,
-    ordered: Vec<(&'a FnDecl, FuncId, Signature)>,
-}
-
 struct CollectedItems<'a> {
     units: BTreeMap<String, TypeExpr>,
-    records: Vec<&'a RecordDecl>,
-    choices: Vec<&'a ChoiceDecl>,
+    record_decls: BTreeMap<String, RecordDecl>,
+    choice_decls: BTreeMap<String, ChoiceDecl>,
     extern_fns: Vec<&'a FnSig>,
     fns: Vec<&'a FnDecl>,
 }
 
+struct DeclaredObjectFns<'a> {
+    func_ids: BTreeMap<String, FuncId>,
+    fn_sigs: BTreeMap<String, &'a FnSig>,
+    ordered: Vec<(&'a FnDecl, FuncId, Signature, JitType)>,
+    exports: Vec<String>,
+}
+
 fn collect_module_items(sal_mod: &Module) -> CollectedItems<'_> {
     let mut units = BTreeMap::new();
-    let mut records = Vec::new();
-    let mut choices = Vec::new();
+    let mut record_decls = BTreeMap::new();
+    let mut choice_decls = BTreeMap::new();
     let mut extern_fns = Vec::new();
     let mut fns = Vec::new();
     for item in &sal_mod.items {
@@ -86,8 +81,12 @@ fn collect_module_items(sal_mod: &Module) -> CollectedItems<'_> {
             Item::Unit(u) => {
                 units.insert(u.name.clone(), u.base.clone());
             }
-            Item::Record(r) => records.push(r),
-            Item::Choice(c) => choices.push(c),
+            Item::Record(r) => {
+                record_decls.insert(r.name.clone(), r.clone());
+            }
+            Item::Choice(c) => {
+                choice_decls.insert(c.name.clone(), c.clone());
+            }
             Item::ExternFn(sig) => extern_fns.push(sig),
             Item::Fn(f) => fns.push(f),
             Item::Interface(_) => {}
@@ -95,8 +94,8 @@ fn collect_module_items(sal_mod: &Module) -> CollectedItems<'_> {
     }
     CollectedItems {
         units,
-        records,
-        choices,
+        record_decls,
+        choice_decls,
         extern_fns,
         fns,
     }
@@ -104,81 +103,68 @@ fn collect_module_items(sal_mod: &Module) -> CollectedItems<'_> {
 
 fn declare_object_functions<'a>(
     obj_mod: &mut ObjectModule,
-    extern_fns: &[&'a FnSig],
-    fn_decls: &[&'a FnDecl],
-    units: &BTreeMap<String, TypeExpr>,
-    records: &BTreeMap<String, AotRecordMeta>,
-    choices: &BTreeMap<String, AotChoiceMeta>,
+    items: &CollectedItems<'a>,
+    records: &BTreeMap<String, RecordLayout>,
+    choices: &BTreeMap<String, ChoiceLayout>,
     ptr_ty: Type,
 ) -> Result<DeclaredObjectFns<'a>, AotError> {
-    let make_sig = |obj: &ObjectModule, sig: &FnSig, is_extern: bool| {
-        let mut clif_sig = obj.make_signature();
+    let make_sig = |m: &ObjectModule, sig: &FnSig, is_extern: bool| {
+        let mut clif_sig = m.make_signature();
         for p in &sig.params {
-            let ty = match classify_aot_type(&p.ty, units, records, choices) {
-                AotTypeKind::Record(_) | AotTypeKind::Choice(_) => ptr_ty,
-                AotTypeKind::Scalar(_) if p.mode == ParamMode::Edit => ptr_ty,
-                AotTypeKind::Scalar(s) => clif_type_of(s),
+            let jty = jit_type_of(&p.ty, &items.units, records, choices);
+            let ty = match &jty {
+                JitType::Scalar(_) if p.mode == ParamMode::Edit => ptr_ty,
+                JitType::Scalar(s) => clif_type_of(*s),
+                JitType::Record(_) | JitType::Choice(_) => ptr_ty,
             };
             clif_sig.params.push(AbiParam::new(ty));
         }
-        let ret_kind = classify_aot_type(&sig.ret, units, records, choices);
-        let ret_scalar = match &ret_kind {
-            AotTypeKind::Record(_) | AotTypeKind::Choice(_) => {
+        let ret_ty = jit_type_of(&sig.ret, &items.units, records, choices);
+        match &ret_ty {
+            JitType::Record(_) | JitType::Choice(_) => {
                 clif_sig.params.push(AbiParam::new(ptr_ty));
-                clif_sig
-                    .returns
-                    .push(AbiParam::new(clif_type_of(ClifScalar::Handle)));
-                ClifScalar::Handle
+                clif_sig.returns.push(AbiParam::new(types::I64));
             }
-            AotTypeKind::Scalar(s) => {
-                let is_extern_unit = is_extern
-                    && matches!(unwrap_unit_type(&sig.ret, units), TypeExpr::Named(n) if n == "Unit");
-                if !is_extern_unit {
-                    clif_sig.returns.push(AbiParam::new(clif_type_of(*s)));
-                }
-                *s
-            }
-        };
-        (clif_sig, ret_kind, ret_scalar)
+            JitType::Scalar(_)
+                if is_extern
+                    && matches!(unwrap_unit_type(&sig.ret, &items.units), TypeExpr::Named(n) if n == "Unit") => {}
+            JitType::Scalar(s) => clif_sig.returns.push(AbiParam::new(clif_type_of(*s))),
+        }
+        (clif_sig, ret_ty)
     };
 
-    let mut funcs = BTreeMap::new();
-    for ext in extern_fns {
-        let (sig, ret_kind, ret_scalar) = make_sig(obj_mod, ext, true);
+    let mut func_ids = BTreeMap::new();
+    let mut fn_sigs = BTreeMap::new();
+    for ext in &items.extern_fns {
+        let (sig, _) = make_sig(obj_mod, ext, true);
         let id = obj_mod
             .declare_function(&ext.name, Linkage::Import, &sig)
             .map_err(|e| AotError::Module(format!("import `{}`: {e}", ext.name)))?;
-        funcs.insert(
-            ext.name.clone(),
-            AotFnMeta {
-                sig: ext,
-                id,
-                ret_kind,
-                ret_scalar,
-            },
-        );
+        func_ids.insert(ext.name.clone(), id);
+        fn_sigs.insert(ext.name.clone(), *ext);
     }
-    let mut ordered = Vec::with_capacity(fn_decls.len());
-    for f in fn_decls {
-        let (sig, ret_kind, ret_scalar) = make_sig(obj_mod, &f.sig, false);
+
+    let mut ordered = Vec::with_capacity(items.fns.len());
+    let mut exports = Vec::with_capacity(items.fns.len());
+    for f in &items.fns {
+        let (sig, ret_ty) = make_sig(obj_mod, &f.sig, false);
         let id = obj_mod
             .declare_function(&f.sig.name, Linkage::Export, &sig)
-            .map_err(|e| AotError::Module(e.to_string()))?;
-        funcs.insert(
-            f.sig.name.clone(),
-            AotFnMeta {
-                sig: &f.sig,
-                id,
-                ret_kind,
-                ret_scalar,
-            },
-        );
-        ordered.push((*f, id, sig));
+            .map_err(|e| AotError::Module(format!("declare `{}`: {e}", f.sig.name)))?;
+        func_ids.insert(f.sig.name.clone(), id);
+        fn_sigs.insert(f.sig.name.clone(), &f.sig);
+        ordered.push((*f, id, sig, ret_ty));
+        exports.push(f.sig.name.clone());
     }
-    Ok(DeclaredObjectFns { funcs, ordered })
+    Ok(DeclaredObjectFns {
+        func_ids,
+        fn_sigs,
+        ordered,
+        exports,
+    })
 }
 
-/// Compile a verified SAL [`Module`] into a standalone PIC native object file (`.o`).
+/// Compile a checked SAL module into a standalone relocatable native object file (`.o`).
 pub fn compile_module_object(sal_mod: &Module) -> Result<AotArtifact, AotError> {
     let start = Instant::now();
     let mut flag_builder = settings::builder();
@@ -188,8 +174,8 @@ pub fn compile_module_object(sal_mod: &Module) -> Result<AotArtifact, AotError> 
     flag_builder
         .set("is_pic", "true")
         .map_err(|e| AotError::Isa(e.to_string()))?;
-    let isa = cranelift_native::builder()
-        .map_err(|e| AotError::Isa(e.to_string()))?
+    let isa_builder = cranelift_native::builder().map_err(|e| AotError::Isa(e.to_string()))?;
+    let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| AotError::Isa(e.to_string()))?;
     let target_triple = isa.triple().to_string();
@@ -203,54 +189,50 @@ pub fn compile_module_object(sal_mod: &Module) -> Result<AotArtifact, AotError> 
     .map_err(|e| AotError::Module(e.to_string()))?;
     let mut obj_mod = ObjectModule::new(builder);
 
-    let items = collect_module_items(sal_mod);
-    let layouts = build_aggregate_layouts(&items.records, &items.choices, &items.units)?;
-    let module_uses_decimal = aot_module_uses_decimal(sal_mod, &layouts, &items.units);
-    let declared = declare_object_functions(
-        &mut obj_mod,
-        &items.extern_fns,
-        &items.fns,
-        &items.units,
-        &layouts.records,
-        &layouts.choices,
-        ptr_ty,
-    )?;
-
-    let aot_ctx = AotContext {
-        units: &items.units,
-        records: &layouts.records,
-        choices: &layouts.choices,
-        variants: &layouts.variants,
-        funcs: &declared.funcs,
-        ptr_ty,
-        module_uses_decimal,
+    let map_err = |err: JitError| match err {
+        JitError::Isa(m) => AotError::Isa(m),
+        JitError::Lower { function, message } => AotError::Lower { function, message },
+        other => AotError::Module(other.to_string()),
     };
-    let mut rt_imports = AotRuntimeImports::new();
+
+    let items = collect_module_items(sal_mod);
+    let (records, choices, variants) =
+        build_aggregate_layouts(&items.units, &items.record_decls, &items.choice_decls)
+            .map_err(map_err)?;
+    let declared = declare_object_functions(&mut obj_mod, &items, &records, &choices, ptr_ty)?;
+    let env = LowerEnv {
+        units: &items.units,
+        records: &records,
+        record_decls: &items.record_decls,
+        choice_decls: &items.choice_decls,
+        choices: &choices,
+        variants: &variants,
+        func_ids: &declared.func_ids,
+        fn_sigs: &declared.fn_sigs,
+        ptr_ty,
+        frontend_config,
+        module_uses_decimal: module_uses_decimal(sal_mod),
+        mode: ClifTargetMode::Aot,
+    };
+    let mut builtins = BuiltinCache::new(ClifTargetMode::Aot.data_linkage());
     let mut clif_ctx = obj_mod.make_context();
     let mut fn_ctx = FunctionBuilderContext::new();
-    let mut exports = Vec::with_capacity(declared.ordered.len());
-
-    for (decl, func_id, sig) in declared.ordered {
-        let name = &decl.sig.name;
-        let Some(meta) = declared.funcs.get(name) else {
-            return Err(AotError::Module(format!("missing metadata for `{name}`")));
-        };
+    for (decl, func_id, sig, ret_ty) in declared.ordered {
         clif_ctx.func.signature = sig;
-        lower_object_fn(
+        lower_function(
             &mut clif_ctx.func,
             &mut fn_ctx,
             &mut obj_mod,
-            &aot_ctx,
-            &mut rt_imports,
+            &env,
+            &mut builtins,
             decl,
-            meta,
-            frontend_config,
-        )?;
+            ret_ty,
+        )
+        .map_err(map_err)?;
         obj_mod
             .define_function(func_id, &mut clif_ctx)
-            .map_err(|e| AotError::Module(format!("define `{name}`: {e}")))?;
+            .map_err(|e| AotError::Module(format!("define `{}`: {e}", decl.sig.name)))?;
         obj_mod.clear_context(&mut clif_ctx);
-        exports.push(name.clone());
     }
 
     let product = obj_mod.finish();
@@ -261,7 +243,7 @@ pub fn compile_module_object(sal_mod: &Module) -> Result<AotArtifact, AotError> 
         object_bytes,
         target_triple,
         compile_micros: start.elapsed().as_micros(),
-        exports,
+        exports: declared.exports,
     })
 }
 

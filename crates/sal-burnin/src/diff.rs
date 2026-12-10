@@ -4,8 +4,8 @@ use crate::bigdec::verify_decimal_oracle_batch;
 use crate::diff_exec::{AotRtCache, node_available, run_wasm_f64_batch, run_wasm_i64_batch};
 use crate::diff_modes::{run_emit_step, run_rich_and_negative_step};
 use crate::diff_wave1::run_decimal_diff_case;
-use crate::r#gen::{generate_core_program, render_core_sal};
-use crate::gen_eval::eval_core_program;
+use crate::gen_ast::{generate_ast_program, render_ast_program};
+use crate::gen_ast_eval::eval_ast_program;
 use crate::gen_numeric::{generate_float_case, generate_width_case};
 use crate::rng::Rng;
 use crate::shrink::BugRegistry;
@@ -236,10 +236,13 @@ fn run_core_and_width_batch(
     let mut pending: Vec<PendingWasm> = Vec::with_capacity(10);
 
     for idx in 0..6 {
-        let seed = rng.next_u64();
-        let prog = generate_core_program(rng, seed, idx % 2 == 0);
-        let src = render_core_sal(&prog);
-        let expected = eval_core_program(&prog);
+        let prog = loop {
+            let seed = rng.next_u64();
+            let cand = generate_ast_program(rng, seed, idx % 2 == 0);
+            if !cand.use_decimal { break cand; }
+        };
+        let src = render_ast_program(&prog);
+        let expected = eval_ast_program(&prog).ok();
         run_single_i64_case(&format!("core_{idx}"), prog.seed, src, expected, cfg, bugs, &mut pending);
     }
     for idx in 0..4 {

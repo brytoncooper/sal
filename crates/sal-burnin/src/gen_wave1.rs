@@ -1,43 +1,11 @@
 //! Wave 1 generators for `sal-burnin`: nested Record/Choice differential cases,
 //! scalar `edit` parity cases, rich multi-target host emitter cases, and WGSL GPU valid + illegal cases.
 
-use crate::r#gen::{ArithOp, ExprNode};
 use crate::gen_rich::{EmitSupportedCase, RichJitCase};
 use crate::rng::Rng;
 
 /// Replace a pure compile-time-constant zero divisor with a runtime zero (`v - v`)
 /// so Stage 0 static div-by-zero rejection does not block runtime div-by-zero trap testing.
-pub(crate) fn prevent_const_zero_div(rhs: ExprNode, vars: &[String]) -> ExprNode {
-    fn eval_const(e: &ExprNode) -> Option<i128> {
-        match e {
-            ExprNode::Const(n) => Some(i128::from(*n)),
-            ExprNode::Neg(x) => eval_const(x)?.checked_neg(),
-            ExprNode::Bin(op, l, r) => {
-                let (a, b) = (eval_const(l)?, eval_const(r)?);
-                match op {
-                    ArithOp::Add => a.checked_add(b),
-                    ArithOp::Sub => a.checked_sub(b),
-                    ArithOp::Mul => a.checked_mul(b),
-                    ArithOp::Div => if b == 0 { None } else { a.checked_div(b) },
-                    ArithOp::Rem => if b == 0 { None } else { a.checked_rem(b) },
-                }
-            }
-            _ => None,
-        }
-    }
-    if eval_const(&rhs) == Some(0) {
-        if let Some(v) = vars.first() {
-            return ExprNode::Bin(
-                ArithOp::Sub,
-                Box::new(ExprNode::Var(v.clone())),
-                Box::new(ExprNode::Var(v.clone())),
-            );
-        }
-        return ExprNode::Const(1);
-    }
-    rhs
-}
-
 /// Generates a SAL module with nested `Record` inside `Record`, payload `Choice` containing
 /// nested `Record`, `Record` holding a `Choice`, nested `edit` paths, self-aliasing updates,
 /// and exhaustive `match` with an exact `i64` oracle (`Ref == JIT == WASM == AOT`).

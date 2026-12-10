@@ -2,6 +2,7 @@
 //! Core language-agnostic, zero-I/O frontend for SAL (Symbol-Addressed Language).
 
 pub mod ast;
+pub mod builtins;
 pub mod checker;
 pub mod contract;
 pub mod lexer;
@@ -13,6 +14,7 @@ pub use ast::{
     InterfaceDecl, Item, MatchArm, Module, Param, ParamMode, Pattern, RecordDecl, Span, Stmt,
     TypeExpr, UnaryOp, UnitDecl,
 };
+pub use builtins::{BUILTIN_SPECS, BuiltinSpec, lookup_builtin};
 pub use checker::{CheckError, Diagnostic, check_module, check_symbol_against};
 pub use contract::{SymbolContract, SymbolRef, SymbolRefKind, extract_contract, extract_refs};
 pub use lexer::{LexError, Token, TokenKind, tokenize};

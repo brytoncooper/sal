@@ -6,12 +6,13 @@ use super::lower::{FnLowerer, LocalSlot};
 use super::numeric::{lower_decimal_binop, lower_numeric_cast};
 use super::{ClifScalar, JitError, JitType, clif_type_of, scalar_of_type_expr};
 use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_module::Module as ClifModule;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value, types};
 use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
 
-pub fn lower_dec_int_lit(
-    lowerer: &mut FnLowerer<'_, '_, '_>,
+pub fn lower_dec_int_lit<M: ClifModule>(
+    lowerer: &mut FnLowerer<'_, '_, '_, M>,
     val: i128,
 ) -> Result<(Value, ClifScalar), JitError> {
     let h = if let Ok(v64) = i64::try_from(val) {
@@ -37,8 +38,8 @@ pub fn lower_dec_int_lit(
     Ok((h, ClifScalar::Decimal))
 }
 
-fn lower_unary_expr(
-    lowerer: &mut FnLowerer<'_, '_, '_>,
+fn lower_unary_expr<M: ClifModule>(
+    lowerer: &mut FnLowerer<'_, '_, '_, M>,
     op: UnaryOp,
     expr: &Expr,
     hint: Option<ClifScalar>,
@@ -100,10 +101,11 @@ fn lower_unary_expr(
                 ClifScalar::Int(w) => {
                     let ret_clif_ty = lowerer.ret_clif_ty();
                     let fn_name = lowerer.fn_name;
-                    let mut trap = TrapSink::Jit {
+                    let mut trap = TrapSink {
+                        mode: lowerer.env.mode,
                         fn_name,
                         ret_clif_ty,
-                        jit_module: lowerer.jit_module,
+                        module: lowerer.jit_module,
                         builtins: lowerer.builtins,
                     };
                     let res = emit_checked_int_neg(lowerer.builder, w, v, &mut trap)
@@ -124,7 +126,7 @@ fn lower_unary_expr(
     }
 }
 
-impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
+impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
     fn lower_binary_op(
         &mut self,
         op: BinOp,
@@ -196,6 +198,7 @@ impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
         };
         match lt {
             ClifScalar::Decimal => lower_decimal_binop(
+                self.env.mode,
                 fn_name,
                 ret_clif_ty,
                 op,
@@ -209,19 +212,21 @@ impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
                 emit_float_binop_shared(self.builder, op, lt, l, r).map_err(map_err)
             }
             ClifScalar::Int(w) => {
-                let mut trap = TrapSink::Jit {
+                let mut trap = TrapSink {
+                    mode: self.env.mode,
                     fn_name,
                     ret_clif_ty,
-                    jit_module: self.jit_module,
+                    module: self.jit_module,
                     builtins: self.builtins,
                 };
                 emit_checked_int_binop(self.builder, op, w, l, r, &mut trap).map_err(map_err)
             }
             ClifScalar::Bool | ClifScalar::Bytes | ClifScalar::Handle => {
-                let mut trap = TrapSink::Jit {
+                let mut trap = TrapSink {
+                    mode: self.env.mode,
                     fn_name,
                     ret_clif_ty,
-                    jit_module: self.jit_module,
+                    module: self.jit_module,
                     builtins: self.builtins,
                 };
                 emit_checked_int_binop(self.builder, op, IntWidth::Int64, l, r, &mut trap)
@@ -244,6 +249,7 @@ impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
             self.lower_scalar_expr(expr)?
         };
         lower_numeric_cast(
+            self.env.mode,
             self.fn_name,
             self.ret_clif_ty(),
             val,

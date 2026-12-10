@@ -35,16 +35,7 @@ pub enum EmitTarget {
 
 impl EmitTarget {
     pub fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "c" | "c11" => Some(Self::C),
-            "rs" | "rust" => Some(Self::Rust),
-            "swift" => Some(Self::Swift),
-            "kt" | "kotlin" => Some(Self::Kotlin),
-            "js" | "ts" | "javascript" => Some(Self::Js),
-            "st" | "plc" | "iec" => Some(Self::St),
-            "wgsl" => Some(Self::Wgsl),
-            _ => None,
-        }
+        crate::targets::parse_emit_target(s)
     }
 }
 

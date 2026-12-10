@@ -3,14 +3,15 @@ mod calls;
 pub(crate) mod checked;
 pub(crate) mod checked_cast;
 pub(crate) mod choice;
-mod dec_scope;
+pub(crate) mod dec_scope;
 mod expr;
-mod layout;
-mod lower;
+pub(crate) mod layout;
+pub(crate) mod lower;
 mod numeric;
 
 use builtins::BuiltinCache;
-pub(crate) use choice::{ChoiceLayout, copy_slot_bytes};
+use checked::ClifTargetMode;
+pub(crate) use choice::ChoiceLayout;
 use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_codegen::settings::{self, Configurable};
@@ -19,10 +20,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module as ClifModule};
 use layout::build_aggregate_layouts;
 use lower::{LowerEnv, RecordLayout, lower_function};
-pub(crate) use numeric::{
-    ClifScalar, clif_type_of, lower_zero_scalar, narrow_i64_to_scalar, scalar_of_type_expr,
-    widen_int_to_i64,
-};
+pub(crate) use numeric::{ClifScalar, clif_type_of, scalar_of_type_expr};
 use sal_core::ast::{ChoiceDecl, FnDecl, FnSig, Item, Module, ParamMode, RecordDecl, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -337,9 +335,9 @@ impl<'a> JitBuildState<'a> {
             units: &self.units, records: &self.records, record_decls: &self.record_decls,
             choice_decls: &self.choice_decls, choices: &self.choices, variants: &self.variants,
             func_ids: &func_ids, fn_sigs: &fn_sigs, ptr_ty: self.ptr_ty,
-            frontend_config: self.frontend_config, module_uses_decimal: self.module_uses_decimal,
+            frontend_config: self.frontend_config, module_uses_decimal: self.module_uses_decimal, mode: ClifTargetMode::Jit,
         };
-        let mut builtin_cache = BuiltinCache::new();
+        let mut builtin_cache = BuiltinCache::new(ClifTargetMode::Jit.data_linkage());
         let mut ctx = self.jit_module.make_context();
         let mut fn_ctx = FunctionBuilderContext::new();
         for (f, func_id, sig, ret_ty) in declared {
@@ -396,9 +394,9 @@ mod tests {
             units: &state.units, records: &state.records, record_decls: &state.record_decls,
             choice_decls: &state.choice_decls, choices: &state.choices, variants: &state.variants,
             func_ids: &func_ids, fn_sigs: &fn_sigs, ptr_ty: state.ptr_ty,
-            frontend_config: state.frontend_config, module_uses_decimal: state.module_uses_decimal,
+            frontend_config: state.frontend_config, module_uses_decimal: state.module_uses_decimal, mode: ClifTargetMode::Jit,
         };
-        let mut cache = BuiltinCache::new();
+        let mut cache = BuiltinCache::new(ClifTargetMode::Jit.data_linkage());
         let mut ctx = state.jit_module.make_context();
         let mut fn_ctx = FunctionBuilderContext::new();
         for (f, sig, ret_ty) in declared {

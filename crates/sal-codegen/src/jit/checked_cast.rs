@@ -5,14 +5,15 @@ use super::numeric::{ClifScalar, clif_type_of, narrow_i64_to_scalar, widen_int_t
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{InstBuilder, TrapCode, Value, types};
 use cranelift_frontend::FunctionBuilder;
+use cranelift_module::Module as ClifModule;
 use sal_core::numeric::IntWidth;
 
-pub fn emit_checked_int_cast(
+pub fn emit_checked_int_cast<M: ClifModule>(
     builder: &mut FunctionBuilder<'_>,
     val: Value,
     sw: IntWidth,
     dw: IntWidth,
-    trap: &mut TrapSink<'_, '_>,
+    trap: &mut TrapSink<'_, '_, M>,
 ) -> Result<Value, String> {
     if sw == dw {
         return Ok(val);
@@ -89,12 +90,12 @@ pub fn float_to_int_bounds_f64(dw: IntWidth) -> (FloatCC, f64, f64) {
     }
 }
 
-pub fn emit_checked_float_to_int(
+pub fn emit_checked_float_to_int<M: ClifModule>(
     builder: &mut FunctionBuilder<'_>,
     val: Value,
     is_f32: bool,
     dw: IntWidth,
-    trap: &mut TrapSink<'_, '_>,
+    trap: &mut TrapSink<'_, '_, M>,
 ) -> Result<Value, String> {
     let (lo_cc, lo_val, hi_val) = if is_f32 {
         let (cc, lo, hi) = float_to_int_bounds_f32(dw);
@@ -122,12 +123,12 @@ pub fn emit_checked_float_to_int(
     })
 }
 
-pub fn emit_non_dec_cast(
+pub fn emit_non_dec_cast<M: ClifModule>(
     builder: &mut FunctionBuilder<'_>,
     val: Value,
     src: ClifScalar,
     dst: ClifScalar,
-    trap: &mut TrapSink<'_, '_>,
+    trap: &mut TrapSink<'_, '_, M>,
 ) -> Result<Value, String> {
     if src == dst {
         return Ok(val);

@@ -13,8 +13,8 @@ use crate::diff_wave1::{
     classify_aot_i64_failure, classify_aot_rt_i64_failure, record_aot_error, run_agg_parity_case,
     run_scalar_edit_parity_case, run_wgsl_emit_checks,
 };
-use crate::r#gen::{generate_core_program, render_core_sal};
-use crate::gen_eval::eval_core_program;
+use crate::gen_ast::{generate_ast_program, render_ast_program};
+use crate::gen_ast_eval::eval_ast_program;
 use crate::gen_numeric::generate_decimal_case;
 use crate::gen_rich::{
     generate_emit_edge_case, generate_emit_supported_case, generate_emit_unsupported_case,
@@ -276,7 +276,7 @@ pub fn run_aot_worker(
                 let (src, expected) = match bucket {
                     0 => { let r = generate_rich_jit_case(&mut rng, case_seed); (r.source, Some(r.expected)) }
                     1 => { let n = generate_nested_agg_case(&mut rng, case_seed); (n.source, Some(n.expected)) }
-                    _ => { let p = generate_core_program(&mut rng, case_seed, false); (render_core_sal(&p), eval_core_program(&p)) }
+                    _ => { let p = loop { let s = rng.next_u64(); let c = generate_ast_program(&mut rng, s, false); if !c.use_decimal { break c; } }; (render_ast_program(&p), eval_ast_program(&p).ok()) }
                 };
                 if let Some(exp) = expected && let Ok(m) = parse_module(&src) && check_module(&m).is_ok() {
                     match compile_module_object(&m) {

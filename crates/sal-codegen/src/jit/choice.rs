@@ -1,16 +1,15 @@
 use super::lower::{FnLowerer, LocalSlot, SlotAddr};
-use super::{ClifScalar, JitError, JitType, clif_type_of, jit_type_of, scalar_of_type_expr};
+use super::{JitError, JitType, clif_type_of, jit_type_of};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, types};
 use cranelift_frontend::FunctionBuilder;
-use sal_core::ast::{CallArg, ChoiceDecl, Expr, MatchArm, Pattern, TypeExpr};
-use std::collections::BTreeMap;
+use cranelift_module::Module as ClifModule;
+use sal_core::ast::{CallArg, Expr, MatchArm, Pattern};
 
 #[derive(Debug, Clone)]
 pub struct VariantFieldLayout {
     pub name: String,
     pub offset: i32,
-    pub scalar: ClifScalar,
     pub(crate) kind: JitType,
 }
 
@@ -25,37 +24,6 @@ pub struct VariantLayout {
 pub struct ChoiceLayout {
     pub variants: Vec<VariantLayout>,
     pub size_bytes: u32,
-}
-
-impl ChoiceLayout {
-    pub fn from_decl(decl: &ChoiceDecl, units: &BTreeMap<String, TypeExpr>) -> Self {
-        let mut variants = Vec::with_capacity(decl.variants.len());
-        let mut max_fields = 0usize;
-        for (tag_idx, variant) in decl.variants.iter().enumerate() {
-            max_fields = max_fields.max(variant.fields.len());
-            let fields = variant
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(field_idx, field)| {
-                    let scalar = scalar_of_type_expr(&field.ty, units);
-                    VariantFieldLayout {
-                        name: field.name.clone(),
-                        offset: ((field_idx + 1) as i32) * 8,
-                        scalar,
-                        kind: JitType::Scalar(scalar),
-                    }
-                })
-                .collect();
-            variants.push(VariantLayout {
-                name: variant.name.clone(),
-                tag: tag_idx as i64,
-                fields,
-            });
-        }
-        let size_bytes = ((1 + max_fields) as u32) * 8;
-        Self { variants, size_bytes }
-    }
 }
 
 pub fn offset_ptr(builder: &mut FunctionBuilder<'_>, ptr: Value, off: i32) -> Value {
@@ -80,7 +48,7 @@ pub fn copy_slot_bytes(
     }
 }
 
-impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
+impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
     pub fn store_variant_fields(
         &mut self,
         choice_name: &str,

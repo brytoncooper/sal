@@ -1,6 +1,6 @@
 //! Record field access, record/choice argument passing, and function/builtin call lowering.
 
-use super::builtins::lookup_builtin;
+use super::checked::ClifTargetMode;
 use super::choice::{copy_slot_bytes, offset_ptr};
 use super::lower::{FnLowerer, LocalSlot, RecordLayout};
 use super::numeric::narrow_i64_to_scalar;
@@ -8,12 +8,13 @@ use super::{ClifScalar, JitError, JitType, clif_type_of, jit_type_of, scalar_of_
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, types};
 use cranelift_frontend::Variable;
 use cranelift_module::Module as ClifModule;
+use sal_core::builtins::lookup_builtin;
 use sal_core::ast::{CallArg, Expr, ParamMode};
 use sal_core::checker::builtin_fn_sig;
 use sal_core::numeric::IntWidth;
 
-fn store_record_fields(
-    lowerer: &mut FnLowerer<'_, '_, '_>,
+fn store_record_fields<M: ClifModule>(
+    lowerer: &mut FnLowerer<'_, '_, '_, M>,
     callee: &str,
     layout: &RecordLayout,
     args: &[CallArg],
@@ -38,8 +39,8 @@ fn store_record_fields(
     Ok(())
 }
 
-fn lower_call_arg(
-    lowerer: &mut FnLowerer<'_, '_, '_>,
+fn lower_call_arg<M: ClifModule>(
+    lowerer: &mut FnLowerer<'_, '_, '_, M>,
     arg: &CallArg,
     param_ty: &JitType,
     param_mode: ParamMode,
@@ -117,7 +118,7 @@ fn lower_call_arg(
     }
 }
 
-impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
+impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
     pub fn store_field_value(
         &mut self,
         owner: &str,
@@ -330,7 +331,9 @@ impl<'a, 'b, 'c> FnLowerer<'a, 'b, 'c> {
             let call = self.builder.ins().call(func_ref, &call_vals);
             let ret_scalar = scalar_of_type_expr(&sig.ret, self.env.units);
             let res = self.builder.inst_results(call).first().copied();
-            self.bail_if_arith_error()?;
+            if self.env.mode == ClifTargetMode::Jit || callee.starts_with("sal_rt_dec_") {
+                self.bail_if_arith_error()?;
+            }
             for (var, scalar, slot_addr) in writebacks {
                 let reloaded = self.builder.ins().load(clif_type_of(scalar), MemFlagsData::trusted(), slot_addr, 0);
                 self.builder.def_var(var, reloaded);
