@@ -6,7 +6,10 @@ use sace_model::{
     Container, ContainerId, Contract, ProjectedContainer, Snapshot, SymbolId, SymbolMapEntry,
     SymbolVersion,
 };
-use sal_core::{Item, extract_contract, parse_module, pretty_print_item};
+use sal_core::{
+    Item, Module, SymbolContract, extract_contract, extract_module_contracts, parse_item,
+    parse_module, pretty_print_item,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -88,6 +91,22 @@ pub fn load_source_snapshot(path_meta: &str, src: &str) -> Result<Snapshot, Stri
     let mut files = BTreeMap::new();
     files.insert(path_meta.to_string(), src.to_string());
     load_map_snapshot(&files)
+}
+
+/// Contracts for every live SAL symbol, with facts derived over the whole snapshot.
+pub fn load_symbol_contracts(
+    snapshot: &Snapshot,
+) -> Result<BTreeMap<SymbolId, SymbolContract>, String> {
+    let mut ids = Vec::new();
+    let mut items = Vec::new();
+    for (id, sv) in snapshot.live_symbols() {
+        if sv.language == LANGUAGE {
+            items.push(parse_item(&sv.body).map_err(|e| format!("{id}: {e}"))?);
+            ids.push(id.clone());
+        }
+    }
+    let contracts = extract_module_contracts(&Module { items });
+    Ok(ids.into_iter().zip(contracts).collect())
 }
 
 fn collect_sal_files(

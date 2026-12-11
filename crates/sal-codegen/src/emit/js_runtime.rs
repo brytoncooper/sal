@@ -87,12 +87,13 @@ pub fn emit_js_return(
             } else if st.ensures.is_empty() {
                 let _ = writeln!(out, "{pad}return {v};");
             } else {
+                let res_name = st.result_name;
                 let mut ens_locals = st.locals.clone();
-                ens_locals.insert("sal_res".to_string(), st.ret_ty.clone());
+                ens_locals.insert(res_name.to_string(), st.ret_ty.clone());
                 let _ = writeln!(out, "{pad}{{");
-                let _ = writeln!(out, "{pad}  const sal_res = {v};");
+                let _ = writeln!(out, "{pad}  const {res_name} = {v};");
                 emit_js_ensures_checks(out, st.ensures, indent + 2, st.ctx, &ens_locals)?;
-                let _ = writeln!(out, "{pad}  return sal_res;");
+                let _ = writeln!(out, "{pad}  return {res_name};");
                 let _ = writeln!(out, "{pad}}}");
             }
         }

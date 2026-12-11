@@ -82,12 +82,13 @@ pub fn emit_kt_return(
                 let _ = writeln!(out, "{pad}return {v}");
             } else {
                 let kty = kt_type(fc.fn_ret, fc.ctx)?;
+                let res_name = fc.result_name;
                 let mut ens_locals = fc.locals.clone();
-                ens_locals.insert("sal_res".to_string(), fc.fn_ret.clone());
+                ens_locals.insert(res_name.to_string(), fc.fn_ret.clone());
                 let _ = writeln!(out, "{pad}return run {{");
-                let _ = writeln!(out, "{pad}    val sal_res: {kty} = {v}");
+                let _ = writeln!(out, "{pad}    val {res_name}: {kty} = {v}");
                 emit_kt_ensures_checks(out, fc.ensures, indent + 4, fc.ctx, &ens_locals)?;
-                let _ = writeln!(out, "{pad}    sal_res");
+                let _ = writeln!(out, "{pad}    {res_name}");
                 let _ = writeln!(out, "{pad}}}");
             }
         }

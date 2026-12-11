@@ -133,13 +133,7 @@ pub fn emit_check_arith_error(emitter: &mut WasmEmitter<'_>) {
     emitter.code.i64_const(0);
     emitter.code.op(0x52);
     emitter.code.if_void();
-    if let Some(mark) = emitter.dec_mark {
-        emitter.code.local_get(mark);
-        emitter.code.i64_const(-1);
-        emitter.call_rt("sal_rt_dec_release_from");
-        emitter.code.drop_();
-    }
-    emitter.code.unreachable();
+    emitter.emit_wasm_trap_cleanup();
     emitter.code.end();
 }
 

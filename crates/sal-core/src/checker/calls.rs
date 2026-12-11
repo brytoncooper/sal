@@ -1,4 +1,5 @@
-use super::builtins::check_builtin_variant_call;
+use super::builtins::{check_array_builtin_call, check_builtin_variant_call};
+use super::exprs::{collect_expr_root_vars, expr_contains_try};
 use super::{FnChecker, table};
 use crate::ast::{CallArg, Expr, Field, FnSig, Param, ParamMode, Span, TypeExpr};
 use std::collections::BTreeSet;
@@ -6,8 +7,8 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 struct CallAliasTracker {
     edit_roots: BTreeSet<String>,
+    taken_roots: BTreeSet<String>,
     all_roots: BTreeSet<String>,
-    moved_vars: Vec<String>,
 }
 
 impl<'a> FnChecker<'a> {
@@ -32,14 +33,35 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    fn check_call_arg_value(&mut self, sig: &FnSig, arg: &CallArg, param: &Param) {
+    fn check_try_with_must_args(&mut self, args: &[CallArg], arg_is_must: &[bool], span: Span) {
+        // @sace-calls expr_contains_try
+        let has_try: Vec<bool> = args.iter().map(|a| expr_contains_try(&a.expr)).collect();
+        let conflict = has_try.iter().enumerate().any(|(i, &is_try)| {
+            is_try
+                && arg_is_must
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &is_must)| i != j && is_must)
+        });
+        if conflict {
+            self.push(
+                span,
+                "cannot combine `try` with linear `must` argument in the same call or constructor; bind the `try` result first",
+                Some("bind `let v = try ...` before moving or constructing linear `must` values".to_string()),
+            );
+        }
+    }
+
+    fn check_call_arg_value(
+        &mut self,
+        sig: &FnSig,
+        arg: &CallArg,
+        param: &Param,
+    ) -> Option<TypeExpr> {
         if arg.mode != param.mode {
             self.push(
                 arg.span,
-                format!(
-                    "argument for `{}` expects mode `{}`, got `{}`",
-                    param.name, param.mode, arg.mode
-                ),
+                format!("argument for `{}` expects mode `{}`, got `{}`", param.name, param.mode, arg.mode),
                 Some(format!("pass argument with `{}` mode", param.mode)),
             );
         }
@@ -50,9 +72,13 @@ impl<'a> FnChecker<'a> {
                 None,
             );
         }
+        // @sace-calls check_expr_for_sink
         let arg_ty = match (&arg.mode, &arg.expr) {
             (ParamMode::Take, Expr::Var(vname, vspan)) => {
                 self.check_var(vname, *vspan, true, Some(&param.ty))
+            }
+            _ if param.mode == ParamMode::Take => {
+                self.check_expr_for_sink(&arg.expr, Some(&param.ty))
             }
             _ => self.check_expr_expected(&arg.expr, Some(&param.ty)),
         };
@@ -60,29 +86,44 @@ impl<'a> FnChecker<'a> {
             if !self.table.types_equal(actual, &param.ty) {
                 self.push(
                     arg.span,
-                    format!(
-                        "argument `{}` to `{}` expects `{}`, got `{actual}`",
-                        param.name, sig.name, param.ty
-                    ),
+                    format!("argument `{}` to `{}` expects `{}`, got `{actual}`", param.name, sig.name, param.ty),
                     None,
                 );
             }
             if table::contains_secret(self.table, actual)
-                && sig
-                    .effects
-                    .contains_any(&["log", "net", "io", "ffi", "hw"])
+                && sig.effects.contains_any(&["log", "net", "io", "ffi", "hw"])
             {
                 self.push(
                     arg.span,
-                    format!(
-                        "information-flow violation: cannot pass `{actual}` into `{}` with effects {}",
-                        sig.name, sig.effects
-                    ),
-                    Some(
-                        "redact or authorize the secret before passing to an I/O sink".to_string(),
-                    ),
+                    format!("information-flow violation: cannot pass `{actual}` into `{}` with effects {}", sig.name, sig.effects),
+                    Some("redact or authorize the secret before passing to an I/O sink".to_string()),
                 );
             }
+        }
+        arg_ty
+    }
+
+    fn check_read_roots_aliasing(
+        &mut self,
+        roots: &BTreeSet<String>,
+        span: Span,
+        tracker: &mut CallAliasTracker,
+    ) {
+        for root_s in roots {
+            if tracker.edit_roots.contains(root_s) {
+                self.push(
+                    span,
+                    format!("MVS aliasing violation: `{root_s}` cannot be passed as `read` while exclusively borrowed via `edit` in the same call"),
+                    None,
+                );
+            } else if tracker.taken_roots.contains(root_s) {
+                self.push(
+                    span,
+                    format!("MVS aliasing violation: `{root_s}` cannot be passed as `read` while moved via `take` in the same call"),
+                    None,
+                );
+            }
+            tracker.all_roots.insert(root_s.clone());
         }
     }
 
@@ -91,12 +132,14 @@ impl<'a> FnChecker<'a> {
         sig_name: &str,
         arg: &CallArg,
         param: &Param,
+        arg_roots: &BTreeSet<String>,
         tracker: &mut CallAliasTracker,
     ) {
-        if let Some(root) = arg.expr.root_var() {
-            let root_s = root.to_string();
-            match param.mode {
-                ParamMode::Edit => {
+        // @sace-calls check_read_roots_aliasing
+        match param.mode {
+            ParamMode::Edit => {
+                if let Some(root) = arg.expr.root_var() {
+                    let root_s = root.to_string();
                     if let Some(b) = self.locals.get(root)
                         && !b.mutable
                     {
@@ -111,57 +154,37 @@ impl<'a> FnChecker<'a> {
                     {
                         self.push(
                             arg.span,
-                            format!(
-                                "MVS aliasing violation: `{root}` cannot be passed as `edit` while also accessed in the same call to `{sig_name}`"
-                            ),
+                            format!("MVS aliasing violation: `{root}` cannot be passed as `edit` while also accessed in the same call to `{sig_name}`"),
                             None,
                         );
                     }
                     tracker.all_roots.insert(root_s);
+                } else {
+                    self.push(
+                        arg.span,
+                        format!("`edit` argument for `{}` must be a mutable variable or field", param.name),
+                        None,
+                    );
+                    tracker.all_roots.extend(arg_roots.iter().cloned());
                 }
-                ParamMode::Take => {
+            }
+            ParamMode::Take => {
+                if let Some(root) = arg.expr.root_var() {
+                    let root_s = root.to_string();
                     if tracker.edit_roots.contains(&root_s) || tracker.all_roots.contains(&root_s) {
                         self.push(
                             arg.span,
-                            format!(
-                                "MVS aliasing violation: `{root}` cannot be moved via `take` while also accessed in the same call"
-                            ),
+                            format!("MVS aliasing violation: `{root}` cannot be moved via `take` while also accessed in the same call"),
                             None,
                         );
                     }
                     tracker.all_roots.insert(root_s.clone());
-                    tracker.moved_vars.push(root_s);
-                }
-                ParamMode::Read => {
-                    if tracker.edit_roots.contains(&root_s) {
-                        self.push(
-                            arg.span,
-                            format!(
-                                "MVS aliasing violation: `{root}` cannot be passed as `read` while exclusively borrowed via `edit` in the same call"
-                            ),
-                            None,
-                        );
-                    } else if tracker.moved_vars.contains(&root_s) {
-                        self.push(
-                            arg.span,
-                            format!(
-                                "MVS aliasing violation: `{root}` cannot be passed as `read` while moved via `take` in the same call"
-                            ),
-                            None,
-                        );
-                    }
-                    tracker.all_roots.insert(root_s);
+                    tracker.taken_roots.insert(root_s);
+                } else {
+                    self.check_read_roots_aliasing(arg_roots, arg.span, tracker);
                 }
             }
-        } else if param.mode == ParamMode::Edit {
-            self.push(
-                arg.span,
-                format!(
-                    "`edit` argument for `{}` must be a mutable variable or field",
-                    param.name
-                ),
-                None,
-            );
+            ParamMode::Read => self.check_read_roots_aliasing(arg_roots, arg.span, tracker),
         }
     }
 
@@ -171,25 +194,25 @@ impl<'a> FnChecker<'a> {
         args: &[CallArg],
         span: Span,
     ) -> Option<TypeExpr> {
+        // @sace-calls check_try_with_must_args, collect_expr_root_vars
         self.check_call_effects(sig, span);
         if args.len() != sig.params.len() {
             self.push(
                 span,
-                format!(
-                    "function `{}` expects {} argument(s), got {}",
-                    sig.name,
-                    sig.params.len(),
-                    args.len()
-                ),
+                format!("function `{}` expects {} argument(s), got {}", sig.name, sig.params.len(), args.len()),
                 None,
             );
             return Some(sig.ret.clone());
         }
         let mut tracker = CallAliasTracker::default();
+        let mut arg_is_must = Vec::with_capacity(args.len());
         for (arg, param) in args.iter().zip(sig.params.iter()) {
             let before_arg_moved = self.moved_ids.clone();
-            self.check_call_arg_value(sig, arg, param);
-            self.check_call_arg_aliasing(&sig.name, arg, param, &mut tracker);
+            let arg_ty = self.check_call_arg_value(sig, arg, param);
+            arg_is_must.push(
+                arg_ty.as_ref().is_some_and(|t| self.table.is_must_type(t))
+                    || self.table.is_must_type(&param.ty),
+            );
             for prev_root in &tracker.all_roots {
                 if arg.expr.root_var() == Some(prev_root.as_str()) {
                     continue;
@@ -200,12 +223,20 @@ impl<'a> FnChecker<'a> {
                 {
                     self.push(
                         arg.span,
-                        format!(
-                            "MVS aliasing violation: `{prev_root}` cannot be moved via `take` while also accessed in the same call to `{}`",
-                            sig.name
-                        ),
+                        format!("MVS aliasing violation: `{prev_root}` cannot be moved via `take` while also accessed in the same call to `{}`", sig.name),
                         None,
                     );
+                }
+            }
+            let mut arg_roots = BTreeSet::new();
+            collect_expr_root_vars(&arg.expr, &mut arg_roots);
+            self.check_call_arg_aliasing(&sig.name, arg, param, &arg_roots, &mut tracker);
+            for root_s in &arg_roots {
+                if let Some(b) = self.locals.get(root_s)
+                    && !before_arg_moved.contains(&b.id)
+                    && self.moved_ids.contains(&b.id)
+                {
+                    tracker.taken_roots.insert(root_s.clone());
                 }
             }
             if !self.in_contract
@@ -216,7 +247,88 @@ impl<'a> FnChecker<'a> {
                 self.moved_ids.insert(b.id);
             }
         }
+        self.check_try_with_must_args(args, &arg_is_must, span);
         Some(sig.ret.clone())
+    }
+
+    fn check_ctor_arg(
+        &mut self,
+        kind: &str,
+        callee: &str,
+        ef: &Field,
+        arg: &CallArg,
+        seen_roots: &mut BTreeSet<String>,
+        taken_roots: &mut BTreeSet<String>,
+    ) -> bool {
+        // @sace-calls collect_expr_root_vars
+        if arg.mode == ParamMode::Edit {
+            self.push(arg.span, format!("cannot pass `edit` argument in {kind} `{callee}` constructor"), None);
+        }
+        if self.in_contract && arg.mode == ParamMode::Take {
+            self.push(arg.span, "cannot move (`take`) a value inside a `requires`/`ensures` contract clause", None);
+        }
+        let before_arg_moved = self.moved_ids.clone();
+        let arg_ty = match (&arg.mode, &arg.expr) {
+            (ParamMode::Take, Expr::Var(vname, vspan)) => {
+                let ty = self.check_var(vname, *vspan, true, Some(&ef.ty));
+                if !self.in_contract && let Some(b) = self.locals.get(vname) {
+                    self.moved_ids.insert(b.id);
+                }
+                ty
+            }
+            // @sace-calls check_expr_for_sink
+            (ParamMode::Take, _) => {
+                self.push(
+                    arg.span,
+                    "cannot `take` from non-variable expression; bind or `take` the whole variable",
+                    None,
+                );
+                self.check_expr_for_sink(&arg.expr, Some(&ef.ty))
+            }
+            _ => self.check_expr_for_sink(&arg.expr, Some(&ef.ty)),
+        };
+        let mut arg_roots = BTreeSet::new();
+        collect_expr_root_vars(&arg.expr, &mut arg_roots);
+        for root in &arg_roots {
+            if taken_roots.contains(root) {
+                self.push(
+                    arg.span,
+                    format!("MVS aliasing violation: `{root}` cannot be accessed while moved via `take` in the same {kind} `{callee}` constructor"),
+                    None,
+                );
+            }
+        }
+        for prev_root in seen_roots.iter() {
+            if let Some(b) = self.locals.get(prev_root)
+                && !before_arg_moved.contains(&b.id)
+                && self.moved_ids.contains(&b.id)
+            {
+                self.push(
+                    arg.span,
+                    format!("MVS aliasing violation: `{prev_root}` cannot be moved via `take` while also accessed in the same {kind} `{callee}` constructor"),
+                    None,
+                );
+            }
+        }
+        if let (ParamMode::Take, Expr::Var(vname, _)) = (&arg.mode, &arg.expr) {
+            taken_roots.insert(vname.clone());
+        }
+        for root in &arg_roots {
+            if let Some(b) = self.locals.get(root)
+                && !before_arg_moved.contains(&b.id)
+                && self.moved_ids.contains(&b.id)
+            {
+                taken_roots.insert(root.clone());
+            }
+        }
+        seen_roots.extend(arg_roots);
+        if let Some(actual) = &arg_ty
+            && !self.table.types_equal(actual, &ef.ty)
+        {
+            self.push(arg.span, format!("field `{}` of `{callee}` expects `{}`, got `{actual}`", ef.name, ef.ty), None);
+        }
+        arg_ty.as_ref().is_some_and(|t| self.table.is_must_type(t))
+            || self.table.is_must_type(&ef.ty)
     }
 
     fn check_record_ctor(
@@ -227,19 +339,14 @@ impl<'a> FnChecker<'a> {
         args: &[CallArg],
         span: Span,
     ) {
+        // @sace-calls check_ctor_arg, check_try_with_must_args, collect_expr_root_vars
         if args.len() != fields.len() {
-            self.push(
-                span,
-                format!(
-                    "{kind} `{callee}` expects {} field(s), got {}",
-                    fields.len(),
-                    args.len()
-                ),
-                None,
-            );
+            self.push(span, format!("{kind} `{callee}` expects {} field(s), got {}", fields.len(), args.len()), None);
         }
         let mut seen_fields = BTreeSet::new();
         let mut seen_roots = BTreeSet::new();
+        let mut taken_roots = BTreeSet::new();
+        let mut arg_is_must = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             let expected_field = match &arg.name {
                 Some(n) => fields.iter().find(|f| f.name == *n),
@@ -247,93 +354,24 @@ impl<'a> FnChecker<'a> {
             };
             let Some(ef) = expected_field else {
                 if let Some(n) = &arg.name {
-                    self.push(
-                        arg.span,
-                        format!("{kind} `{callee}` has no field `{n}`"),
-                        None,
-                    );
+                    self.push(arg.span, format!("{kind} `{callee}` has no field `{n}`"), None);
                 }
-                let _ = self.check_expr(&arg.expr);
+                let ty = self.check_expr(&arg.expr);
+                collect_expr_root_vars(&arg.expr, &mut seen_roots);
+                arg_is_must.push(ty.as_ref().is_some_and(|t| self.table.is_must_type(t)));
                 continue;
             };
             if !seen_fields.insert(ef.name.clone()) {
-                self.push(
-                    arg.span,
-                    format!(
-                        "duplicate field `{}` in {kind} `{callee}` constructor",
-                        ef.name
-                    ),
-                    None,
-                );
+                self.push(arg.span, format!("duplicate field `{}` in {kind} `{callee}` constructor", ef.name), None);
             }
-            if arg.mode == ParamMode::Edit {
-                self.push(
-                    arg.span,
-                    format!("cannot pass `edit` argument in {kind} `{callee}` constructor"),
-                    None,
-                );
-            }
-            if self.in_contract && arg.mode == ParamMode::Take {
-                self.push(
-                    arg.span,
-                    "cannot move (`take`) a value inside a `requires`/`ensures` contract clause",
-                    None,
-                );
-            }
-            let before_arg_moved = self.moved_ids.clone();
-            let arg_ty = match (&arg.mode, &arg.expr) {
-                (ParamMode::Take, Expr::Var(vname, vspan)) => {
-                    let ty = self.check_var(vname, *vspan, true, Some(&ef.ty));
-                    if !self.in_contract
-                        && let Some(b) = self.locals.get(vname)
-                    {
-                        self.moved_ids.insert(b.id);
-                    }
-                    ty
-                }
-                _ => self.check_expr_expected(&arg.expr, Some(&ef.ty)),
-            };
-            for prev_root in &seen_roots {
-                if let Some(b) = self.locals.get(prev_root)
-                    && !before_arg_moved.contains(&b.id)
-                    && self.moved_ids.contains(&b.id)
-                {
-                    self.push(
-                        arg.span,
-                        format!(
-                            "MVS aliasing violation: `{prev_root}` cannot be moved via `take` while also accessed in the same {kind} `{callee}` constructor"
-                        ),
-                        None,
-                    );
-                }
-            }
-            if let Some(root) = arg.expr.root_var() {
-                seen_roots.insert(root.to_string());
-            }
-            if let Some(actual) = arg_ty
-                && !self.table.types_equal(&actual, &ef.ty)
-            {
-                self.push(
-                    arg.span,
-                    format!(
-                        "field `{}` of `{callee}` expects `{}`, got `{actual}`",
-                        ef.name, ef.ty
-                    ),
-                    None,
-                );
-            }
+            let is_must = self.check_ctor_arg(kind, callee, ef, arg, &mut seen_roots, &mut taken_roots);
+            arg_is_must.push(is_must);
         }
+        self.check_try_with_must_args(args, &arg_is_must, span);
         if args.len() == fields.len() {
             for f in fields {
                 if !seen_fields.contains(&f.name) {
-                    self.push(
-                        span,
-                        format!(
-                            "missing field `{}` in {kind} `{callee}` constructor",
-                            f.name
-                        ),
-                        None,
-                    );
+                    self.push(span, format!("missing field `{}` in {kind} `{callee}` constructor", f.name), None);
                 }
             }
         }
@@ -361,47 +399,12 @@ impl<'a> FnChecker<'a> {
             return self.check_call_against_sig(&sig, args, span);
         }
         // @sace-calls check_builtin_variant_call
-        if let Some(res) =
-            check_builtin_variant_call(self, callee, args, span, expected)
-        {
+        // @sace-calls check_array_builtin_call
+        if let Some(res) = check_builtin_variant_call(self, callee, args, span, expected) {
             return res;
         }
-        if matches!(callee, "arrayLength" | "arrayGet") {
-            let expected_arity = if callee == "arrayLength" { 1 } else { 2 };
-            if args.len() != expected_arity {
-                self.push(
-                    span,
-                    format!(
-                        "`{callee}` expects {expected_arity} argument(s), got {}",
-                        args.len()
-                    ),
-                    None,
-                );
-                return None;
-            }
-            let arr_ty = self.check_expr(&args[0].expr)?;
-            let TypeExpr::Array { elem, .. } = arr_ty else {
-                self.push(
-                    args[0].span,
-                    format!("`{callee}` expects fixed `Array<Item, size>`, got `{arr_ty}`"),
-                    None,
-                );
-                return None;
-            };
-            if callee == "arrayLength" {
-                return Some(TypeExpr::named("Int"));
-            }
-            if let Some(idx_ty) =
-                self.check_expr_expected(&args[1].expr, Some(&TypeExpr::named("Int")))
-                && !self.table.types_equal(&idx_ty, &TypeExpr::named("Int"))
-            {
-                self.push(
-                    args[1].span,
-                    format!("`arrayGet` index expects `Int`, got `{idx_ty}`"),
-                    None,
-                );
-            }
-            return Some(*elem);
+        if let Some(res) = check_array_builtin_call(self, callee, args, span) {
+            return res;
         }
         if let Some(sig) = super::builtins::builtin_fn_sig(callee) {
             return self.check_call_against_sig(&sig, args, span);

@@ -1,3 +1,4 @@
+use super::exprs::expr_contains_try;
 use super::{FnChecker, effects_from};
 use crate::ast::{CallArg, Expr, FnSig, Param, ParamMode, Span, TypeExpr};
 use crate::builtins::lookup_builtin;
@@ -61,7 +62,16 @@ fn check_builtin_variant_payload(
             }
             ty
         }
-        _ => checker.check_expr_expected(&arg.expr, expected_inner),
+        // @sace-calls check_expr_for_sink
+        (ParamMode::Take, _) => {
+            checker.push(
+                arg.span,
+                "cannot `take` from non-variable expression; bind or `take` the whole variable",
+                None,
+            );
+            checker.check_expr_for_sink(&arg.expr, expected_inner)
+        }
+        _ => checker.check_expr_for_sink(&arg.expr, expected_inner),
     }
 }
 
@@ -218,4 +228,59 @@ pub(super) fn check_builtin_variant_call(
         }
         _ => None,
     }
+}
+
+/// Type-check fixed-array built-in intrinsics (`arrayLength`, `arrayGet`).
+/// Returns `None` if `callee` is not an array built-in.
+pub(super) fn check_array_builtin_call(
+    checker: &mut FnChecker<'_>,
+    callee: &str,
+    args: &[CallArg],
+    span: Span,
+) -> Option<Option<TypeExpr>> {
+    // @sace-calls expr_contains_try
+    if !matches!(callee, "arrayLength" | "arrayGet") {
+        return None;
+    }
+    let expected_arity = if callee == "arrayLength" { 1 } else { 2 };
+    if args.len() != expected_arity {
+        checker.push(
+            span,
+            format!("`{callee}` expects {expected_arity} argument(s), got {}", args.len()),
+            None,
+        );
+        return Some(None);
+    }
+    let Some(arr_ty) = checker.check_expr(&args[0].expr) else {
+        return Some(None);
+    };
+    let TypeExpr::Array { elem, .. } = arr_ty else {
+        checker.push(
+            args[0].span,
+            format!("`{callee}` expects fixed `Array<Item, size>`, got `{arr_ty}`"),
+            None,
+        );
+        return Some(None);
+    };
+    if callee == "arrayLength" {
+        return Some(Some(TypeExpr::named("Int")));
+    }
+    if checker.table.is_must_type(&elem) && expr_contains_try(&args[1].expr) {
+        checker.push(
+            span,
+            "cannot combine `try` with linear `must` argument in the same call or constructor; bind the `try` result first",
+            None,
+        );
+    }
+    if let Some(idx_ty) =
+        checker.check_expr_expected(&args[1].expr, Some(&TypeExpr::named("Int")))
+        && !checker.table.types_equal(&idx_ty, &TypeExpr::named("Int"))
+    {
+        checker.push(
+            args[1].span,
+            format!("`arrayGet` index expects `Int`, got `{idx_ty}`"),
+            None,
+        );
+    }
+    Some(Some(*elem))
 }

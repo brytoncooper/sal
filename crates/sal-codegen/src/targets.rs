@@ -28,7 +28,7 @@ pub enum TargetTier {
     Device,
 }
 
-/// Static capability flags used for target dispatch and Phase 1 target-compatibility checks.
+/// Static capability flags aligned with `sal_core::analyze_module_targets` and backend lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetCapabilities {
     pub supports_heap: bool,
@@ -49,18 +49,26 @@ pub struct TargetSpec {
     pub caps: TargetCapabilities,
 }
 
-const TIER1_CAPS: TargetCapabilities = TargetCapabilities {
+const FULL_CAPS: TargetCapabilities = TargetCapabilities {
     supports_heap: true,
     supports_decimal: true,
     supports_f64: true,
     supports_ffi: true,
 };
 
-const HOST_CAPS: TargetCapabilities = TargetCapabilities {
+const NO_FFI_CAPS: TargetCapabilities = TargetCapabilities {
     supports_heap: true,
     supports_decimal: true,
     supports_f64: true,
     supports_ffi: false,
+};
+
+/// WASM lowers aggregates in linear memory and imports `extern` functions, but rejects heap types.
+const WASM_CAPS: TargetCapabilities = TargetCapabilities {
+    supports_heap: false,
+    supports_decimal: true,
+    supports_f64: true,
+    supports_ffi: true,
 };
 
 const ST_CAPS: TargetCapabilities = TargetCapabilities {
@@ -80,94 +88,44 @@ const WGSL_CAPS: TargetCapabilities = TargetCapabilities {
 /// All 10 SAL targets in canonical order.
 pub const TARGET_SPECS: &[TargetSpec] = &[
     TargetSpec {
-        id: TargetId::Jit,
-        name: "jit",
-        aliases: &["jit"],
-        extension: "",
-        tier: TargetTier::Tier1,
-        emit_target: None,
-        caps: TIER1_CAPS,
+        id: TargetId::Jit, name: "jit", aliases: &["jit"], extension: "",
+        tier: TargetTier::Tier1, emit_target: None, caps: FULL_CAPS,
     },
     TargetSpec {
-        id: TargetId::Aot,
-        name: "native",
-        aliases: &["native", "aot"],
-        extension: "o",
-        tier: TargetTier::Tier1,
-        emit_target: None,
-        caps: TIER1_CAPS,
+        id: TargetId::Aot, name: "native", aliases: &["native", "aot"], extension: "o",
+        tier: TargetTier::Tier1, emit_target: None, caps: FULL_CAPS,
     },
     TargetSpec {
-        id: TargetId::Wasm,
-        name: "wasm",
-        aliases: &["wasm", "wasm32"],
-        extension: "wasm",
-        tier: TargetTier::Tier1,
-        emit_target: None,
-        caps: TIER1_CAPS,
+        id: TargetId::Wasm, name: "wasm", aliases: &["wasm", "wasm32"], extension: "wasm",
+        tier: TargetTier::Tier1, emit_target: None, caps: WASM_CAPS,
     },
     TargetSpec {
-        id: TargetId::C,
-        name: "c",
-        aliases: &["c", "c11"],
-        extension: "c",
-        tier: TargetTier::Tier1,
-        emit_target: Some(EmitTarget::C),
-        caps: TIER1_CAPS,
+        id: TargetId::C, name: "c", aliases: &["c", "c11"], extension: "c",
+        tier: TargetTier::Tier1, emit_target: Some(EmitTarget::C), caps: FULL_CAPS,
     },
     TargetSpec {
-        id: TargetId::Rust,
-        name: "rust",
-        aliases: &["rs", "rust"],
-        extension: "rs",
-        tier: TargetTier::Tier1,
-        emit_target: Some(EmitTarget::Rust),
-        caps: TIER1_CAPS,
+        id: TargetId::Rust, name: "rust", aliases: &["rs", "rust"], extension: "rs",
+        tier: TargetTier::Tier1, emit_target: Some(EmitTarget::Rust), caps: NO_FFI_CAPS,
     },
     TargetSpec {
-        id: TargetId::Swift,
-        name: "swift",
-        aliases: &["swift"],
-        extension: "swift",
-        tier: TargetTier::Host,
-        emit_target: Some(EmitTarget::Swift),
-        caps: HOST_CAPS,
+        id: TargetId::Swift, name: "swift", aliases: &["swift"], extension: "swift",
+        tier: TargetTier::Host, emit_target: Some(EmitTarget::Swift), caps: FULL_CAPS,
     },
     TargetSpec {
-        id: TargetId::Kotlin,
-        name: "kotlin",
-        aliases: &["kt", "kotlin"],
-        extension: "kt",
-        tier: TargetTier::Host,
-        emit_target: Some(EmitTarget::Kotlin),
-        caps: HOST_CAPS,
+        id: TargetId::Kotlin, name: "kotlin", aliases: &["kt", "kotlin"], extension: "kt",
+        tier: TargetTier::Host, emit_target: Some(EmitTarget::Kotlin), caps: FULL_CAPS,
     },
     TargetSpec {
-        id: TargetId::Js,
-        name: "js",
-        aliases: &["js", "ts", "javascript"],
-        extension: "mjs",
-        tier: TargetTier::Host,
-        emit_target: Some(EmitTarget::Js),
-        caps: HOST_CAPS,
+        id: TargetId::Js, name: "js", aliases: &["js", "ts", "javascript"], extension: "mjs",
+        tier: TargetTier::Host, emit_target: Some(EmitTarget::Js), caps: NO_FFI_CAPS,
     },
     TargetSpec {
-        id: TargetId::St,
-        name: "st",
-        aliases: &["st", "plc", "iec"],
-        extension: "st",
-        tier: TargetTier::Device,
-        emit_target: Some(EmitTarget::St),
-        caps: ST_CAPS,
+        id: TargetId::St, name: "st", aliases: &["st", "plc", "iec"], extension: "st",
+        tier: TargetTier::Device, emit_target: Some(EmitTarget::St), caps: ST_CAPS,
     },
     TargetSpec {
-        id: TargetId::Wgsl,
-        name: "wgsl",
-        aliases: &["wgsl"],
-        extension: "wgsl",
-        tier: TargetTier::Device,
-        emit_target: Some(EmitTarget::Wgsl),
-        caps: WGSL_CAPS,
+        id: TargetId::Wgsl, name: "wgsl", aliases: &["wgsl"], extension: "wgsl",
+        tier: TargetTier::Device, emit_target: Some(EmitTarget::Wgsl), caps: WGSL_CAPS,
     },
 ];
 
@@ -207,5 +165,21 @@ mod tests {
             }
         }
         assert_eq!(TARGET_SPECS.len(), 10);
+    }
+
+    #[test]
+    fn target_capabilities_match_backend_lowering() {
+        let caps_of = |id| target_spec(id).map(|spec| spec.caps);
+        assert_eq!(caps_of(TargetId::Wasm), Some(WASM_CAPS));
+        assert_eq!(
+            caps_of(TargetId::Wasm).map(|c| (c.supports_heap, c.supports_ffi)),
+            Some((false, true))
+        );
+        assert_eq!(caps_of(TargetId::Rust), Some(NO_FFI_CAPS));
+        assert_eq!(caps_of(TargetId::Js), Some(NO_FFI_CAPS));
+        assert_eq!(caps_of(TargetId::Swift), Some(FULL_CAPS));
+        assert_eq!(caps_of(TargetId::Kotlin), Some(FULL_CAPS));
+        assert_eq!(caps_of(TargetId::St), Some(ST_CAPS));
+        assert_eq!(caps_of(TargetId::Wgsl), Some(WGSL_CAPS));
     }
 }

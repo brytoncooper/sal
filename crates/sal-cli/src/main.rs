@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! `sal` CLI — check, run (Cranelift JIT), build (native `.o` / `.wasm`), benchmark, and emit targets.
+//! `sal` CLI — check, run (Cranelift JIT), build (native `.o` via Cranelift or LLVM release / `.wasm`),
+//! benchmark, and emit targets (including LLVM IR).
 
 mod build;
 
@@ -19,8 +20,9 @@ fn usage() {
            sal check <file.sal>\n\
            sal run   <file.sal> <functionName> [intArgs...]\n\
            sal bench <file.sal> <functionName> [intArgs...]\n\
-           sal build [--target native|wasm] <file.sal> -o <out_path>\n\
-           sal emit  <c|rust|swift|kotlin|js|st|wgsl> [--header] [--fault=abort|flag] <file.sal>"
+           sal build [--target native|wasm] [--release] [--size] [--entry <fn>]... <file.sal> -o <out_path>\n\
+           sal emit  <c|rust|swift|kotlin|js|st|wgsl> [--header] [--fault=abort|flag] <file.sal>\n\
+           sal emit  llvm [--size] [--entry <fn>]... <file.sal>"
     );
 }
 
@@ -113,14 +115,18 @@ pub fn run_native_cmd(args: &[String], bench: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// @sace-calls cmd_emit_llvm
 fn cmd_emit(args: &[String]) -> ExitCode {
     if args.len() < 2 {
         usage();
         return ExitCode::FAILURE;
     }
+    if args[0] == "llvm" {
+        return build::cmd_emit_llvm(&args[1..]);
+    }
     let Some(target) = EmitTarget::parse(&args[0]) else {
         eprintln!(
-            "unknown target `{}` (expected: c, rust, swift, kotlin, js, st, wgsl)",
+            "unknown target `{}` (expected: c, rust, swift, kotlin, js, st, wgsl, llvm)",
             args[0]
         );
         return ExitCode::FAILURE;

@@ -57,18 +57,23 @@ fn string_ops_and_bounds_safety() {
     assert_eq!(sal_rt_str_concat(h1, 9999), 0);
 
     let mid = sal_rt_str_slice(joined, 6, 11);
-    assert_eq!(sal_rt_str_eq(mid, alloc_str("world")), 1);
-    let clamped = sal_rt_str_slice(h1, -10, 99);
-    assert_eq!(sal_rt_str_eq(clamped, h1), 1);
-    let empty_rev = sal_rt_str_slice(h1, 4, 2);
-    assert_eq!(sal_rt_str_len(empty_rev), 0);
+    let world = alloc_str("world");
+    assert_eq!(sal_rt_str_eq(mid, world), 1);
+    let _ = sal_rt_take_arith_error();
+    let live_before = sal_rt_live_allocations();
+    assert_eq!(sal_rt_str_slice(h1, -10, 99), 0);
+    assert_eq!(sal_rt_take_arith_error(), 1);
+    assert_eq!(sal_rt_str_slice(h1, 4, 2), 0);
+    assert_eq!(sal_rt_take_arith_error(), 1);
     assert_eq!(sal_rt_str_slice(9999, 0, 2), 0);
+    assert_eq!(sal_rt_take_arith_error(), 1);
+    assert_eq!(sal_rt_live_allocations(), live_before);
 
     // SAFETY: Null pointer is rejected for len > 0 and accepted as empty for len == 0.
     let empty_null = unsafe { sal_rt_str_from_utf8(std::ptr::null(), 0) };
-    assert!(empty_null >= 1);
+    assert_eq!(empty_null, world + 1);
     assert_eq!(sal_rt_str_len(empty_null), 0);
-    assert_eq!(sal_rt_str_eq(empty_null, empty_rev), 1);
+    assert_eq!(sal_rt_str_eq(empty_null, alloc_str("")), 1);
     assert_eq!(unsafe { sal_rt_str_from_utf8(std::ptr::null(), 4) }, 0);
     assert_eq!(unsafe { sal_rt_str_from_utf8(b"abc".as_ptr(), -1) }, 0);
 }
@@ -289,11 +294,16 @@ fn pool_dec_bytes_drop_and_utf8_str_slice() {
     let s = alloc_str("café🦀");
     assert_eq!(sal_rt_str_eq(sal_rt_str_slice(s, 0, 3), alloc_str("caf")), 1);
     assert_eq!(sal_rt_str_eq(sal_rt_str_slice(s, 3, 5), alloc_str("é")), 1);
-    assert_eq!(sal_rt_str_eq(sal_rt_str_slice(s, 5, 9), alloc_str("🦀")), 1);
-    assert_eq!(sal_rt_str_eq(sal_rt_str_slice(s, -5, 99), s), 1);
-    assert_eq!(sal_rt_str_len(sal_rt_str_slice(s, 0, 4)), 0);
-    assert_eq!(sal_rt_str_len(sal_rt_str_slice(s, 4, 5)), 0);
-    assert_eq!(sal_rt_str_len(sal_rt_str_slice(s, 5, 7)), 0);
+    let sliced_crab = sal_rt_str_slice(s, 5, 9);
+    let crab = alloc_str("🦀");
+    assert_eq!(sal_rt_str_eq(sliced_crab, crab), 1);
+    let _ = sal_rt_take_arith_error();
+    for (lo, hi) in [(-5, 99), (0, 4), (4, 5), (5, 7)] {
+        assert_eq!(sal_rt_str_slice(s, lo, hi), 0);
+        assert_eq!(sal_rt_take_arith_error(), 1);
+    }
+    assert_eq!(alloc_str("ok"), crab + 1);
+    assert_eq!(sal_rt_live_allocations(), 0);
 }
 
 #[test]

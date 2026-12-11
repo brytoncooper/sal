@@ -159,3 +159,72 @@ fn cli_emit_c_header_and_fault_modes_and_hooks() {
         "sal build --target native for [alloc] must emit libsal_rt.a beside .o"
     );
 }
+
+fn run_sal(args: &[&str], paths: &[&std::path::Path]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sal"));
+    cmd.args(args);
+    for path in paths {
+        cmd.arg(path);
+    }
+    cmd.output().expect("run sal")
+}
+
+#[test]
+fn cli_release_size_entry_builds_and_emit_llvm() {
+    let tmp = new_cli_temp_dir("llvm");
+    let reach_sal = tmp.0.join("reach.sal");
+    fs::write(
+        &reach_sal,
+        "extern function missingHost(x: Int) returns Int\n\
+         function deadHelper(x: Int) returns Int do return missingHost(x) end\n\
+         function helper(x: Int) returns Int do return x * 2 end\n\
+         function liveMain(x: Int) returns Int do return helper(x) + 1 end\n",
+    )
+    .expect("write reach.sal");
+
+    let shaken = run_sal(&["emit", "llvm", "--entry", "liveMain"], &[&reach_sal]);
+    assert!(shaken.status.success(), "{}", String::from_utf8_lossy(&shaken.stderr));
+    let shaken_ir = String::from_utf8_lossy(&shaken.stdout);
+    assert!(shaken_ir.contains("define i64 @\"liveMain\"") && shaken_ir.contains("@\"helper\""), "{shaken_ir}");
+    assert!(!shaken_ir.contains("deadHelper") && !shaken_ir.contains("missingHost"), "{shaken_ir}");
+    let size_ir = run_sal(&["emit", "llvm", "--size"], &[&reach_sal]);
+    let size_ir = String::from_utf8_lossy(&size_ir.stdout);
+    assert!(size_ir.contains("minsize") && size_ir.contains("@\"deadHelper\""), "{size_ir}");
+    assert!(!run_sal(&["emit", "llvm", "--entry", "nope"], &[&reach_sal]).status.success());
+
+    let dev_obj = tmp.0.join("dev.o");
+    let dev = run_sal(&["build", "--target", "native", "--entry=liveMain"], &[&reach_sal, std::path::Path::new("-o"), &dev_obj]);
+    assert!(dev.status.success(), "Cranelift --entry build: {}", String::from_utf8_lossy(&dev.stderr));
+    let dev_out = String::from_utf8_lossy(&dev.stdout);
+    assert!(dev_out.contains("AOT compile") && dev_out.contains("liveMain") && !dev_out.contains("deadHelper"), "{dev_out}");
+    let wasm_release = run_sal(&["build", "--target", "wasm", "--release"], &[&reach_sal, std::path::Path::new("-o"), &tmp.0.join("x.wasm")]);
+    assert!(!wasm_release.status.success(), "--release must be rejected for wasm");
+
+    if sal_codegen::llvm::find_clang().is_none() {
+        eprintln!("skipping clang-backed `sal build --release` checks: no clang found");
+        return;
+    }
+    for (flag, opt) in [("--release", "-O3"), ("--size", "-Oz")] {
+        let obj = tmp.0.join(format!("rel{opt}.o"));
+        let rel = run_sal(&["build", flag, "--entry", "liveMain"], &[&reach_sal, std::path::Path::new("-o"), &obj]);
+        assert!(rel.status.success(), "sal build {flag}: {}", String::from_utf8_lossy(&rel.stderr));
+        let rel_out = String::from_utf8_lossy(&rel.stdout);
+        assert!(rel_out.contains(&format!("LLVM {opt}")) && rel_out.contains("helper, liveMain"), "{rel_out}");
+        assert!(fs::read(&obj).expect("read release object").len() >= 16);
+    }
+    let bank_sal = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/bank.sal");
+    let bank = run_sal(&["build", "--release"], &[&bank_sal, std::path::Path::new("-o"), &tmp.0.join("bank.o")]);
+    assert!(bank.status.success(), "release bank.sal: {}", String::from_utf8_lossy(&bank.stderr));
+    assert!(String::from_utf8_lossy(&bank.stdout).contains("transferDemo"));
+
+    let rt_dir = new_cli_temp_dir("llvm_rt");
+    let alloc_sal = rt_dir.0.join("alloc.sal");
+    fs::write(
+        &alloc_sal,
+        "function listDemo() returns Int\n  effects [alloc]\ndo\n  let xs = listNew()\n  let _ = listPush(xs, 10)\n  return listLength(xs)\nend\n",
+    )
+    .expect("write alloc.sal");
+    let alloc = run_sal(&["build", "--size"], &[&alloc_sal, std::path::Path::new("-o"), &rt_dir.0.join("alloc.o")]);
+    assert!(alloc.status.success(), "release alloc: {}", String::from_utf8_lossy(&alloc.stderr));
+    assert!(rt_dir.0.join("libsal_rt.a").exists(), "release [alloc] object must stage libsal_rt.a");
+}

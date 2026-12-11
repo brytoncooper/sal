@@ -197,7 +197,8 @@ pub fn check_try_expr(
         }
         _ => None,
     });
-    let inner_ty = checker.check_expr_expected(expr, try_hint.as_ref())?;
+    // @sace-calls check_expr_for_sink
+    let inner_ty = checker.check_expr_for_sink(expr, try_hint.as_ref())?;
     match &inner_ty {
         TypeExpr::Generic { name, args }
             if (name == "Result" && args.len() == 2) || (name == "Option" && args.len() == 1) =>
@@ -235,4 +236,40 @@ pub fn check_try_expr(
             None
         }
     }
+}
+
+pub(super) fn check_old_expr(
+    checker: &mut FnChecker<'_>,
+    expr: &Expr,
+    span: Span,
+    expected: Option<&TypeExpr>,
+) -> Option<TypeExpr> {
+    if !checker.in_ensures {
+        checker.push(span, "`old(...)` is only allowed inside `ensures` contract clauses", None);
+        return checker.check_expr_expected(expr, expected);
+    }
+    let has_result_param = checker.sig.params.iter().any(|p| p.name == "result");
+    let saved_result = if has_result_param {
+        None
+    } else {
+        let mut roots = std::collections::BTreeSet::new();
+        super::exprs::collect_expr_root_vars(expr, &mut roots);
+        if roots.contains("result") {
+            checker.push(
+                span,
+                "cannot reference `result` inside `old(...)` because `old(...)` is evaluated at function entry",
+                None,
+            );
+            return None;
+        }
+        checker.locals.remove("result")
+    };
+    let prev_ensures = checker.in_ensures;
+    checker.in_ensures = false;
+    let ty = checker.check_expr_expected(expr, expected);
+    checker.in_ensures = prev_ensures;
+    if let Some(binding) = saved_result {
+        checker.locals.insert("result".to_string(), binding);
+    }
+    ty
 }

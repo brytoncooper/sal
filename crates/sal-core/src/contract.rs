@@ -1,8 +1,9 @@
-use crate::ast::{ContractClause, Expr, Item, Stmt, TypeExpr};
+use crate::ast::{ContractClause, Expr, Item, Module, Stmt, TypeExpr};
+use crate::checker::targets::{CapabilityTier, TargetCompat, TargetId, analyze_module_targets};
 use crate::parser::{format_expr, format_fn_sig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SymbolRefKind {
@@ -16,10 +17,37 @@ pub struct SymbolRef {
     pub kind: SymbolRefKind,
 }
 
+/// Derived resource and portability facts for a symbol and its dependency closure.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // Independent wire-format facts, not a state machine.
+pub struct ResourceFacts {
+    pub may_alloc: bool,
+    /// Declares an `io` or `net` effect, so a call may block or suspend.
+    pub may_suspend: bool,
+    pub uses_decimal: bool,
+    pub uses_ffi: bool,
+    /// Participates in a direct or mutual call cycle.
+    pub is_recursive: bool,
+    pub capability_tier: CapabilityTier,
+    /// Targets that can compile the symbol, in canonical [`TargetId`] order.
+    pub compatible_targets: Vec<TargetId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolContract {
     pub surface: String,
     pub hash: String,
+    /// Derived from the dependency closure; never part of `hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_facts: Option<ResourceFacts>,
+    /// Per-target verdicts with reason codes; never part of `hash`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub target_compat: BTreeMap<TargetId, TargetCompat>,
+    /// Reserved for Phase 4 optimization dependencies (inlining, regions, specialization).
+    /// Never part of `hash`, so an optimization-only change keeps the semantic contract.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opt_deps: Vec<String>,
 }
 
 /// Extract the canonical signature/contract of a SAL symbol (strictly excluding function body).
@@ -78,7 +106,33 @@ pub fn extract_contract(item: &Item) -> SymbolContract {
         use std::fmt::Write as _;
         let _ = write!(hash, "{b:02x}");
     }
-    SymbolContract { surface, hash }
+    SymbolContract {
+        surface,
+        hash,
+        resource_facts: None,
+        target_compat: BTreeMap::new(),
+        opt_deps: Vec::new(),
+    }
+}
+
+/// Extract contracts for every item of `module`, in item order, with derived resource facts.
+///
+/// `surface` and `hash` are identical to [`extract_contract`] for the same item.
+#[must_use]
+pub fn extract_module_contracts(module: &Module) -> Vec<SymbolContract> {
+    let report = analyze_module_targets(module);
+    module
+        .items
+        .iter()
+        .map(|item| {
+            let mut contract = extract_contract(item);
+            if let Some(symbol) = report.for_item(item) {
+                contract.resource_facts = Some(symbol.facts.clone());
+                contract.target_compat.clone_from(&symbol.targets);
+            }
+            contract
+        })
+        .collect()
 }
 
 /// Extract every outgoing symbol reference from a SAL symbol.

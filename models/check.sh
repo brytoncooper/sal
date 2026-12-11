@@ -73,4 +73,23 @@ quint run sal_gpu_shader.qnt --invariant=InvAll --max-samples=2000 --max-steps=4
   --seed=0x5a1 --n-threads=1 --verbosity=1
 run_bug sal_gpu_shader_bug.qnt 0x22 InvNoOutOfBoundsAccess
 
-printf '\nAll 7 Quint models and 12 nondeterministic planted negative bugs verified.\n'
+printf '\n=== 8. Closures, Cancellation, may_suspend & Task-Scoped Regions Model ===\n'
+quint test sal_closures_regions.qnt --seed=0x5a1
+quint run sal_closures_regions.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_closures_alias_bug.qnt 0x22 InvCaptureExclusivity
+run_bug sal_cancel_must_bug.qnt 0x22 InvMustConservation
+run_bug sal_suspend_poly_bug.qnt 0x22 InvNonSuspendingNeverSuspends
+run_bug sal_effect_poly_bug.qnt 0x22 InvEffectPolymorphism
+run_bug sal_region_escape_bug.qnt 0x22 InvRegionNonEscape
+run_bug sal_region_reclaim_bug.qnt 0x22 InvCollectiveReclaim
+
+printf '\n=== 9. Post-Quantum CryptoPolicy, KeyRing & EphemeralNonce Model ===\n'
+quint test sal_crypto_policy.qnt --seed=0x5a1
+quint run sal_crypto_policy.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_crypto_downgrade_bug.qnt 0x22 InvStrictNoDowngrade
+run_bug sal_crypto_nonce_bug.qnt 0x22 InvNonceSingleUse
+run_bug sal_crypto_keyring_bug.qnt 0x22 InvKeyRingAtomic
+
+printf '\nAll 9 Quint models and 21 nondeterministic planted negative bugs verified.\n'

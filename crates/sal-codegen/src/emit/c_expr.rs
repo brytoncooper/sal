@@ -17,6 +17,7 @@ pub struct CFnState<'a> {
     pub ret_ty: &'a TypeExpr,
     pub tmp_counter: usize,
     pub ensures: &'a [Expr],
+    pub result_name: &'a str,
 }
 
 pub fn strip_outer_parens(mut s: &str) -> &str {
@@ -201,6 +202,19 @@ pub fn emit_c_return(
     uses: &mut CUses,
 ) -> Result<(), EmitError> {
     let pad = " ".repeat(indent);
+    if matches!(ctx.resolve_base(st.ret_ty), TypeExpr::Named(n) if n == "Unit") {
+        if let Some(e) = value
+            && !matches!(e, Expr::Var(name, _) if name == "Unit")
+        {
+            let v = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses)?;
+            let _ = writeln!(out, "{pad}{v};");
+        }
+        if !st.ensures.is_empty() {
+            emit_c_contract_checks(out, st.ensures, indent, ctx, st, uses)?;
+        }
+        let _ = writeln!(out, "{pad}return;");
+        return Ok(());
+    }
     if st.ensures.is_empty() {
         match value {
             Some(e) => {
@@ -215,26 +229,27 @@ pub fn emit_c_return(
     match value {
         Some(e) => {
             let val = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses)?;
-            let ret_decl = c_decl(st.ret_ty, "sal_res", ctx, uses)?;
+            let res_name = st.result_name;
+            let ret_decl = c_decl(st.ret_ty, res_name, ctx, uses)?;
             let _ = writeln!(out, "{pad}{{");
             let _ = writeln!(out, "{pad}    const {ret_decl} = {val};");
-            let prev_local = st.locals.insert("sal_res".to_string(), st.ret_ty.clone());
-            let prev_rec = st.record_ptrs.remove("sal_res");
-            let prev_scalar = st.scalar_ptrs.remove("sal_res");
+            let prev_local = st.locals.insert(res_name.to_string(), st.ret_ty.clone());
+            let prev_rec = st.record_ptrs.remove(res_name);
+            let prev_scalar = st.scalar_ptrs.remove(res_name);
             let check_res = emit_c_contract_checks(out, st.ensures, indent + 4, ctx, st, uses);
             if let Some(prev) = prev_local {
-                st.locals.insert("sal_res".to_string(), prev);
+                st.locals.insert(res_name.to_string(), prev);
             } else {
-                st.locals.remove("sal_res");
+                st.locals.remove(res_name);
             }
             if prev_rec {
-                st.record_ptrs.insert("sal_res");
+                st.record_ptrs.insert(res_name);
             }
             if prev_scalar {
-                st.scalar_ptrs.insert("sal_res");
+                st.scalar_ptrs.insert(res_name);
             }
             check_res?;
-            let _ = writeln!(out, "{pad}    return sal_res;");
+            let _ = writeln!(out, "{pad}    return {res_name};");
             let _ = writeln!(out, "{pad}}}");
         }
         None => {

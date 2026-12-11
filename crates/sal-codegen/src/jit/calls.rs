@@ -359,7 +359,18 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             let call = self.builder.ins().call(func_ref, &call_vals);
             let ret_scalar = scalar_of_type_expr(&sig.ret, self.env.units);
             let res = self.builder.inst_results(call).first().copied();
-            if self.env.mode == ClifTargetMode::Jit || callee.starts_with("sal_rt_dec_") {
+            if self.env.mode == ClifTargetMode::Jit
+                || callee.starts_with("sal_rt_dec_")
+                || matches!(
+                    callee,
+                    "sal_rt_bytes_get"
+                        | "sal_rt_list_get"
+                        | "sal_rt_map_get"
+                        | "sal_rt_pool_get"
+                        | "sal_rt_str_byte_at"
+                        | "sal_rt_str_slice"
+                )
+            {
                 self.bail_if_arith_error()?;
             }
             for (var, scalar, slot_addr) in writebacks {

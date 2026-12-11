@@ -5,6 +5,7 @@ mod exprs;
 mod match_stmt;
 mod stmts;
 mod table;
+pub mod targets;
 
 pub use builtins::builtin_fn_sig;
 pub use table::SymbolTable;

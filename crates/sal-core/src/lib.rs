@@ -15,8 +15,15 @@ pub use ast::{
     TypeExpr, UnaryOp, UnitDecl,
 };
 pub use builtins::{BUILTIN_SPECS, BuiltinSpec, lookup_builtin};
+pub use checker::targets::{
+    CapabilityTier, ModuleTargetReport, SymbolTargetReport, TargetCompat, TargetId,
+    TargetIncompatibilityReason, analyze_module_targets,
+};
 pub use checker::{CheckError, Diagnostic, check_module, check_symbol_against};
-pub use contract::{SymbolContract, SymbolRef, SymbolRefKind, extract_contract, extract_refs};
+pub use contract::{
+    ResourceFacts, SymbolContract, SymbolRef, SymbolRefKind, extract_contract,
+    extract_module_contracts, extract_refs,
+};
 pub use lexer::{LexError, Token, TokenKind, tokenize};
 pub use numeric::{
     ArithError, DEC_MAX_COEFF, DEC_MAX_DIGITS, DEC_MAX_SCALE, Decimal128, IntWidth,

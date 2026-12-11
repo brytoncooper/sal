@@ -26,6 +26,7 @@ pub struct StFnCtx<'a> {
     trk: &'a mut StModuleTracker,
     temps: Vec<String>,
     ensures: &'a [Expr],
+    result_name: &'a str,
 }
 
 impl StFnCtx<'_> {
@@ -237,18 +238,26 @@ fn emit_st_stmt(
             let fn_name = st.fn_name;
             let ret_var = st_ident(fn_name);
             let ensures = st.ensures;
-            if let Some(Expr::Call { callee, args, .. }) = value
+            let res_name = st.result_name;
+            let is_unit = st.ctx.functions.get(fn_name).is_some_and(|s| {
+                matches!(st.ctx.resolve_base(&s.ret), TypeExpr::Named(n) if n == "Unit")
+            });
+            if is_unit {
+                if let Some(e) = value && !matches!(e, Expr::Var(n, _) if n == "Unit") {
+                    let _ = st.expr(out, indent, e, None)?;
+                }
+                if !ensures.is_empty() {
+                    emit_st_contract_checks(out, ensures, indent, st)?;
+                }
+                let _ = writeln!(out, "{pad}RETURN;");
+            } else if let Some(Expr::Call { callee, args, .. }) = value
                 && st.ctx.records.contains_key(callee)
             {
-                let dst = if ensures.is_empty() {
-                    ret_var.as_str()
-                } else {
-                    "SAL_RES"
-                };
+                let dst = if ensures.is_empty() { ret_var.as_str() } else { res_name };
                 emit_st_record_assign(out, dst, callee, args, indent, st)?;
                 if !ensures.is_empty() {
                     emit_st_contract_checks(out, ensures, indent, st)?;
-                    let _ = writeln!(out, "{pad}{ret_var} := SAL_RES;");
+                    let _ = writeln!(out, "{pad}{ret_var} := {res_name};");
                 }
                 let _ = writeln!(out, "{pad}RETURN;");
             } else if let Some(e) = value {
@@ -257,9 +266,9 @@ fn emit_st_stmt(
                 if ensures.is_empty() {
                     let _ = writeln!(out, "{pad}{ret_var} := {v};\n{pad}RETURN;");
                 } else {
-                    let _ = writeln!(out, "{pad}SAL_RES := {v};");
+                    let _ = writeln!(out, "{pad}{res_name} := {v};");
                     emit_st_contract_checks(out, ensures, indent, st)?;
-                    let _ = writeln!(out, "{pad}{ret_var} := SAL_RES;\n{pad}RETURN;");
+                    let _ = writeln!(out, "{pad}{ret_var} := {res_name};\n{pad}RETURN;");
                 }
             } else {
                 if !ensures.is_empty() {
@@ -300,7 +309,7 @@ pub fn emit_st_fn(
     }
     let mut local_decls = Vec::new();
     collect_st_locals(&f.body, ctx, &mut locals, &mut seen, &mut local_decls)?;
-    let lc = lower_fn_contracts(&f.contracts, "SAL_OLD_", "SAL_RES");
+    let lc = lower_fn_contracts(f, "SAL_OLD_", "SAL_RES");
     prepare_st_contract_locals(f, &ret, &lc, ctx, &mut locals, &mut local_decls)?;
 
     inout_decls.extend([
@@ -314,6 +323,7 @@ pub fn emit_st_fn(
         trk,
         temps: Vec::new(),
         ensures: &lc.ensures,
+        result_name: &lc.result_name,
     };
     let mut body = format!("    {ST_FAULT_GUARD}\n");
     emit_st_contract_checks(&mut body, &lc.requires, 4, &mut fn_ctx)?;

@@ -406,3 +406,31 @@ fn decimal128_old_conservation_invariant_in_jit_and_wasm() {
         );
     }
 }
+
+#[test]
+fn wasm_contract_trap_releases_decimal128_handles() {
+    let _guard = lock_and_reset();
+    let sal = "\
+function leakDecOnWasmContractTrap(bad: Int) returns Int\n  effects none\n  requires (bad != 2) or ((1.5 + 2.5) < 0.0)\n  ensures result > 0\ndo\n  let a: Decimal = 12.34\n  let b: Decimal = a + 56.78\n  if bad != 0\n    return 0\n  end\n  return b as Int\nend\n";
+    let module = check_sal(sal);
+    let wasm = compile_module_wasm(&module).expect("WASM compile leakDecOnWasmContractTrap");
+    assert_eq!(run_wasm_with_runtime(&wasm.bytes, "leakDecOnWasmContractTrap", &[0]).expect("ok"), 69);
+    assert_eq!(sal_rt_live_allocations(), 0);
+    assert!(matches!(run_wasm_with_runtime(&wasm.bytes, "leakDecOnWasmContractTrap", &[1]), Err(WasmError::Trap { .. })));
+    assert_eq!(sal_rt_live_allocations(), 0);
+    if node_available() {
+        run_node_wasm_with_loader(
+            &wasm.bytes,
+            &wasm.js_loader,
+            false,
+            "const h = mod.createDecimalHost();\n\
+             const { instance } = await WebAssembly.instantiate(bytes, { env: h.env });\n\
+             if (instance.exports.leakDecOnWasmContractTrap(0n) !== 69n) throw new Error('ok');\n\
+             if (h.liveAllocations() !== 0) throw new Error('ok leak: ' + h.liveAllocations());\n\
+             mustTrap('ensures', () => instance.exports.leakDecOnWasmContractTrap(1n));\n\
+             if (h.liveAllocations() !== 0) throw new Error('ensures leak: ' + h.liveAllocations());\n\
+             mustTrap('requires', () => instance.exports.leakDecOnWasmContractTrap(2n));\n\
+             if (h.liveAllocations() !== 0) throw new Error('requires leak: ' + h.liveAllocations());",
+        );
+    }
+}

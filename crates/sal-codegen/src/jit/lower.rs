@@ -1,6 +1,6 @@
 use super::builtins::BuiltinCache;
 use super::checked::{ClifTargetMode, TrapSink};
-use super::choice::{ChoiceLayout, offset_ptr};
+use super::choice::{ChoiceLayout, copy_slot_bytes, offset_ptr};
 use super::dec_scope::{DecFrameMode, dec_frame_mode, emit_dec_mark, emit_dec_release, type_may_contain_decimal};
 use super::numeric::lower_zero_scalar;
 use super::{ClifScalar, JitError, JitType, clif_type_of, jit_type_of, scalar_of_type_expr};
@@ -337,20 +337,37 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         for (idx, p) in f.sig.params.iter().enumerate() {
             let jty = jit_type_of(&p.ty, self.env.units, self.env.records, self.env.choices);
             let is_edit = p.mode == ParamMode::Edit;
-            let var_ty = match &jty {
-                JitType::Scalar(s) if !is_edit => clif_type_of(*s),
-                _ => self.env.ptr_ty,
-            };
-            let var = self.builder.declare_var(var_ty);
-            self.builder.def_var(var, block_params[idx]);
-            if is_edit && type_may_contain_decimal(&p.ty, self.env) {
-                self.edit_dec_params.push((var, jty.clone()));
-            }
+            let is_take = p.mode == ParamMode::Take;
             let slot = match jty {
-                JitType::Record(rec_name) => LocalSlot::Record { rec_name, addr: SlotAddr::Ptr(var) },
-                JitType::Choice(choice_name) => LocalSlot::Choice { choice_name, addr: SlotAddr::Ptr(var) },
-                JitType::Scalar(ty) if is_edit => LocalSlot::EditScalar { ptr_var: var, ty },
-                JitType::Scalar(ty) => LocalSlot::Scalar { var, ty },
+                JitType::Record(rec_name) if is_take => {
+                    let size = self.env.records.get(&rec_name).map_or(8, |l| l.size_bytes);
+                    let (stack_slot, dst) = self.alloc_record_slot(size);
+                    copy_slot_bytes(self.builder, block_params[idx], dst, size);
+                    LocalSlot::Record { rec_name, addr: SlotAddr::Stack(stack_slot) }
+                }
+                JitType::Choice(choice_name) if is_take => {
+                    let size = self.env.choices.get(&choice_name).map_or(8, |l| l.size_bytes);
+                    let (stack_slot, dst) = self.alloc_record_slot(size);
+                    copy_slot_bytes(self.builder, block_params[idx], dst, size);
+                    LocalSlot::Choice { choice_name, addr: SlotAddr::Stack(stack_slot) }
+                }
+                other => {
+                    let var_ty = match &other {
+                        JitType::Scalar(s) if !is_edit => clif_type_of(*s),
+                        _ => self.env.ptr_ty,
+                    };
+                    let var = self.builder.declare_var(var_ty);
+                    self.builder.def_var(var, block_params[idx]);
+                    if is_edit && type_may_contain_decimal(&p.ty, self.env) {
+                        self.edit_dec_params.push((var, other.clone()));
+                    }
+                    match other {
+                        JitType::Record(rec_name) => LocalSlot::Record { rec_name, addr: SlotAddr::Ptr(var) },
+                        JitType::Choice(choice_name) => LocalSlot::Choice { choice_name, addr: SlotAddr::Ptr(var) },
+                        JitType::Scalar(ty) if is_edit => LocalSlot::EditScalar { ptr_var: var, ty },
+                        JitType::Scalar(ty) => LocalSlot::Scalar { var, ty },
+                    }
+                }
             };
             self.locals.insert(p.name.clone(), slot);
         }

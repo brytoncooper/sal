@@ -403,3 +403,20 @@ fn escapes_auto_and_rejects_reserved_contract_names() {
         assert!(matches!(emit_module(&m, EmitTarget::St), Err(EmitError::Unsupported { target: "st", .. })));
     }
 }
+
+#[test]
+fn unit_return_with_ensures_emits_valid_st_and_enforces_contract() {
+    let module = check_sal(
+        "record UBox\n  v: Int\nend\n\
+         function bumpUnitRet(edit b: UBox, bad: Int) returns Unit\n  ensures b.v > old(b.v)\ndo\n\
+           if bad == 1\n    return Unit\n  end\n  b.v = b.v + 1\n  return Unit\nend\n\
+         function runUnitRetPass() returns Int do\n  let mut b: UBox = UBox(v: 5)\n  bumpUnitRet(edit b, 0)\n  return b.v\nend\n\
+         function runUnitRetFail() returns Int do\n  let mut b: UBox = UBox(v: 5)\n  bumpUnitRet(edit b, 1)\n  return b.v\nend",
+    );
+    let st = emit_module(&module, EmitTarget::St).expect("emit ST unit return");
+    let (_, rest) = st.split_once("FUNCTION bumpUnitRet : BOOL").expect("bumpUnitRet");
+    let body = rest.split_once("END_FUNCTION").expect("END_FUNCTION").0;
+    assert!(!body.contains("SAL_RES"), "Unit return must not reference SAL_RES:\n{body}");
+    assert!(body.contains("SAL_OLD_0 := b.v;") && body.contains("SAL_FAULT_CODE := 4;"), "{body}");
+    execute_st_contract_cases(&st, &[("runUnitRetPass", 6, 0, 0), ("runUnitRetFail", 0, 1, 4)]);
+}

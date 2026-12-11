@@ -237,3 +237,33 @@ if (M.runKw() !== 21n) throw new Error("expected 21n, got " + String(M.runKw()))
 "#,
     );
 }
+
+#[test]
+fn js_contracts_hygiene_defeats_res_old_and_param_shadowing() {
+    assert!(node_available(), "node must be installed to execute JS hygiene tests");
+    let sal = "\
+record HBox\n  v: Int\nend\n\
+function bypassRes(sal_res: Int, bad: Bool) returns Int\n  effects none\n  ensures result == sal_res\ndo\n  if bad\n    return sal_res + 1\n  end\n  return sal_res\nend\n\
+function bypassOld(edit b: HBox, bad: Bool) returns Int\n  effects none\n  ensures b.v == old(b.v) + 1\ndo\n  let sal_old_0: Int = 999\n  if bad\n    b.v = sal_old_0 + 1\n    return b.v\n  end\n  b.v = b.v + 1\n  return b.v + sal_old_0 - sal_old_0\nend\n\
+function runOld(bad: Bool) returns Int\n  effects none\ndo\n  let mut b = HBox(v: 10)\n  return bypassOld(edit b, bad)\nend\n\
+function bypassParam(x: Int) returns Int\n  effects none\n  ensures result > x\ndo\n  if true\n    let x: Int = -1000\n    return x + 1000\n  end\n  return x + 1\nend\n";
+    let module = check_sal(sal);
+    let js = emit_module(&module, EmitTarget::Js).expect("emit js hygiene");
+    run_node_esm(
+        "contracts_hygiene",
+        &js,
+        r#"
+function assertFail(fn, msg) {
+  let threw = false;
+  try { fn(); } catch (e) { threw = e instanceof Error && e.message.includes("SAL contract violation"); }
+  if (!threw) throw new Error(msg + ": expected SAL contract violation");
+}
+if (M.bypassRes(7n, false) !== 7n) throw new Error("res ok");
+if (M.runOld(false) !== 11n) throw new Error("old ok");
+if (M.bypassParam(-5n) !== 0n) throw new Error("param ok");
+assertFail(() => M.bypassRes(7n, true), "bypassRes");
+assertFail(() => M.runOld(true), "bypassOld");
+assertFail(() => M.bypassParam(5n), "bypassParam");
+"#,
+    );
+}

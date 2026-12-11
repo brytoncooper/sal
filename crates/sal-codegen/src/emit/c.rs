@@ -311,7 +311,7 @@ fn emit_c_fn(
     // @sace-calls stmts_always_returns
     let ret = c_type(&f.sig.ret, ctx, uses)?;
     let params = c_param_list(&f.sig, ctx, uses)?;
-    let lc = lower_fn_contracts(&f.contracts, "sal_old_", "sal_res");
+    let lc = lower_fn_contracts(f, "sal_old_", "sal_res");
     let mut state = CFnState {
         record_ptrs: BTreeSet::new(),
         scalar_ptrs: BTreeSet::new(),
@@ -319,6 +319,7 @@ fn emit_c_fn(
         ret_ty: &f.sig.ret,
         tmp_counter: 0,
         ensures: &lc.ensures,
+        result_name: &lc.result_name,
     };
     for p in &f.sig.params {
         state.locals.insert(p.name.clone(), p.ty.clone());

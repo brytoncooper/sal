@@ -32,15 +32,16 @@ impl<'a> FnChecker<'a> {
     ) {
         let final_ty = match ty {
             Some(declared) => {
+                // @sace-calls check_expr_for_sink
                 if !self.table.is_valid_type(declared) {
-                    let _ = self.check_expr(value);
+                    let _ = self.check_expr_for_sink(value, None);
                     self.diags.push(super::table::unknown_type_diag(
                         self.symbol,
                         span,
                         format!("unknown type `{declared}`"),
                         declared,
                     ));
-                } else if let Some(actual) = self.check_expr_expected(value, Some(declared))
+                } else if let Some(actual) = self.check_expr_for_sink(value, Some(declared))
                     && !self.table.types_equal(declared, &actual)
                 {
                     self.push(
@@ -53,7 +54,7 @@ impl<'a> FnChecker<'a> {
                 }
                 declared.clone()
             }
-            None => match self.check_expr(value) {
+            None => match self.check_expr_for_sink(value, None) {
                 Some(actual) => actual,
                 None => return,
             },
@@ -228,7 +229,8 @@ impl<'a> FnChecker<'a> {
                 }
                 checked
             }
-            Some(expr) => self.check_expr_expected(expr, Some(&expected_ret)),
+            // @sace-calls check_expr_for_sink
+            Some(expr) => self.check_expr_for_sink(expr, Some(&expected_ret)),
             None => Some(TypeExpr::unit()),
         };
         if let Some(actual) = actual
@@ -293,18 +295,8 @@ impl<'a> FnChecker<'a> {
                     returned = true;
                     break;
                 }
-                Stmt::Expr { expr, span } => {
-                    if let Some(ty) = self.check_expr(expr)
-                        && self.table.is_must_type(&ty)
-                    {
-                        self.push(
-                            *span,
-                            format!("linear `must` value of type `{ty}` cannot be discarded"),
-                            Some(
-                                "bind it with `let`, pass it with `take`, or return it".to_string(),
-                            ),
-                        );
-                    }
+                Stmt::Expr { expr, .. } => {
+                    let _ = self.check_expr(expr);
                 }
             }
         }

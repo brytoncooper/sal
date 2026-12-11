@@ -14,7 +14,20 @@ impl<'a> WasmEmitter<'a> {
             .any(|clause| matches!(clause, ContractClause::Ensures(..)))
     }
 
-    /// Emits `if (!cond) { restore_stack(); unreachable }` for a contract predicate.
+    /// Single choke-point for WASM trap cleanup: releases frame-scoped `Decimal128`
+    /// handles (when active), restores the linear-memory stack pointer, and traps.
+    pub fn emit_wasm_trap_cleanup(&mut self) {
+        if let Some(mark) = self.dec_mark {
+            self.code.local_get(mark);
+            self.code.i64_const(-1);
+            self.call_rt("sal_rt_dec_release_from");
+            self.code.drop_();
+        }
+        self.restore_stack();
+        self.code.unreachable();
+    }
+
+    /// Emits `if (!cond) { emit_wasm_trap_cleanup() }` for a contract predicate.
     fn emit_wasm_contract_trap_if_false(&mut self, expr: &Expr) -> Result<(), WasmError> {
         let got = self.emit_expr_hint(expr, Some(WasmScalar::Bool))?;
         if wasm_val_type(got) != super::encode::ValType::I64 {
@@ -23,8 +36,7 @@ impl<'a> WasmEmitter<'a> {
         // `i64.eqz` yields i32(1) when the Bool condition is false (0).
         self.code.op(0x50);
         self.code.if_void();
-        self.restore_stack();
-        self.code.unreachable();
+        self.emit_wasm_trap_cleanup();
         self.code.end();
         Ok(())
     }

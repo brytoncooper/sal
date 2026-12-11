@@ -381,3 +381,26 @@ fn alloc_getters_trap_deterministically_on_oob_missing_and_stale() {
         "AOT binary must trap (non-zero/signal exit) on OOB bytesGet"
     );
 }
+
+#[test]
+fn aot_direct_extern_trapping_getters_bail_on_arith_error() {
+    let _guard = lock_and_reset();
+    let sal = "\
+extern function sal_rt_list_new() returns Int\n\
+extern function sal_rt_list_get(h: Int, idx: Int) returns Int\n\
+extern function sal_rt_str_slice(h: Int, lo: Int, hi: Int) returns Int\n\
+function directExternOobList() returns Int\n  effects [alloc]\ndo\n  let h = sal_rt_list_new()\n  return sal_rt_list_get(h, 99)\nend\n\
+function directExternBadSlice() returns Int\n  effects [alloc]\ndo\n  return sal_rt_str_slice(9999, 0, 1)\nend\n";
+    let module = check_sal(sal);
+    let artifact = sal_codegen::compile_module_object(&module).expect("compile AOT direct extern");
+    let tmp = common::TempDir::new("aot_direct_extern_trap");
+    let obj_path = tmp.path().join("ext.o");
+    std::fs::write(&obj_path, &artifact.object_bytes).expect("write ext.o");
+    for fn_name in ["directExternOobList", "directExternBadSlice"] {
+        let exe_path = tmp.path().join(fn_name);
+        let c_main = format!("extern long long {fn_name}(void);\nint main(void) {{ return (int){fn_name}(); }}\n");
+        sal_codegen::aot::link_c_harness(&obj_path, &c_main, &exe_path).expect("link AOT extern");
+        let status = std::process::Command::new(&exe_path).status().expect("run AOT extern");
+        assert!(!status.success(), "AOT direct extern `{fn_name}` must trap");
+    }
+}

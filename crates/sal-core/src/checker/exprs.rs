@@ -1,11 +1,73 @@
-use super::const_eval::{
-    check_const_int_for_type, check_float_literal, check_int_literal, check_try_expr,
-};
 use super::builtins::check_builtin_variant_var;
+use super::const_eval::{
+    check_const_int_for_type, check_float_literal, check_int_literal, check_old_expr, check_try_expr,
+};
 use super::table;
 use super::{FnChecker, MAX_CHECK_DEPTH};
 use crate::ast::{BinOp, Expr, Span, TypeExpr, UnaryOp};
 use crate::numeric::IntWidth;
+use std::collections::BTreeSet;
+
+/// Controls whether a fresh linear `must` rvalue is permitted at an expression position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinearSink {
+    Deny,
+    Allow,
+}
+
+pub(super) fn expr_contains_try(expr: &Expr) -> bool {
+    match expr {
+        Expr::Try { .. } => true,
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StrLit(_, _)
+        | Expr::Var(_, _) => false,
+        Expr::UnitWrap { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Unary { expr, .. }
+        | Expr::FieldAccess { base: expr, .. }
+        | Expr::Old { expr, .. } => expr_contains_try(expr),
+        Expr::Binary { lhs, rhs, .. } => expr_contains_try(lhs) || expr_contains_try(rhs),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_contains_try(&a.expr)),
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_contains_try(receiver) || args.iter().any(|a| expr_contains_try(&a.expr))
+        }
+    }
+}
+
+pub(super) fn collect_expr_root_vars(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Var(name, _) => {
+            out.insert(name.clone());
+        }
+        Expr::FieldAccess { base, .. }
+        | Expr::UnitWrap { expr: base, .. }
+        | Expr::Cast { expr: base, .. }
+        | Expr::Unary { expr: base, .. }
+        | Expr::Old { expr: base, .. }
+        | Expr::Try { expr: base, .. } => collect_expr_root_vars(base, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_root_vars(lhs, out);
+            collect_expr_root_vars(rhs, out);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_expr_root_vars(&arg.expr, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_root_vars(receiver, out);
+            for arg in args {
+                collect_expr_root_vars(&arg.expr, out);
+            }
+        }
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StrLit(_, _) => {}
+    }
+}
 
 fn check_binary_operands(
     checker: &mut FnChecker<'_>,
@@ -13,14 +75,18 @@ fn check_binary_operands(
     rhs: &Expr,
     num_hint: Option<&TypeExpr>,
 ) -> Option<(TypeExpr, TypeExpr)> {
-    fn needs_expected_hint(expr: &Expr) -> bool {
-        expr.is_untyped_numeric()
-            || matches!(expr, Expr::Var(n, _) if n == "None")
-            || matches!(expr, Expr::Call { callee, .. } if matches!(callee.as_str(), "None" | "Ok" | "Err"))
+    fn hint_priority(expr: &Expr) -> u8 {
+        match expr {
+            Expr::Var(n, _) if n == "None" => 2,
+            Expr::Call { callee, .. } if matches!(callee.as_str(), "None" | "Ok" | "Err") => 2,
+            Expr::Call { callee, args, .. } if callee == "Some" => {
+                args.iter().map(|a| hint_priority(&a.expr)).max().unwrap_or(0)
+            }
+            _ if expr.is_untyped_numeric() => 1,
+            _ => 0,
+        }
     }
-    let lhs_needs_hint = needs_expected_hint(lhs);
-    let rhs_needs_hint = needs_expected_hint(rhs);
-    if num_hint.is_none() && lhs_needs_hint && !rhs_needs_hint {
+    if num_hint.is_none() && hint_priority(lhs) > hint_priority(rhs) {
         let rt = checker.check_expr(rhs)?;
         let lt = checker.check_expr_expected(lhs, Some(&rt))?;
         Some((lt, rt))
@@ -92,6 +158,14 @@ fn check_binary_expr(
                 return None;
             }
             if matches!(op, BinOp::Eq | BinOp::Ne) {
+                if checker.table.is_must_type(&lt) || checker.table.is_must_type(&rt) {
+                    checker.push(
+                        span,
+                        format!("cannot compare linear `must` values `{lt}` and `{rt}` with `{op}`"),
+                        Some("pattern-match or destructure linear `must` values instead of comparing them".to_string()),
+                    );
+                    return None;
+                }
                 if !checker.table.types_equal(&lt, &rt) {
                     checker.push(span, format!("cannot compare `{lt}` and `{rt}` with `{op}`"), None);
                     return None;
@@ -289,13 +363,31 @@ impl<'a> FnChecker<'a> {
     }
 
     pub fn check_expr(&mut self, expr: &Expr) -> Option<TypeExpr> {
-        self.check_expr_expected(expr, None)
+        // @sace-calls check_expr_with_sink
+        self.check_expr_with_sink(expr, None, LinearSink::Deny)
     }
 
     pub fn check_expr_expected(
         &mut self,
         expr: &Expr,
         expected: Option<&TypeExpr>,
+    ) -> Option<TypeExpr> {
+        self.check_expr_with_sink(expr, expected, LinearSink::Deny)
+    }
+
+    pub(super) fn check_expr_for_sink(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&TypeExpr>,
+    ) -> Option<TypeExpr> {
+        self.check_expr_with_sink(expr, expected, LinearSink::Allow)
+    }
+
+    fn check_expr_with_sink(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&TypeExpr>,
+        sink: LinearSink,
     ) -> Option<TypeExpr> {
         if self.depth >= MAX_CHECK_DEPTH {
             self.push(
@@ -314,32 +406,19 @@ impl<'a> FnChecker<'a> {
             Expr::Var(name, span) => self.check_var(name, *span, false, expected),
             Expr::UnitWrap { expr, unit, span } => self.check_unit_wrap(expr, unit, *span),
             Expr::Cast { expr, ty, span } => self.check_cast(expr, ty, *span),
-            Expr::Unary {
-                op,
-                expr: inner,
-                span,
-            } => self.check_unary(expr, *op, inner, *span, expected),
+            Expr::Unary { op, expr: inner, span } => {
+                self.check_unary(expr, *op, inner, *span, expected)
+            }
             Expr::Binary { op, lhs, rhs, span } => {
                 check_binary_expr(self, expr, *op, lhs, rhs, *span, expected)
             }
             Expr::FieldAccess { base, field, span } => self.check_field_access(base, field, *span),
             Expr::Call { callee, args, span } => self.check_call(callee, args, *span, expected),
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-                span,
-            } => self.check_method_call(receiver, method, args, *span),
-            Expr::Old { expr, span } => {
-                if !self.in_ensures {
-                    self.push(
-                        *span,
-                        "`old(...)` is only allowed inside `ensures` contract clauses",
-                        None,
-                    );
-                }
-                self.check_expr_expected(expr, expected)
+            Expr::MethodCall { receiver, method, args, span } => {
+                self.check_method_call(receiver, method, args, *span)
             }
+            // @sace-calls check_old_expr
+            Expr::Old { expr, span } => check_old_expr(self, expr, *span, expected),
             Expr::Try { expr, span } => {
                 let ty = check_try_expr(self, expr, *span, expected);
                 self.check_no_unconsumed_must(*span);
@@ -347,6 +426,19 @@ impl<'a> FnChecker<'a> {
             }
         };
         self.depth = self.depth.saturating_sub(1);
+        let is_local_place = expr.root_var().is_some_and(|root| self.locals.contains_key(root));
+        if sink == LinearSink::Deny
+            && let Some(ty) = &res
+            && self.table.is_must_type(ty)
+            && !is_local_place
+        {
+            self.push(
+                expr.span(),
+                format!("linear `must` value of type `{ty}` cannot be discarded outside a consuming sink"),
+                Some("bind it with `let`, pass it with `take`, return it, or match on it".to_string()),
+            );
+            return None;
+        }
         res
     }
 }

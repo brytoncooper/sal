@@ -144,12 +144,13 @@ pub fn emit_swift_return(
                 let _ = writeln!(out, "{pad}return {v}");
             } else {
                 let sw_ty = swift_type(fc.fn_ret, fc.ctx)?;
+                let res_name = fc.result_name;
                 let mut ens_locals = fc.locals.clone();
-                ens_locals.insert("sal_res".to_string(), fc.fn_ret.clone());
+                ens_locals.insert(res_name.to_string(), fc.fn_ret.clone());
                 let _ = writeln!(out, "{pad}do {{");
-                let _ = writeln!(out, "{pad}    let sal_res: {sw_ty} = {v}");
+                let _ = writeln!(out, "{pad}    let {res_name}: {sw_ty} = {v}");
                 emit_swift_ensures_checks(out, fc.ensures, indent + 4, fc.ctx, &ens_locals)?;
-                let _ = writeln!(out, "{pad}    return sal_res");
+                let _ = writeln!(out, "{pad}    return {res_name}");
                 let _ = writeln!(out, "{pad}}}");
             }
         }

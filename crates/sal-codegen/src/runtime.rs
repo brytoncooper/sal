@@ -141,9 +141,10 @@ pub extern "C" fn sal_rt_str_byte_at(handle: i64, idx: i64) -> i64 {
 
 /// Slice UTF-8 bytes `[start, end)` from a string handle, returning a new handle.
 ///
-/// Traps (sets sticky runtime error) when `handle` is invalid, `start < 0`, `end < 0`,
-/// `start > end`, `end > len`, either endpoint falls inside a multi-byte UTF-8 codepoint,
-/// or the source handle is not valid UTF-8.
+/// Traps (sets sticky runtime error and returns `0` without allocating a handle)
+/// when `handle` is invalid, `start < 0`, `end < 0`, `start > end`, `end > len`,
+/// either endpoint falls inside a multi-byte UTF-8 codepoint, or the source
+/// handle is not valid UTF-8.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_str_slice(handle: i64, start: i64, end: i64) -> i64 {
     with_state(|st| {
@@ -166,17 +167,7 @@ pub extern "C" fn sal_rt_str_slice(handle: i64, start: i64, end: i64) -> i64 {
             return insert_string(st, sliced);
         }
         decimal::set_arith_error_flag();
-        let lo = usize::try_from(start).map_or(0, |s| s.min(len));
-        let hi = usize::try_from(end).map_or(0, |e| e.min(len));
-        let fallback = if lo < hi {
-            std::str::from_utf8(bytes)
-                .ok()
-                .and_then(|text| text.get(lo..hi))
-                .map_or_else(Vec::new, |sub| sub.as_bytes().to_vec())
-        } else {
-            Vec::new()
-        };
-        insert_string(st, fallback)
+        0
     })
 }
 

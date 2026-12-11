@@ -12,7 +12,7 @@ Check and run SAL's symbol-addressed core today. Choose a page by what you want 
 | Tutorials | Learn by running a small program | [Run the ledger](tutorials/FIRST_PROGRAM.md) |
 | How-to guides | Build and validate an output for a target | [Multi-target build guide](guides/MULTI_TARGET.md) |
 | Explanation | Understand the design and its tradeoffs | [Philosophy](explanation/PHILOSOPHY.md) · [Architecture decisions](explanation/ARCHITECTURE_DECISIONS.md) · [Concurrency](explanation/CONCURRENCY.md) · [Formal verification](explanation/FORMAL_VERIFICATION.md) |
-| Reference | Look up syntax, a contract, or an asset | [Cheat sheet](reference/CHEATSHEET.md) · [Spec](reference/SPEC.md) · [Symbol-store contract](reference/SYMBOL_STORE_CONTRACT.md) · [UI and HMI architecture](reference/UI_AND_HMI_ARCHITECTURE.md) · [Apollo brand and logo kit](reference/BRAND.md) |
+| Reference | Look up syntax, a contract, or an asset | [Cheat sheet](reference/CHEATSHEET.md) · [Spec](reference/SPEC.md) · [Symbol-store contract](reference/SYMBOL_STORE_CONTRACT.md) · [Cryptography architecture (planned)](reference/CRYPTO_ARCHITECTURE.md) · [UI and HMI architecture](reference/UI_AND_HMI_ARCHITECTURE.md) · [Apollo brand and logo kit](reference/BRAND.md) |
 
 ## Where should I start?
 

@@ -1,0 +1,279 @@
+//! Typed LLVM IR (`.ll`) release (`-O3`) and size (`-Oz`) native backend driven by `SAL-MIR`.
+//!
+//! `sal` links no C++ `libLLVM`: this module emits plain LLVM IR text which an external
+//! `clang` compiles into a relocatable object that is ABI-compatible with the Cranelift AOT
+//! backend (same 8-byte-slot aggregate layouts, aggregates by pointer, trailing `sret`
+//! pointer, `Bool` as `i64`). MVS provenance is encoded as `noalias` / `readonly` /
+//! `nocapture` / `nonnull` / `dereferenceable` parameter attributes, checked arithmetic
+//! lowers to `llvm.*.with.overflow.*` intrinsics, and every trap branches to one shared
+//! `cold noreturn` `@.sal.trap(i32 code)` stub that calls `abort()`.
+
+mod checked;
+mod compile;
+mod expr;
+mod func;
+
+pub use compile::{compile_mir_llvm_object, find_clang};
+
+use crate::mir::{MirError, MirModule, MirParam, MirType, ScalarRepr, lower_module_to_mir};
+use sal_core::ast::{Module, ParamMode};
+use sal_core::numeric::IntWidth;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use thiserror::Error;
+
+/// Errors raised while emitting or compiling LLVM IR.
+#[derive(Debug, Error)]
+pub enum LlvmError {
+    #[error(transparent)]
+    Mir(#[from] MirError),
+    #[error("LLVM IR emission error in `{function}`: {message}")]
+    Emit { function: String, message: String },
+    #[error("no `clang` found to compile LLVM IR (set `SAL_CLANG` or put `clang` on PATH)")]
+    ClangNotFound,
+    #[error("LLVM toolchain error: {0}")]
+    Tool(String),
+    #[error("I/O error during LLVM build: {0}")]
+    Io(String),
+}
+
+/// Optimization pipeline used to compile the emitted IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LlvmOptLevel {
+    /// `sal build --release`: `clang -O3`.
+    #[default]
+    O3,
+    /// `sal build --release --size`: `clang -Oz -ffunction-sections -fdata-sections`.
+    Oz,
+}
+
+impl LlvmOptLevel {
+    #[must_use]
+    pub const fn clang_flag(self) -> &'static str {
+        match self {
+            Self::O3 => "-O3",
+            Self::Oz => "-Oz",
+        }
+    }
+}
+
+/// Options for [`compile_module_llvm_object`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlvmBuildOptions {
+    pub opt: LlvmOptLevel,
+    /// `--entry` roots for reachable-symbol tree-shaking (`None` keeps every function).
+    pub entries: Option<Vec<String>>,
+}
+
+/// A native relocatable object compiled from `SAL-MIR` through LLVM.
+#[derive(Debug, Clone)]
+pub struct LlvmArtifact {
+    pub object_bytes: Vec<u8>,
+    pub ir: String,
+    pub target_triple: String,
+    pub compile_micros: u128,
+    pub exports: Vec<String>,
+    pub opt: LlvmOptLevel,
+}
+
+impl LlvmArtifact {
+    /// `true` if the object references any `sal_rt_*` runtime symbol (link `libsal_rt.a`).
+    #[must_use]
+    pub fn needs_sal_runtime(&self) -> bool {
+        crate::aot::object_bytes_need_sal_runtime(&self.object_bytes)
+    }
+}
+
+/// Lower a checked module to `SAL-MIR` (tree-shaken to `entries`) and emit LLVM IR text.
+pub fn emit_module_llvm_ir(module: &Module, entries: Option<&[&str]>) -> Result<String, LlvmError> {
+    let mir = lower_module_to_mir(module, entries)?;
+    emit_mir_llvm_ir(&mir, LlvmOptLevel::O3)
+}
+
+/// Lower, emit, and compile a checked module into a native object with `clang`.
+pub fn compile_module_llvm_object(module: &Module, options: &LlvmBuildOptions) -> Result<LlvmArtifact, LlvmError> {
+    let entries: Option<Vec<&str>> = options.entries.as_ref().map(|v| v.iter().map(String::as_str).collect());
+    let mir = lower_module_to_mir(module, entries.as_deref())?;
+    compile_mir_llvm_object(&mir, options.opt)
+}
+
+/// Module-wide IR state shared by every function: string constants and declarations.
+#[derive(Debug, Default)]
+pub(crate) struct ModState {
+    strings: BTreeMap<Vec<u8>, usize>,
+    decls: BTreeMap<String, String>,
+}
+
+impl ModState {
+    /// Private constant global holding `bytes`; returns its `@` name.
+    pub fn string_const(&mut self, bytes: &[u8]) -> String {
+        let next = self.strings.len();
+        let idx = *self.strings.entry(bytes.to_vec()).or_insert(next);
+        format!("@.sal.str.{idx}")
+    }
+
+    /// Record an external declaration once (the first declaration of a symbol wins).
+    pub fn declare(&mut self, symbol: &str, ret: &str, params: &str) {
+        self.decls
+            .entry(symbol.to_string())
+            .or_insert_with(|| format!("declare {ret} {}({params}) nounwind", global(symbol)));
+    }
+}
+
+const TRAP_STUB: &str = "\
+define internal void @.sal.trap(i32 %code) cold noreturn nounwind {
+entry:
+  call void @abort()
+  unreachable
+}
+
+declare void @abort() cold noreturn nounwind
+";
+
+/// Quoted LLVM global identifier for a SAL symbol.
+pub(crate) fn global(name: &str) -> String {
+    format!("@\"{}\"", escape_bytes(name.as_bytes()))
+}
+
+fn escape_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (b.is_ascii_graphic() && b != b'"' && b != b'\\') || b == b' ' {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "\\{b:02X}");
+        }
+    }
+    out
+}
+
+pub(crate) const fn scalar_llvm(repr: ScalarRepr) -> &'static str {
+    match repr {
+        ScalarRepr::I8 => "i8",
+        ScalarRepr::I16 => "i16",
+        ScalarRepr::I32 => "i32",
+        ScalarRepr::I64 => "i64",
+        ScalarRepr::F32 => "float",
+        ScalarRepr::F64 => "double",
+    }
+}
+
+// @sace-calls scalar_llvm
+/// LLVM value type of a MIR type (`ptr` for aggregates).
+pub(crate) fn llvm_ty(ty: &MirType) -> &'static str {
+    ty.scalar_repr().map_or("ptr", scalar_llvm)
+}
+
+/// Natural byte size / alignment of a scalar slot (aggregates use the 8-byte layout).
+pub(crate) fn scalar_bytes(ty: &MirType) -> u32 {
+    match ty.scalar_repr() {
+        Some(ScalarRepr::I8) => 1,
+        Some(ScalarRepr::I16) => 2,
+        Some(ScalarRepr::I32 | ScalarRepr::F32) => 4,
+        _ => 8,
+    }
+}
+
+/// C ABI extension attribute for narrow integers (`Int8`/`Int16` -> `signext`,
+/// `UInt8`/`UInt16` -> `zeroext`) required by Darwin AAPCS64 and RISC-V.
+const fn ext_attr(ty: &MirType) -> &'static str {
+    match ty {
+        MirType::Int(IntWidth::Int8 | IntWidth::Int16) => "signext",
+        MirType::Int(IntWidth::UInt8 | IntWidth::UInt16) => "zeroext",
+        _ => "",
+    }
+}
+
+/// ABI return type: aggregates return `i64 0` (value written through `sret`), extern `Unit` is `void`.
+pub(crate) fn ret_llvm(ret: &MirType, is_extern: bool) -> &'static str {
+    match ret {
+        MirType::Record(_) | MirType::Choice(_) => "i64",
+        MirType::Unit if is_extern => "void",
+        other => llvm_ty(other),
+    }
+}
+
+// @sace-calls ext_attr
+/// ABI return type with C ABI extension attribute (`signext i8`, `zeroext i16`, ...).
+pub(crate) fn ret_sig_llvm(ret: &MirType, is_extern: bool) -> String {
+    let ty = ret_llvm(ret, is_extern);
+    match ext_attr(ret) {
+        "" => ty.to_string(),
+        attr => format!("{attr} {ty}"),
+    }
+}
+
+// @sace-calls ext_attr
+/// Scalar parameter/argument type with C ABI extension attribute (`i8 signext`, `i16 zeroext`, ...).
+pub(crate) fn scalar_param_llvm(ty: &MirType) -> String {
+    let base = llvm_ty(ty);
+    match ext_attr(ty) {
+        "" => base.to_string(),
+        attr => format!("{base} {attr}"),
+    }
+}
+
+/// `true` if the parameter is passed by address.
+pub(crate) fn by_pointer(p: &MirParam) -> bool {
+    p.mode == ParamMode::Edit || p.ty.is_aggregate()
+}
+
+// @sace-calls scalar_param_llvm
+/// Typed parameter list with MVS provenance attributes (`names = true` adds `%pN` / `%sret`).
+pub(crate) fn param_list(mir: &MirModule, params: &[MirParam], ret: &MirType, names: bool) -> String {
+    let mut parts = Vec::with_capacity(params.len() + 1);
+    for (idx, p) in params.iter().enumerate() {
+        let mut part = if by_pointer(p) {
+            let size = if p.ty.is_aggregate() { mir.size_of(&p.ty) } else { scalar_bytes(&p.ty) };
+            let readonly = if p.mode != ParamMode::Edit { " readonly" } else { "" };
+            format!("ptr noalias{readonly} nocapture nonnull dereferenceable({size})")
+        } else {
+            scalar_param_llvm(&p.ty)
+        };
+        if names {
+            let _ = write!(part, " %p{idx}");
+        }
+        parts.push(part);
+    }
+    if ret.is_aggregate() {
+        let name = if names { " %sret" } else { "" };
+        parts.push(format!("ptr noalias nocapture nonnull dereferenceable({}){name}", mir.size_of(ret)));
+    }
+    parts.join(", ")
+}
+
+// @sace-calls emit_function
+// @sace-calls ret_sig_llvm
+/// Emit a complete LLVM IR module for `mir`; `opt = Oz` adds `optsize minsize` to every function.
+pub fn emit_mir_llvm_ir(mir: &MirModule, opt: LlvmOptLevel) -> Result<String, LlvmError> {
+    let mut st = ModState::default();
+    for ext in &mir.externs {
+        let rsig = ret_sig_llvm(&ext.ret, true);
+        st.declare(&ext.name, &rsig, &param_list(mir, &ext.params, &ext.ret, false));
+    }
+    let mut bodies = String::new();
+    for f in &mir.functions {
+        bodies.push_str(&func::emit_function(mir, &mut st, f)?);
+        bodies.push('\n');
+    }
+    let mut out = String::from("; SAL-MIR -> LLVM IR (sal-codegen)\nsource_filename = \"sal\"\n\n");
+    for (bytes, idx) in &st.strings {
+        let _ = writeln!(
+            out,
+            "@.sal.str.{idx} = private unnamed_addr constant [{} x i8] c\"{}\", align 1",
+            bytes.len(),
+            escape_bytes(bytes)
+        );
+    }
+    out.push('\n');
+    out.push_str(&bodies);
+    for line in st.decls.values() {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(TRAP_STUB);
+    let size_attrs = if opt == LlvmOptLevel::Oz { " optsize minsize" } else { "" };
+    let _ = writeln!(out, "\nattributes #0 = {{ nounwind{size_attrs} }}");
+    Ok(out)
+}

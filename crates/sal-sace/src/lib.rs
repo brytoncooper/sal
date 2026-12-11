@@ -22,6 +22,7 @@ use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
     SymbolVersion,
 };
+use sal_core::SymbolContract;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -51,6 +52,14 @@ impl SalAdapter {
     /// Import multiple `(rel_path -> source)` `.sal` files into one linked SACE `Snapshot`.
     pub fn import_map(files: &BTreeMap<String, String>) -> Result<Snapshot, String> {
         import::load_map_snapshot(files)
+    }
+
+    /// `SalStore` v1 contracts for every live SAL symbol in `snapshot`, including
+    /// `resource_facts` and `target_compat`. SACE's stored contract hash is unaffected.
+    pub fn symbol_contracts(
+        snapshot: &Snapshot,
+    ) -> Result<BTreeMap<SymbolId, SymbolContract>, String> {
+        import::load_symbol_contracts(snapshot)
     }
 }
 

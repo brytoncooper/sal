@@ -209,7 +209,7 @@ fn emit_rs_fn(
 ) -> Result<(), EmitError> {
     // @sace-calls lower_fn_contracts
     // @sace-calls stmts_always_returns
-    let lc = lower_fn_contracts(&f.contracts, "sal_old_", "sal_res");
+    let lc = lower_fn_contracts(f, "sal_old_", "sal_res");
     let mut params = Vec::with_capacity(f.sig.params.len());
     let mut state = RsFnState {
         scalar_muts: BTreeSet::new(),
@@ -217,6 +217,7 @@ fn emit_rs_fn(
         locals: BTreeMap::new(),
         ret_ty: &f.sig.ret,
         ensures: &lc.ensures,
+        result_name: &lc.result_name,
     };
     for p in &f.sig.params {
         let t = rs_type(&p.ty, ctx, uses)?;

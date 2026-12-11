@@ -415,3 +415,28 @@ function static(edit self: KwBox, protocol: KwMode, class: Int) returns Int\n  e
 function runKw() returns Int\n  effects none\ndo\n  let mut b = KwBox(self: 1, Self: 2, default: 3, inout: 4)\n  return static(edit b, guard(switch: 5), 6)\nend\n";
     assert_swift_ok("kw_combined", combined, "print(runKw())", "21");
 }
+
+#[test]
+fn swift_and_kotlin_contracts_hygiene_defeat_shadowing() {
+    let sal = "\
+record HBox\n  v: Int\nend\n\
+function bypassRes(sal_res: Int, bad: Bool) returns Int\n  effects none\n  ensures result == sal_res\ndo\n  if bad\n    return sal_res + 1\n  end\n  return sal_res\nend\n\
+function bypassOld(edit b: HBox, bad: Bool) returns Int\n  effects none\n  ensures b.v == old(b.v) + 1\ndo\n  let sal_old_0: Int = 999\n  if bad\n    b.v = sal_old_0 + 1\n    return b.v\n  end\n  b.v = b.v + 1\n  return b.v + sal_old_0 - sal_old_0\nend\n\
+function runOld(bad: Bool) returns Int\n  effects none\ndo\n  let mut b = HBox(v: 10)\n  return bypassOld(edit b, bad)\nend\n\
+function bypassParam(x: Int) returns Int\n  effects none\n  ensures result > x\ndo\n  if true\n    let x: Int = -1000\n    return x + 1000\n  end\n  return x + 1\nend\n";
+    let drv = "switch CommandLine.arguments[1] {\ncase \"ok\": print(\"\\(bypassRes(7, false)),\\(runOld(false)),\\(bypassParam(-5))\")\ncase \"res\": print(bypassRes(7, true))\ncase \"old\": print(runOld(true))\ncase \"param\": print(bypassParam(5))\ndefault: fatalError()\n}\n";
+    run_swift_bin("hygiene", sal, drv, ("ok", "7,11,0"), &["res", "old", "param"]);
+    let kt = emit_module(&check_sal(sal), EmitTarget::Kotlin).expect("emit kt hygiene");
+    assert!(kt.contains("val sal_res_1: Long") && kt.contains("val sal_old_1: Long"), "{kt}");
+    if let Some(kotlinc) = find_kotlinc() {
+        let dir = TempDir::new("kt_hygiene");
+        let (kp, jp) = (dir.path().join("H.kt"), dir.path().join("h.jar"));
+        let src = format!("{kt}\nfun main(args: Array<String>) {{\n when(args[0]) {{ \"ok\" -> println(\"${{bypassRes(7L,false)}},${{runOld(false)}},${{bypassParam(-5L)}}\"); \"res\" -> bypassRes(7L,true); \"old\" -> runOld(true); \"param\" -> bypassParam(5L); else -> error(\"bad\") }}\n}}\n");
+        fs::write(&kp, &src).expect("write H.kt");
+        let c = Command::new(&kotlinc).arg(&kp).args(["-include-runtime", "-d"]).arg(&jp).output().expect("kotlinc");
+        assert!(c.status.success(), "kotlinc failed:\n{}", String::from_utf8_lossy(&c.stderr));
+        let ok = Command::new("java").args(["-jar"]).arg(&jp).arg("ok").output().expect("java");
+        assert!(ok.status.success() && String::from_utf8_lossy(&ok.stdout).trim() == "7,11,0");
+        for tc in ["res", "old", "param"] { assert!(!Command::new("java").args(["-jar"]).arg(&jp).arg(tc).output().expect("java").status.success(), "kt `{tc}` must trap"); }
+    }
+}

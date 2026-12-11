@@ -34,6 +34,7 @@ pub struct KtFnCtx<'a> {
     pub locals: BTreeMap<String, TypeExpr>,
     pub edit_records: BTreeSet<String>,
     pub ensures: &'a [Expr],
+    pub result_name: &'a str,
     pub match_seq: usize,
 }
 
@@ -266,13 +267,14 @@ pub fn emit_kt_stmt(
 pub fn emit_kt_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(), EmitError> {
     // @sace-calls lower_fn_contracts
     // @sace-calls stmts_always_returns
-    let lc = lower_fn_contracts(&f.contracts, "sal_old_", "sal_res");
+    let lc = lower_fn_contracts(f, "sal_old_", "sal_res");
     let mut fc = KtFnCtx {
         ctx,
         fn_ret: &f.sig.ret,
         locals: BTreeMap::new(),
         edit_records: BTreeSet::new(),
         ensures: &lc.ensures,
+        result_name: &lc.result_name,
         match_seq: 0,
     };
     let mut params = Vec::with_capacity(f.sig.params.len());

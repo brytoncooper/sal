@@ -215,6 +215,13 @@ fn check_exhaustiveness(
                     }
                 }
             }
+            Some(other) if checker.table.is_must_type(other) => {
+                checker.push(
+                    span,
+                    format!("wildcard `else` arm discards linear `must` value of type `{other}`"),
+                    None,
+                );
+            }
             _ => {}
         }
         return true;
@@ -293,7 +300,8 @@ pub fn check_match_stmt(
             }
             ty
         }
-        _ => checker.check_expr(scrutinee),
+        // @sace-calls check_expr_for_sink
+        _ => checker.check_expr_for_sink(scrutinee, None),
     };
     let before = ScopeState {
         locals: checker.locals.clone(),

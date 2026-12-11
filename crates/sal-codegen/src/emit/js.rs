@@ -25,6 +25,7 @@ pub struct JsFnState<'a> {
     edit_params: BTreeSet<String>,
     locals: BTreeMap<String, TypeExpr>,
     ensures: &'a [Expr],
+    result_name: &'a str,
     match_seq: usize,
 }
 
@@ -232,7 +233,7 @@ fn emit_js_stmt(
 pub fn emit_js_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(), EmitError> {
     // @sace-calls lower_fn_contracts
     // @sace-calls stmts_always_returns
-    let lc = lower_fn_contracts(&f.contracts, "sal_old_", "sal_res");
+    let lc = lower_fn_contracts(f, "sal_old_", "sal_res");
     let mut locals = BTreeMap::new();
     let mut edit_params = BTreeSet::new();
     let mut params = Vec::with_capacity(f.sig.params.len());
@@ -262,6 +263,7 @@ pub fn emit_js_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(),
         edit_params,
         locals,
         ensures: &lc.ensures,
+        result_name: &lc.result_name,
         match_seq: 0,
     };
     if !lc.requires.is_empty() || !lc.old_bindings.is_empty() {

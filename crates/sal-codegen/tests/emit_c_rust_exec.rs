@@ -402,3 +402,39 @@ fn main() {
 }"#;
     run_rs_cases("contracts", CONTRACTS_SAL, rs_main, &ok, &traps);
 }
+
+#[test]
+fn contracts_hygiene_and_unit_return_in_c11_and_rust() {
+    let sal = "\
+record HBox\n  v: Int\nend\n\
+function bypassRes(sal_res: Int, bad: Bool) returns Int\n  effects none\n  ensures result == sal_res\ndo\n  if bad\n    return sal_res + 1\n  end\n  return sal_res\nend\n\
+function bypassOld(edit b: HBox, bad: Bool) returns Int\n  effects none\n  ensures b.v == old(b.v) + 1\ndo\n  let sal_old_0: Int = 999\n  if bad\n    b.v = sal_old_0 + 1\n    return b.v\n  end\n  b.v = b.v + 1\n  return b.v + sal_old_0 - sal_old_0\nend\n\
+function bypassParam(x: Int) returns Int\n  effects none\n  ensures result > x\ndo\n  if true\n    let x: Int = -1000\n    return x + 1000\n  end\n  return x + 1\nend\n\
+function unitRetUnit(edit b: HBox, bad: Bool) returns Unit\n  effects none\n  ensures b.v > old(b.v)\ndo\n  if bad\n    return Unit\n  end\n  b.v = b.v + 1\n  return Unit\nend\n";
+    let c_main = r#"
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    const char *c = argv[1]; HBox b = { .v = 10 };
+    if (strcmp(c, "ok") == 0) { unitRetUnit(&b, false); return (bypassRes(7, false) == 7 && bypassOld(&b, false) == 12 && bypassParam(-5) == 0) ? 0 : 1; }
+    if (strcmp(c, "res") == 0) { (void)bypassRes(7, true); return 0; }
+    if (strcmp(c, "old") == 0) { (void)bypassOld(&b, true); return 0; }
+    if (strcmp(c, "param") == 0) { (void)bypassParam(5); return 0; }
+    if (strcmp(c, "unit") == 0) { unitRetUnit(&b, true); return 0; }
+    return 2;
+}"#;
+    let rs_main = r#"
+fn main() {
+    let mut b = HBox { v: 10 };
+    match std::env::args().nth(1).unwrap_or_default().as_str() {
+        "ok" => { unitRetUnit(&mut b, false); assert_eq!((bypassRes(7, false), bypassOld(&mut b, false), bypassParam(-5)), (7, 12, 0)); }
+        "res" => { let _ = bypassRes(7, true); }
+        "old" => { let _ = bypassOld(&mut b, true); }
+        "param" => { let _ = bypassParam(5); }
+        "unit" => { unitRetUnit(&mut b, true); }
+        _ => std::process::exit(3),
+    }
+}"#;
+    run_c_cases("hygiene_c", sal, c_main, &["ok"], &["res", "old", "param", "unit"]);
+    run_rs_cases("hygiene_rs", sal, rs_main, &["ok"], &["res", "old", "param", "unit"]);
+}

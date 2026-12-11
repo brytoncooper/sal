@@ -1,0 +1,299 @@
+//! Hint-driven expression typing for `SAL-MIR` (mirrors the Cranelift literal and operand
+//! typing rules exactly so every backend agrees on widths, signedness, and literal forms).
+
+use super::lower::FnLower;
+use super::{MirArg, MirError, MirExpr, MirExprKind, MirField, MirPlace, MirType, ScalarRepr};
+use crate::jit::checked::{is_float_lit_expr, is_pure_int_expr};
+use crate::jit::contracts::old_expr_key;
+use sal_core::ast::{BinOp, CallArg, Expr, ParamMode, TypeExpr, UnaryOp};
+use sal_core::builtins::lookup_builtin;
+use sal_core::checker::builtin_fn_sig;
+use sal_core::numeric::IntWidth;
+
+const INT64: MirType = MirType::Int(IntWidth::Int64);
+
+/// Builtins whose runtime implementation reports out-of-bounds / overflow via the sticky flag.
+const CHECKED_BUILTINS: &[&str] =
+    &["bytesGet", "listGet", "mapGet", "poolGet", "stringByteAt", "stringSlice"];
+
+fn int_lit(n: i128, hint: Option<&MirType>) -> MirExpr {
+    match hint {
+        Some(MirType::Decimal) => MirExpr::new(MirType::Decimal, MirExprKind::DecLit(n.to_string())),
+        Some(MirType::Int(w)) => MirExpr::new(MirType::Int(*w), MirExprKind::Int(n)),
+        _ => MirExpr::new(INT64, MirExprKind::Int(n)),
+    }
+}
+
+fn float_lit(f: f64, raw: &str, hint: Option<&MirType>) -> MirExpr {
+    match hint {
+        Some(MirType::Decimal) => MirExpr::new(MirType::Decimal, MirExprKind::DecLit(raw.to_string())),
+        Some(MirType::Float32) => MirExpr::new(MirType::Float32, MirExprKind::Float(f64::from(f as f32))),
+        _ => MirExpr::new(MirType::Float64, MirExprKind::Float(f)),
+    }
+}
+
+fn cast_supported(src: &MirType, dst: &MirType) -> bool {
+    let numeric = |t: &MirType| matches!(t, MirType::Int(_) | MirType::Float32 | MirType::Float64);
+    (numeric(src) && numeric(dst))
+        || matches!((src, dst), (MirType::Bool, MirType::Int(_)) | (MirType::Int(_), MirType::Bool))
+        || (numeric(src) && *dst == MirType::Decimal)
+        || (*src == MirType::Decimal && numeric(dst))
+        || (!src.is_aggregate() && src.same_layout(dst))
+}
+
+impl FnLower<'_, '_> {
+    /// Innermost binding of a source name: `(mir local, type)`.
+    fn lookup(&self, name: &str) -> Option<&(String, MirType)> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    // @sace-calls lower_binary
+    // @sace-calls lower_call
+    // @sace-calls lower_cast
+    // @sace-calls lower_unary
+    // @sace-calls lower_var
+    /// Lower `e` with an optional expected-type `hint` (drives untyped literal typing).
+    pub(super) fn lower_expr(&mut self, e: &Expr, hint: Option<&MirType>) -> Result<MirExpr, MirError> {
+        match e {
+            Expr::IntLit(n, _) => Ok(int_lit(*n, hint)),
+            Expr::FloatLit(f, raw, _) => Ok(float_lit(*f, raw, hint)),
+            Expr::BoolLit(b, _) => Ok(MirExpr::new(MirType::Bool, MirExprKind::Bool(*b))),
+            Expr::StrLit(s, _) => Ok(MirExpr::new(MirType::String, MirExprKind::Str(s.clone()))),
+            Expr::Var(name, _) => self.lower_var(name),
+            Expr::UnitWrap { expr, unit, .. } => {
+                let unit_ty = self.m.tys.units.get(unit).cloned();
+                self.lower_expr(expr, unit_ty.as_ref().or(hint))
+            }
+            Expr::Cast { expr, ty, .. } => self.lower_cast(expr, ty),
+            Expr::Unary { op, expr, .. } => self.lower_unary(*op, expr, hint),
+            Expr::Binary { op, lhs, rhs, .. } => self.lower_binary(*op, lhs, rhs, hint),
+            Expr::FieldAccess { base, field, .. } => {
+                let base = self.lower_expr(base, None)?;
+                let Some(f) = self.m.tys.record_field(&base.ty, field) else {
+                    return self.err(format!("unsupported field access `.{field}` on {:?}", base.ty));
+                };
+                let ty = f.ty.clone();
+                Ok(MirExpr::new(ty, MirExprKind::Field { base: Box::new(base), field: field.clone() }))
+            }
+            Expr::Call { callee, args, .. } => self.lower_call(callee, args),
+            Expr::Old { expr: inner, .. } => {
+                if let Some((name, ty)) = self.old_slots.get(&old_expr_key(e)) {
+                    Ok(MirExpr::new(ty.clone(), MirExprKind::Local(name.clone())))
+                } else if self.in_old_capture {
+                    self.lower_expr(inner, hint)
+                } else {
+                    self.err("`old(...)` is only valid inside `ensures` contracts")
+                }
+            }
+            Expr::MethodCall { .. } | Expr::Try { .. } => {
+                self.err("method calls and `?` are unsupported in SAL-MIR lowering")
+            }
+        }
+    }
+
+    fn lower_var(&self, name: &str) -> Result<MirExpr, MirError> {
+        if let Some((local, ty)) = self.lookup(name) {
+            return Ok(MirExpr::new(ty.clone(), MirExprKind::Local(local.clone())));
+        }
+        if let Some((choice, idx)) = self.m.variants.get(name) {
+            let tag = self.m.tys.choices.get(choice).and_then(|c| c.variants.get(*idx)).map_or(0, |v| v.tag);
+            let kind = MirExprKind::Variant { choice: choice.clone(), tag, fields: Vec::new() };
+            return Ok(MirExpr::new(MirType::Choice(choice.clone()), kind));
+        }
+        if name == "Unit" {
+            return Ok(MirExpr::new(MirType::Unit, MirExprKind::Zero));
+        }
+        self.err(format!("unknown value `{name}`"))
+    }
+
+    /// Lower an assignable / `edit` place rooted at a local.
+    pub(super) fn lower_place(&self, e: &Expr) -> Result<MirPlace, MirError> {
+        match e {
+            Expr::Var(name, _) => match self.lookup(name) {
+                Some((local, ty)) => Ok(MirPlace { local: local.clone(), fields: Vec::new(), ty: ty.clone() }),
+                None => self.err(format!("cannot use unknown `{name}` as a place")),
+            },
+            Expr::FieldAccess { base, field, .. } => {
+                let mut place = self.lower_place(base)?;
+                let Some(f) = self.m.tys.record_field(&place.ty, field) else {
+                    return self.err(format!("place has no field `.{field}`"));
+                };
+                place.ty = f.ty.clone();
+                place.fields.push(field.clone());
+                Ok(place)
+            }
+            _ => self.err("expression is not an assignable place"),
+        }
+    }
+
+    fn ctor_fields(&mut self, owner: &str, decl: &[MirField], args: &[CallArg]) -> Result<Vec<(String, MirExpr)>, MirError> {
+        let mut out = Vec::with_capacity(args.len());
+        for (idx, arg) in args.iter().enumerate() {
+            let field = match &arg.name {
+                Some(n) => decl.iter().find(|f| f.name == *n),
+                None => decl.get(idx),
+            };
+            let Some(field) = field else {
+                return self.err(format!("`{owner}` has no field #{idx} / `{:?}`", arg.name));
+            };
+            let value = self.typed(&arg.expr, &field.ty, &format!("field `{owner}.{}`", field.name))?;
+            out.push((field.name.clone(), value));
+        }
+        Ok(out)
+    }
+
+    // @sace-calls lower_builtin
+    fn lower_call(&mut self, callee: &str, args: &[CallArg]) -> Result<MirExpr, MirError> {
+        let m = self.m;
+        if let Some(rec) = m.tys.records.get(callee) {
+            let fields = self.ctor_fields(callee, &rec.fields, args)?;
+            let kind = MirExprKind::Record { name: callee.to_string(), fields };
+            return Ok(MirExpr::new(MirType::Record(callee.to_string()), kind));
+        }
+        if let Some((choice, idx)) = m.variants.get(callee) {
+            let Some(v) = m.tys.choices.get(choice).and_then(|c| c.variants.get(*idx)) else {
+                return self.err(format!("unknown variant `{callee}`"));
+            };
+            if args.len() != v.fields.len() {
+                return self.err(format!("variant `{callee}` expects {} field(s), got {}", v.fields.len(), args.len()));
+            }
+            let fields = self.ctor_fields(callee, &v.fields, args)?;
+            let kind = MirExprKind::Variant { choice: choice.clone(), tag: v.tag, fields };
+            return Ok(MirExpr::new(MirType::Choice(choice.clone()), kind));
+        }
+        let sig = m.fns.get(callee).map(|f| &f.sig).or_else(|| m.externs.get(callee).copied());
+        if let Some(sig) = sig {
+            if args.len() != sig.params.len() {
+                return self.err(format!("`{callee}` expects {} arg(s), got {}", sig.params.len(), args.len()));
+            }
+            let mut mir_args = Vec::with_capacity(args.len());
+            for (arg, param) in args.iter().zip(&sig.params) {
+                let pty = m.resolve(&param.ty);
+                let what = format!("argument `{}` of `{callee}`", param.name);
+                mir_args.push(if param.mode == ParamMode::Edit {
+                    let place = self.lower_place(&arg.expr)?;
+                    if !place.ty.same_layout(&pty) {
+                        return self.err(format!("{what}: `edit` place type mismatch"));
+                    }
+                    MirArg::Place(place)
+                } else {
+                    MirArg::Value(self.typed(&arg.expr, &pty, &what)?)
+                });
+            }
+            let kind = MirExprKind::Call { callee: callee.to_string(), args: mir_args };
+            return Ok(MirExpr::new(m.resolve(&sig.ret), kind));
+        }
+        self.lower_builtin(callee, args)
+    }
+
+    fn lower_builtin(&mut self, callee: &str, args: &[CallArg]) -> Result<MirExpr, MirError> {
+        let (Some(spec), Some(bsig)) = (lookup_builtin(callee), builtin_fn_sig(callee)) else {
+            return self.err(format!("unknown call target `{callee}`"));
+        };
+        if args.len() != spec.arity() {
+            return self.err(format!("builtin `{callee}` expects {} arg(s), got {}", spec.arity(), args.len()));
+        }
+        let mut mir_args = Vec::with_capacity(args.len());
+        for (arg, param) in args.iter().zip(&bsig.params) {
+            let v = self.lower_expr(&arg.expr, Some(&self.m.resolve(&param.ty)))?;
+            if !matches!(v.ty.scalar_repr(), Some(ScalarRepr::I8 | ScalarRepr::I16 | ScalarRepr::I32 | ScalarRepr::I64)) {
+                return self.err(format!("builtin `{callee}` expects Int/handle arguments, got {:?}", v.ty));
+            }
+            mir_args.push(v);
+        }
+        let check_error = callee.starts_with("decimal") || CHECKED_BUILTINS.contains(&callee);
+        let kind = MirExprKind::Runtime { symbol: spec.rt_symbol.to_string(), args: mir_args, check_error };
+        Ok(MirExpr::new(self.m.resolve(&bsig.ret), kind))
+    }
+
+    fn lower_unary(&mut self, op: UnaryOp, operand: &Expr, hint: Option<&MirType>) -> Result<MirExpr, MirError> {
+        if op == UnaryOp::Not {
+            let v = self.lower_expr(operand, None)?;
+            if v.ty.is_aggregate() || matches!(v.ty, MirType::Float32 | MirType::Float64) {
+                return self.err(format!("`not` expects Bool/Int, got {:?}", v.ty));
+            }
+            return Ok(MirExpr::new(MirType::Bool, MirExprKind::Unary { op, operand: Box::new(v) }));
+        }
+        if let Expr::IntLit(n, _) = operand {
+            let Some(neg) = n.checked_neg() else {
+                return self.err("negating integer literal overflows");
+            };
+            match hint {
+                Some(MirType::Decimal) => return Ok(int_lit(neg, hint)),
+                None | Some(MirType::Int(_)) => {
+                    let w = hint.and_then(MirType::int_width).unwrap_or(IntWidth::Int64);
+                    if !w.in_range(neg) {
+                        return self.err(format!("integer literal `{neg}` is out of range for `{w:?}`"));
+                    }
+                    return Ok(MirExpr::new(MirType::Int(w), MirExprKind::Int(neg)));
+                }
+                _ => {}
+            }
+        }
+        if let (Expr::FloatLit(_, raw, _), Some(MirType::Decimal)) = (operand, hint) {
+            return Ok(MirExpr::new(MirType::Decimal, MirExprKind::DecLit(format!("-{raw}"))));
+        }
+        let v = self.lower_expr(operand, hint)?;
+        match v.ty {
+            MirType::Decimal | MirType::Float32 | MirType::Float64 => {}
+            MirType::Int(w) if w.is_signed() => {}
+            ref other => return self.err(format!("cannot negate {other:?}")),
+        }
+        Ok(MirExpr::new(v.ty.clone(), MirExprKind::Unary { op, operand: Box::new(v) }))
+    }
+
+    fn lower_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, hint: Option<&MirType>) -> Result<MirExpr, MirError> {
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let l = self.lower_expr(lhs, None)?;
+            let r = self.lower_expr(rhs, None)?;
+            if l.ty.scalar_repr() != Some(ScalarRepr::I64) || r.ty.scalar_repr() != Some(ScalarRepr::I64) {
+                return self.err(format!("logical `{op}` operands must be Bool/Int"));
+            }
+            let kind = MirExprKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) };
+            return Ok(MirExpr::new(MirType::Bool, kind));
+        }
+        let arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
+        let op_hint = if arith { hint } else { None };
+        let (l, r) = if op_hint.is_none() && lhs.is_untyped_numeric() && !rhs.is_untyped_numeric() {
+            let r = self.lower_expr(rhs, None)?;
+            (self.lower_expr(lhs, Some(&r.ty))?, r)
+        } else {
+            let l = self.lower_expr(lhs, op_hint)?;
+            let r = self.lower_expr(rhs, Some(&l.ty))?;
+            (l, r)
+        };
+        if l.ty.is_aggregate() || !l.ty.same_layout(&r.ty) {
+            return self.err(format!("binary `{op}` operand type mismatch: {:?} vs {:?}", l.ty, r.ty));
+        }
+        let ty = match (&l.ty, arith) {
+            (_, false) => MirType::Bool,
+            (MirType::Decimal, true) if matches!(op, BinOp::Div | BinOp::Rem) => {
+                return self.err(format!("operator `{op}` is unsupported on Decimal"));
+            }
+            (MirType::Float32 | MirType::Float64, true) if op == BinOp::Rem => {
+                return self.err(format!("operator `{op}` is unsupported on Float"));
+            }
+            (MirType::Int(_) | MirType::Decimal | MirType::Float32 | MirType::Float64, true) => l.ty.clone(),
+            (_, true) => INT64,
+        };
+        Ok(MirExpr::new(ty, MirExprKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }))
+    }
+
+    fn lower_cast(&mut self, e: &Expr, target: &TypeExpr) -> Result<MirExpr, MirError> {
+        let dst = self.m.resolve(target);
+        let direct = match &dst {
+            MirType::Int(w) => e.integer_literal().is_some_and(|n| w.in_range(n)),
+            MirType::Float32 | MirType::Float64 => is_float_lit_expr(e),
+            MirType::Decimal => is_pure_int_expr(e) || is_float_lit_expr(e),
+            _ => false,
+        };
+        let v = self.lower_expr(e, direct.then_some(&dst))?;
+        if v.ty == dst {
+            return Ok(v);
+        }
+        if !cast_supported(&v.ty, &dst) {
+            return self.err(format!("unsupported cast from {:?} to {dst:?}", v.ty));
+        }
+        Ok(MirExpr::new(dst, MirExprKind::Cast(Box::new(v))))
+    }
+}
