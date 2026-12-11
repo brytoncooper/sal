@@ -1,7 +1,9 @@
 //! Hint-driven expression typing for `SAL-MIR` (mirrors the Cranelift literal and operand
 //! typing rules exactly so every backend agrees on widths, signedness, and literal forms).
 
+use super::branch::dead_value;
 use super::lower::FnLower;
+use super::stmt::lowered_ends;
 use super::{MirArg, MirError, MirExpr, MirExprKind, MirField, MirPlace, MirType, ScalarRepr};
 use crate::jit::checked::{is_float_lit_expr, is_pure_int_expr};
 use crate::jit::contracts::old_expr_key;
@@ -47,6 +49,8 @@ impl FnLower<'_, '_> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
+    // @sace-calls lower_branch_expr
+    // @sace-calls lower_array_lit
     // @sace-calls lower_binary
     // @sace-calls lower_call
     // @sace-calls lower_cast
@@ -75,9 +79,12 @@ impl FnLower<'_, '_> {
                 let ty = f.ty.clone();
                 Ok(MirExpr::new(ty, MirExprKind::Field { base: Box::new(base), field: field.clone() }))
             }
-            Expr::Call { callee, args, .. } => self.lower_call(callee, args),
+            Expr::Call { callee, args, .. } => self.lower_call(callee, args, hint),
             Expr::Old { expr: inner, .. } => {
-                if let Some((name, ty)) = self.old_slots.get(&old_expr_key(e)) {
+                if inner.is_untyped_numeric() {
+                    // `old(1)`: a literal is its own snapshot; type it with the use-site hint.
+                    self.lower_expr(inner, hint)
+                } else if let Some((name, ty)) = self.old_slots.get(&old_expr_key(e)) {
                     Ok(MirExpr::new(ty.clone(), MirExprKind::Local(name.clone())))
                 } else if self.in_old_capture {
                     self.lower_expr(inner, hint)
@@ -88,6 +95,8 @@ impl FnLower<'_, '_> {
             Expr::MethodCall { .. } | Expr::Try { .. } => {
                 self.err("method calls and `?` are unsupported in SAL-MIR lowering")
             }
+            Expr::If { .. } | Expr::Match { .. } => self.lower_branch_expr(e, hint),
+            Expr::ArrayLit { elements, .. } => self.lower_array_lit(elements, hint),
         }
     }
 
@@ -126,6 +135,7 @@ impl FnLower<'_, '_> {
         }
     }
 
+    // @sace-calls spill_exprs
     fn ctor_fields(&mut self, owner: &str, decl: &[MirField], args: &[CallArg]) -> Result<Vec<(String, MirExpr)>, MirError> {
         let mut out = Vec::with_capacity(args.len());
         for (idx, arg) in args.iter().enumerate() {
@@ -136,14 +146,18 @@ impl FnLower<'_, '_> {
             let Some(field) = field else {
                 return self.err(format!("`{owner}` has no field #{idx} / `{:?}`", arg.name));
             };
+            let mark = self.pre.len();
             let value = self.typed(&arg.expr, &field.ty, &format!("field `{owner}.{}`", field.name))?;
+            self.spill_exprs(mark, out.iter_mut().map(|(_, v)| v));
             out.push((field.name.clone(), value));
         }
         Ok(out)
     }
 
+    // @sace-calls lower_intrinsic
+    // @sace-calls spill_exprs
     // @sace-calls lower_builtin
-    fn lower_call(&mut self, callee: &str, args: &[CallArg]) -> Result<MirExpr, MirError> {
+    fn lower_call(&mut self, callee: &str, args: &[CallArg], hint: Option<&MirType>) -> Result<MirExpr, MirError> {
         let m = self.m;
         if let Some(rec) = m.tys.records.get(callee) {
             let fields = self.ctor_fields(callee, &rec.fields, args)?;
@@ -170,7 +184,8 @@ impl FnLower<'_, '_> {
             for (arg, param) in args.iter().zip(&sig.params) {
                 let pty = m.resolve(&param.ty);
                 let what = format!("argument `{}` of `{callee}`", param.name);
-                mir_args.push(if param.mode == ParamMode::Edit {
+                let mark = self.pre.len();
+                let arg = if param.mode == ParamMode::Edit {
                     let place = self.lower_place(&arg.expr)?;
                     if !place.ty.same_layout(&pty) {
                         return self.err(format!("{what}: `edit` place type mismatch"));
@@ -178,14 +193,24 @@ impl FnLower<'_, '_> {
                     MirArg::Place(place)
                 } else {
                     MirArg::Value(self.typed(&arg.expr, &pty, &what)?)
+                };
+                let earlier = mir_args.iter_mut().filter_map(|a| match a {
+                    MirArg::Value(v) => Some(v),
+                    MirArg::Place(_) => None,
                 });
+                self.spill_exprs(mark, earlier);
+                mir_args.push(arg);
             }
             let kind = MirExprKind::Call { callee: callee.to_string(), args: mir_args };
             return Ok(MirExpr::new(m.resolve(&sig.ret), kind));
         }
+        if let Some(v) = self.lower_intrinsic(callee, args, hint)? {
+            return Ok(v);
+        }
         self.lower_builtin(callee, args)
     }
 
+    // @sace-calls spill_exprs
     fn lower_builtin(&mut self, callee: &str, args: &[CallArg]) -> Result<MirExpr, MirError> {
         let (Some(spec), Some(bsig)) = (lookup_builtin(callee), builtin_fn_sig(callee)) else {
             return self.err(format!("unknown call target `{callee}`"));
@@ -195,7 +220,9 @@ impl FnLower<'_, '_> {
         }
         let mut mir_args = Vec::with_capacity(args.len());
         for (arg, param) in args.iter().zip(&bsig.params) {
+            let mark = self.pre.len();
             let v = self.lower_expr(&arg.expr, Some(&self.m.resolve(&param.ty)))?;
+            self.spill_exprs(mark, mir_args.iter_mut());
             if !matches!(v.ty.scalar_repr(), Some(ScalarRepr::I8 | ScalarRepr::I16 | ScalarRepr::I32 | ScalarRepr::I64)) {
                 return self.err(format!("builtin `{callee}` expects Int/handle arguments, got {:?}", v.ty));
             }
@@ -206,7 +233,11 @@ impl FnLower<'_, '_> {
         Ok(MirExpr::new(self.m.resolve(&bsig.ret), kind))
     }
 
+    // @sace-calls lower_bit_not
     fn lower_unary(&mut self, op: UnaryOp, operand: &Expr, hint: Option<&MirType>) -> Result<MirExpr, MirError> {
+        if op == UnaryOp::BitNot {
+            return self.lower_bit_not(operand, hint);
+        }
         if op == UnaryOp::Not {
             let v = self.lower_expr(operand, None)?;
             if v.ty.is_aggregate() || matches!(v.ty, MirType::Float32 | MirType::Float64) {
@@ -242,26 +273,36 @@ impl FnLower<'_, '_> {
         Ok(MirExpr::new(v.ty.clone(), MirExprKind::Unary { op, operand: Box::new(v) }))
     }
 
+    // @sace-calls lower_logical
+    // @sace-calls spill_at
+    // @sace-calls bitwise_binary
+    // @sace-calls dead_value
+    // @sace-calls lowered_ends
+    /// Binary operator; an operand whose preamble already diverged (`Never`) ends lowering
+    /// with a dead placeholder, since the operator itself is unreachable.
     fn lower_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, hint: Option<&MirType>) -> Result<MirExpr, MirError> {
         if matches!(op, BinOp::And | BinOp::Or) {
-            let l = self.lower_expr(lhs, None)?;
-            let r = self.lower_expr(rhs, None)?;
-            if l.ty.scalar_repr() != Some(ScalarRepr::I64) || r.ty.scalar_repr() != Some(ScalarRepr::I64) {
-                return self.err(format!("logical `{op}` operands must be Bool/Int"));
-            }
-            let kind = MirExprKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) };
-            return Ok(MirExpr::new(MirType::Bool, kind));
+            return self.lower_logical(op, lhs, rhs);
         }
         let arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
-        let op_hint = if arith { hint } else { None };
-        let (l, r) = if op_hint.is_none() && lhs.is_untyped_numeric() && !rhs.is_untyped_numeric() {
-            let r = self.lower_expr(rhs, None)?;
-            (self.lower_expr(lhs, Some(&r.ty))?, r)
-        } else {
-            let l = self.lower_expr(lhs, op_hint)?;
-            let r = self.lower_expr(rhs, Some(&l.ty))?;
-            (l, r)
-        };
+        let op_hint = if arith { hint } else if op.is_bitwise() { hint.filter(|t| matches!(t, MirType::Int(_))) } else { None };
+        let dead = if arith || op.is_bitwise() { hint } else { Some(&MirType::Bool) };
+        let swap = op_hint.is_none() && lhs.is_untyped_numeric() && !rhs.is_untyped_numeric();
+        let (first, second) = if swap { (rhs, lhs) } else { (lhs, rhs) };
+        let x = self.lower_expr(first, op_hint)?;
+        if lowered_ends(&self.pre) {
+            return Ok(dead_value(dead));
+        }
+        let mark = self.pre.len();
+        let y = self.lower_expr(second, Some(&x.ty))?;
+        if lowered_ends(&self.pre) {
+            return Ok(dead_value(dead));
+        }
+        let x = self.spill_at(mark, x);
+        let (l, r) = if swap { (y, x) } else { (x, y) };
+        if op.is_bitwise() {
+            return self.bitwise_binary(op, l, r);
+        }
         if l.ty.is_aggregate() || !l.ty.same_layout(&r.ty) {
             return self.err(format!("binary `{op}` operand type mismatch: {:?} vs {:?}", l.ty, r.ty));
         }

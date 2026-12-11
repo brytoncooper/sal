@@ -100,7 +100,7 @@ fn item_type_dependencies(item: &Item) -> BTreeSet<&str> {
                     .for_each(|f| collect_type_deps(&f.ty, &mut deps));
             }
         }
-        Item::Fn(_) | Item::ExternFn(_) | Item::Interface(_) => {}
+        Item::Fn(_) | Item::ExternFn(_) | Item::Interface(_) | Item::Test(_) => {}
     }
     deps
 }
@@ -132,6 +132,17 @@ fn collect_expr_calls<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
             collect_expr_calls(receiver, out);
             args.iter().for_each(|a| collect_expr_calls(&a.expr, out));
         }
+        // @sace-calls collect_stmt_calls
+        Expr::If { cond, then_body, else_body, .. } => {
+            collect_expr_calls(cond, out);
+            collect_stmt_calls(then_body, out);
+            collect_stmt_calls(else_body, out);
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_expr_calls(scrutinee, out);
+            arms.iter().for_each(|arm| collect_stmt_calls(&arm.body, out));
+        }
+        Expr::ArrayLit { elements, .. } => elements.iter().for_each(|e| collect_expr_calls(e, out)),
     }
 }
 
@@ -158,6 +169,12 @@ fn collect_stmt_calls<'a>(stmts: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
                 collect_expr_calls(cond, out);
                 collect_stmt_calls(body, out);
             }
+            Stmt::ForRange { start, end, body, .. } => {
+                collect_expr_calls(start, out);
+                collect_expr_calls(end, out);
+                collect_stmt_calls(body, out);
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Match {
                 scrutinee, arms, ..
             } => {

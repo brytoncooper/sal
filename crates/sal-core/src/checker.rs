@@ -5,9 +5,17 @@ mod exprs;
 mod match_stmt;
 mod stmts;
 mod table;
+mod alias;
+mod arrays;
+mod binary;
+mod bitwise;
+mod branch_expr;
+mod loops;
+mod resolve;
 pub mod targets;
 
 pub use builtins::builtin_fn_sig;
+pub use resolve::{NameIndex, resolve_module};
 pub use table::SymbolTable;
 
 use crate::ast::{ContractClause, EffectSet, FnDecl, FnSig, Item, Module, ParamMode, Span, TypeExpr};
@@ -49,8 +57,10 @@ pub fn check_module(module: &Module) -> Result<(), CheckError> {
 }
 
 /// Check a single symbol strictly locally against the declared contracts in `table`.
+// @sace-calls resolve_item
 pub fn check_symbol_against(item: &Item, table: &SymbolTable) -> Result<(), CheckError> {
-    let mut diags = Vec::new();
+    let (resolved, mut diags) = resolve::resolve_item(item, &table.index);
+    let item: &Item = &resolved;
     match item {
         Item::Unit(u) => {
             if !table.is_valid_type(&u.base) {
@@ -146,6 +156,9 @@ pub fn check_symbol_against(item: &Item, table: &SymbolTable) -> Result<(), Chec
         Item::ExternFn(sig) => {
             check_sig(&sig.name, sig, table, &mut diags);
         }
+        // A test is checked as a parameterless function returning `Unit`.
+        // @sace-calls as_fn
+        Item::Test(t) => check_fn(&t.as_fn(), table, &mut diags),
     }
 
     if diags.is_empty() {
@@ -221,6 +234,10 @@ pub(super) struct FnChecker<'a> {
     pub(super) in_ensures: bool,
     pub(super) in_contract: bool,
     pub(super) depth: usize,
+    /// Each enclosing loop; `must` bindings at or above its watermark are loop-local.
+    pub(super) loop_stack: Vec<loops::LoopFrame>,
+    /// Set when the last checked expression diverged on every path (type `Never`).
+    pub(super) diverged_expr: bool,
 }
 
 impl<'a> FnChecker<'a> {
@@ -258,6 +275,8 @@ fn check_fn(f: &FnDecl, table: &SymbolTable, diags: &mut Vec<Diagnostic>) {
         in_ensures: false,
         in_contract: false,
         depth: 0,
+        loop_stack: Vec::new(),
+        diverged_expr: false,
     };
 
     // Check contracts (`requires` / `ensures`) on an immutable snapshot of locals

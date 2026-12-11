@@ -24,6 +24,10 @@ macro_rules! integer_types {
                 Value::Float32(_) => "Float32",
                 Value::Float64(_) => "Float",
                 Value::Decimal(..) => "Decimal",
+                Value::List(items) => {
+                    let elem = Box::new(type_of(items.first()?)?);
+                    return Some(TypeExpr::Array { elem, size: items.len() });
+                }
                 _ => return None,
             }))
         }
@@ -180,6 +184,57 @@ pub(super) fn numeric(op: BinOp, left: &Value, right: &Value) -> Eval {
         _ => Err(runtime(format!("invalid operands for {op}"))),
     }
 }
+
+/// Shift or rotate count, trapping on negative counts or counts `>= bits`.
+fn bit_count(count: &Value, bits: u32) -> Eval<u32> {
+    let n = count.integer().ok_or_else(|| runtime("bit count must be an integer"))?;
+    u32::try_from(n)
+        .ok()
+        .filter(|n| *n < bits)
+        .ok_or(SalFault::Overflow)
+}
+
+// @sace-calls bit_count
+macro_rules! bitwise_types {
+    ($($kind:ident($inner:ty)),+ $(,)?) => {
+        /// Exact bitwise semantics: `>>` is arithmetic on signed and logical on unsigned types.
+        pub(super) fn bitwise(op: BinOp, left: &Value, right: &Value) -> Eval {
+            match left {
+                $(Value::$kind(a) => {
+                    let a = *a;
+                    let out = match (op, right) {
+                        (BinOp::Shl, count) => a.checked_shl(bit_count(count, <$inner>::BITS)?),
+                        (BinOp::Shr, count) => a.checked_shr(bit_count(count, <$inner>::BITS)?),
+                        (BinOp::BitAnd, Value::$kind(b)) => Some(a & *b),
+                        (BinOp::BitOr, Value::$kind(b)) => Some(a | *b),
+                        (BinOp::BitXor, Value::$kind(b)) => Some(a ^ *b),
+                        _ => return Err(runtime(format!("invalid operands for {op}"))),
+                    };
+                    out.map(Value::$kind).ok_or(SalFault::Overflow)
+                })+
+                _ => Err(runtime(format!("bitwise {op} requires integer operands"))),
+            }
+        }
+        pub(super) fn bit_not(value: Value) -> Eval {
+            match value {
+                $(Value::$kind(a) => Ok(Value::$kind(!a)),)+
+                _ => Err(runtime("`~` requires an integer operand")),
+            }
+        }
+        /// `rotateLeft` / `rotateRight`, trapping on counts outside `0..bits`.
+        pub(super) fn rotate(left_rotate: bool, value: &Value, count: &Value) -> Eval {
+            match value {
+                $(Value::$kind(a) => {
+                    let n = bit_count(count, <$inner>::BITS)?;
+                    Ok(Value::$kind(if left_rotate { a.rotate_left(n) } else { a.rotate_right(n) }))
+                })+
+                _ => Err(runtime("rotate requires an integer value")),
+            }
+        }
+    };
+}
+
+bitwise_types!(Int(i64), Int8(i8), Int16(i16), Int32(i32), UInt8(u8), UInt16(u16), UInt32(u32), UInt64(u64));
 
 // Rust truncates finite float-to-integer casts toward zero. Checking the
 // truncated value against the integer width also accepts inputs in (-1, 0)

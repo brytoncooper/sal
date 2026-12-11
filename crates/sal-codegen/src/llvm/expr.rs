@@ -2,7 +2,7 @@
 //! user / extern calls (with `sret`), and `sal_rt_*` runtime builtins.
 
 use super::func::FnEmitter;
-use super::{LlvmError, by_pointer, global, llvm_ty, ret_llvm, ret_sig_llvm, scalar_param_llvm};
+use super::{LlvmError, by_pointer, callable_symbol, global, llvm_ty, ret_llvm, ret_sig_llvm, scalar_param_llvm};
 use crate::mir::{MirArg, MirExpr, MirExprKind, MirPlace, MirType, ScalarRepr, TRAP_OVERFLOW};
 
 /// Integer constant text for `n` in the storage width of `ty` (two's-complement wrapped).
@@ -29,6 +29,8 @@ pub(super) fn zero_const(ty: &MirType) -> &'static str {
 }
 
 impl FnEmitter<'_> {
+    // @sace-calls rotate
+    // @sace-calls array_get_addr
     // @sace-calls bytes_literal
     /// Emit a scalar expression and return its SSA operand.
     pub fn scalar(&mut self, e: &MirExpr) -> Result<String, LlvmError> {
@@ -60,6 +62,11 @@ impl FnEmitter<'_> {
                 Ok(self.load(&e.ty, &addr))
             }
             MirExprKind::Unary { op, operand } => self.unary(*op, operand),
+            MirExprKind::Rotate { left, value, count } => self.rotate(*left, value, count),
+            MirExprKind::ArrayGet { array, index } => {
+                let addr = self.array_get_addr(array, index)?;
+                Ok(self.load(&e.ty, &addr))
+            }
             MirExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs),
             MirExprKind::Cast(inner) => {
                 let v = self.scalar(inner)?;
@@ -78,7 +85,7 @@ impl FnEmitter<'_> {
                 }
                 Ok(self.narrow_i64(&raw, &e.ty))
             }
-            MirExprKind::Record { .. } | MirExprKind::Variant { .. } => {
+            MirExprKind::Record { .. } | MirExprKind::Variant { .. } | MirExprKind::ArrayLit(_) => {
                 self.err("aggregate constructor used as a scalar")
             }
         }
@@ -162,6 +169,7 @@ impl FnEmitter<'_> {
         Ok(self.gep(&ptr, offset))
     }
 
+    // @sace-calls array_get_addr
     /// Address of an aggregate value (an existing place when possible, else a fresh temporary).
     pub fn agg_ptr(&mut self, e: &MirExpr) -> Result<String, LlvmError> {
         match &e.kind {
@@ -170,6 +178,7 @@ impl FnEmitter<'_> {
                 None => self.err(format!("unknown local `{name}`")),
             },
             MirExprKind::Field { base, field } => self.field_addr(base, field),
+            MirExprKind::ArrayGet { array, index } => self.array_get_addr(array, index),
             _ => {
                 let tmp = self.alloca(&e.ty);
                 self.agg_into(e, &tmp)?;
@@ -178,6 +187,8 @@ impl FnEmitter<'_> {
         }
     }
 
+    // @sace-calls array_lit_into
+    // @sace-calls zero_into
     /// Materialize aggregate expression `e` into the memory at `dst`.
     pub fn agg_into(&mut self, e: &MirExpr, dst: &str) -> Result<(), LlvmError> {
         let mir = self.mir;
@@ -205,7 +216,12 @@ impl FnEmitter<'_> {
                 Ok(())
             }
             MirExprKind::Call { callee, args } => self.call(callee, args, Some(dst)).map(drop),
-            MirExprKind::Local(_) | MirExprKind::Field { .. } => {
+            MirExprKind::ArrayLit(elems) => self.array_lit_into(elems, &e.ty, dst),
+            MirExprKind::Zero => {
+                self.zero_into(dst, mir.size_of(&e.ty));
+                Ok(())
+            }
+            MirExprKind::Local(_) | MirExprKind::Field { .. } | MirExprKind::ArrayGet { .. } => {
                 let src = self.agg_ptr(e)?;
                 self.memcpy(dst, &src, mir.size_of(&e.ty));
                 Ok(())
@@ -214,6 +230,7 @@ impl FnEmitter<'_> {
         }
     }
 
+    // @sace-calls callable_symbol
     /// Call a SAL function or extern; aggregate results are written to `sret` (or a temporary).
     pub fn call(&mut self, callee: &str, args: &[MirArg], sret: Option<&str>) -> Result<String, LlvmError> {
         let mir = self.mir;
@@ -243,7 +260,7 @@ impl FnEmitter<'_> {
         }
         let rty = ret_llvm(ret, is_extern);
         let rsig = ret_sig_llvm(ret, is_extern);
-        let call = format!("call {rsig} {}({})", global(callee), vals.join(", "));
+        let call = format!("call {rsig} {}({})", global(&callable_symbol(callee, is_extern)), vals.join(", "));
         let result = if rty == "void" {
             self.emit(&call);
             "0".to_string()

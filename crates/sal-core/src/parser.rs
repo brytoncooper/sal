@@ -3,7 +3,7 @@ mod items;
 mod pretty;
 mod stmts;
 
-use crate::ast::{Expr, FnSig, Item, Module, ParamMode, Span};
+use crate::ast::{Expr, FnSig, Item, Module, ParamMode, Span, Visibility};
 use crate::lexer::{Token, TokenKind, tokenize};
 use thiserror::Error;
 
@@ -182,6 +182,24 @@ impl Parser {
         }
     }
 
+    /// Consume the `>` closing a generic type, splitting a lexed `>>` into two closers.
+    pub fn consume_type_close(&mut self) -> Result<(), ParseError> {
+        match self.peek_kind() {
+            TokenKind::Gt => {
+                self.advance();
+                Ok(())
+            }
+            TokenKind::Shr => {
+                if let Some(tok) = self.tokens.get_mut(self.pos) {
+                    tok.kind = TokenKind::Gt;
+                    tok.span.col += 1;
+                }
+                Ok(())
+            }
+            other => self.err(format!("expected `>`, found `{other:?}`")),
+        }
+    }
+
     pub fn expect_ident(&mut self, label: &str) -> Result<(String, Span), ParseError> {
         match self.peek_kind().clone() {
             TokenKind::Ident(s) => {
@@ -210,13 +228,68 @@ impl Parser {
         }
     }
 
+    // @sace-calls parse_items
     fn parse_module(&mut self) -> Result<Module, ParseError> {
         let mut items = Vec::new();
+        self.parse_items(&[], &mut items)?;
+        Ok(Module { items })
+    }
+
+    /// True when the next token is the identifier `word`. `namespace`, `public`,
+    /// `private` and `test` are contextual: they stay usable as ordinary names.
+    pub fn at_word(&self, word: &str) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(s) if s == word)
+    }
+
+    /// Items up to `Eof` (top level) or the `end` of a `namespace a.b ... end` block.
+    /// Blocks nest; every item inside receives the full namespace path.
+    // @sace-calls at_word
+    fn parse_items(&mut self, namespace: &[String], items: &mut Vec<Item>) -> Result<(), ParseError> {
         self.skip_newlines();
-        while *self.peek_kind() != TokenKind::Eof {
-            items.push(self.parse_decl()?);
+        loop {
+            let block_end = matches!(self.peek_kind(), TokenKind::End) && !namespace.is_empty();
+            if block_end || matches!(self.peek_kind(), TokenKind::Eof) {
+                break;
+            }
+            if self.at_word("namespace") {
+                self.advance();
+                let mut path = namespace.to_vec();
+                loop {
+                    path.push(self.expect_ident("namespace name")?.0);
+                    if !matches!(self.peek_kind(), TokenKind::Dot) {
+                        break;
+                    }
+                    self.advance();
+                }
+                self.enter_depth()?;
+                self.parse_items(&path, items)?;
+                self.exit_depth();
+                self.consume(&TokenKind::End, "`end` to close the `namespace` block")?;
+            } else {
+                let visibility = if self.at_word("private") {
+                    Visibility::Private
+                } else {
+                    Visibility::Public
+                };
+                if self.at_word("public") || self.at_word("private") {
+                    self.advance();
+                }
+                let mut item = self.parse_decl()?;
+                item.set_scope(namespace, visibility);
+                items.push(item);
+            }
             self.skip_newlines();
         }
-        Ok(Module { items })
+        Ok(())
+    }
+
+    /// Extends `name` with `::segment` parts of a qualified path (`bank::core::Account`).
+    pub fn qualified_tail(&mut self, mut name: String) -> Result<String, ParseError> {
+        while matches!(self.peek_kind(), TokenKind::ColonColon) {
+            self.advance();
+            name.push_str("::");
+            name.push_str(&self.expect_ident("name after `::`")?.0);
+        }
+        Ok(name)
     }
 }

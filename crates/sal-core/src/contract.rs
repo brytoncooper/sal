@@ -1,4 +1,4 @@
-use crate::ast::{ContractClause, Expr, Item, Module, Stmt, TypeExpr};
+use crate::ast::{ContractClause, Expr, Item, MatchArm, Module, Pattern, Stmt, TypeExpr, Visibility};
 use crate::checker::targets::{CapabilityTier, TargetCompat, TargetId, analyze_module_targets};
 use crate::parser::{format_expr, format_fn_sig};
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,12 @@ pub fn extract_contract(item: &Item) -> SymbolContract {
             s
         }
         Item::ExternFn(sig) => format!("extern {}", format_fn_sig(sig)),
+        Item::Test(t) => format!("test {:?} effects {}", t.name, t.effects),
+    };
+    // Top-level public items keep their historical surface (and hash).
+    let surface = match (item.visibility(), item.namespace_path()) {
+        (Visibility::Public, []) => surface,
+        (visibility, path) => format!("{visibility} namespace {} {surface}", path.join(".")),
     };
     let digest = Sha256::digest(format!("sal\0{surface}").as_bytes());
     let mut hash = String::with_capacity(64);
@@ -182,6 +188,7 @@ pub fn extract_refs(item: &Item) -> BTreeSet<SymbolRef> {
             }
             collect_type_refs(&sig.ret, &mut refs);
         }
+        Item::Test(t) => t.body.iter().for_each(|s| collect_stmt_refs(s, &mut refs)),
     }
     refs.retain(|r| r.name != item.name());
     refs
@@ -277,14 +284,21 @@ fn collect_stmt_refs(stmt: &Stmt, out: &mut BTreeSet<SymbolRef>) {
                 collect_stmt_refs(s, out);
             }
         }
+        Stmt::ForRange { start, end, body, .. } => {
+            collect_expr_refs(start, out);
+            collect_expr_refs(end, out);
+            for s in body {
+                collect_stmt_refs(s, out);
+            }
+        }
+        Stmt::Break(_) | Stmt::Continue(_) => {}
         Stmt::Match {
             scrutinee, arms, ..
         } => {
             collect_expr_refs(scrutinee, out);
+            // @sace-calls collect_arm_refs
             for arm in arms {
-                for s in &arm.body {
-                    collect_stmt_refs(s, out);
-                }
+                collect_arm_refs(arm, out);
             }
         }
         Stmt::Return { value, .. } => {
@@ -296,13 +310,38 @@ fn collect_stmt_refs(stmt: &Stmt, out: &mut BTreeSet<SymbolRef>) {
     }
 }
 
+/// A choice-variant reference (`ns::Red`, `Red`, `case Green(s)`), so tools that index
+/// variants pull the owning choice in. Locals are lowercase by convention and `None`,
+/// `Some`, `Ok`, `Err` and `Unit` are built in; a pattern always names a variant.
+fn variant_ref(name: &str, in_pattern: bool, out: &mut BTreeSet<SymbolRef>) {
+    let capitalised = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    let builtin = matches!(name, "None" | "Some" | "Ok" | "Err" | "Unit");
+    if !builtin && (in_pattern || capitalised || name.contains("::")) {
+        out.insert(SymbolRef {
+            name: name.to_string(),
+            kind: SymbolRefKind::TypeRef,
+        });
+    }
+}
+
+// @sace-calls variant_ref
+fn collect_arm_refs(arm: &MatchArm, out: &mut BTreeSet<SymbolRef>) {
+    if let Pattern::Variant { name, .. } = &arm.pattern {
+        variant_ref(name, true, out);
+    }
+    for s in &arm.body {
+        collect_stmt_refs(s, out);
+    }
+}
+
 fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<SymbolRef>) {
     match expr {
         Expr::IntLit(_, _)
         | Expr::FloatLit(_, _, _)
         | Expr::BoolLit(_, _)
         | Expr::StrLit(_, _) => {}
-        Expr::Var(_, _) => {}
+        // @sace-calls variant_ref
+        Expr::Var(name, _) => variant_ref(name, false, out),
         Expr::UnitWrap { expr, unit, .. } => {
             collect_expr_refs(expr, out);
             out.insert(SymbolRef {
@@ -323,9 +362,11 @@ fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<SymbolRef>) {
         }
         Expr::FieldAccess { base, .. } => collect_expr_refs(base, out),
         Expr::Call { callee, args, .. } => {
+            // `ns::Record(...)` constructs a type; classify by the last path segment.
             let kind = if callee
-                .chars()
+                .rsplit("::")
                 .next()
+                .and_then(|name| name.chars().next())
                 .is_some_and(|c| c.is_ascii_uppercase())
             {
                 SymbolRefKind::TypeRef
@@ -346,5 +387,16 @@ fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<SymbolRef>) {
                 collect_expr_refs(&a.expr, out);
             }
         }
+        Expr::If { cond, then_body, else_body, .. } => {
+            collect_expr_refs(cond, out);
+            then_body.iter().chain(else_body).for_each(|s| collect_stmt_refs(s, out));
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_expr_refs(scrutinee, out);
+            for arm in arms {
+                collect_arm_refs(arm, out);
+            }
+        }
+        Expr::ArrayLit { elements, .. } => elements.iter().for_each(|e| collect_expr_refs(e, out)),
     }
 }

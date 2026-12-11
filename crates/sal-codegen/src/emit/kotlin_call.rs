@@ -7,12 +7,10 @@ use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
 
+/// An owned (deep-copied unless fresh) value of `expr` for a value copy of type `ty`.
+// @sace-calls kt_owned
 pub fn kt_copy_if_record(expr: &Expr, ty: &TypeExpr, rendered: String, ctx: &EmitContext) -> String {
-    if ctx.is_record_type(ty) && matches!(expr, Expr::Var(_, _) | Expr::FieldAccess { .. }) {
-        format!("({rendered}).deepCopy()")
-    } else {
-        rendered
-    }
+    super::kotlin_agg::kt_owned(expr, ty, rendered, ctx)
 }
 
 pub fn emit_kt_int_cast(inner: &str, sw: IntWidth, dw: IntWidth) -> String {
@@ -150,20 +148,20 @@ pub fn emit_kt_ctor(
 pub fn emit_kt_builtin(
     callee: &str,
     args: &[CallArg],
+    expected: Option<&TypeExpr>,
     ctx: &EmitContext,
     locals: &BTreeMap<String, TypeExpr>,
 ) -> Result<Option<String>, EmitError> {
     let dec = TypeExpr::named("Decimal");
     let i64_ty = TypeExpr::named("Int");
+    // @sace-calls emit_kt_p111_call
+    if let Some(res) = super::kotlin_p111::emit_kt_p111_call(callee, args, expected, ctx, locals) {
+        return res.map(Some);
+    }
     let rendered = match (callee, args) {
         ("arrayLength", [a]) => {
             format!("({}).size.toLong()", emit_kt_expr(&a.expr, None, ctx, locals)?)
         }
-        ("arrayGet", [a, i]) => format!(
-            "({})[salCheckSigned(({}), 0L, Int.MAX_VALUE.toLong()).toInt()]",
-            emit_kt_expr(&a.expr, None, ctx, locals)?,
-            emit_kt_expr(&i.expr, Some(&i64_ty), ctx, locals)?
-        ),
         ("decimalFromInt", [v]) => format!(
             "salCheckDec(BigDecimal.valueOf({}))",
             emit_kt_expr(&v.expr, Some(&i64_ty), ctx, locals)?
@@ -234,6 +232,7 @@ pub fn emit_kt_builtin(
 pub fn emit_kt_call(
     callee: &str,
     args: &[CallArg],
+    expected: Option<&TypeExpr>,
     ctx: &EmitContext,
     locals: &BTreeMap<String, TypeExpr>,
 ) -> Result<String, EmitError> {
@@ -263,7 +262,7 @@ pub fn emit_kt_call(
         }
         return Ok(format!("{}({})", kt_ident(callee), rendered.join(", ")));
     }
-    if let Some(b) = emit_kt_builtin(callee, args, ctx, locals)? {
+    if let Some(b) = emit_kt_builtin(callee, args, expected, ctx, locals)? {
         return Ok(b);
     }
     Err(unsupported(TARGET, format!("call to `{callee}`")))

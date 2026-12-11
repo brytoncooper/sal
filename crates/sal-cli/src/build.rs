@@ -33,7 +33,7 @@ const BUILD_USAGE: &str =
     "usage: sal build [--target native|wasm] [--release] [--size] [--entry <fn>]... <file.sal> -o <out_path>";
 
 /// Parse `--entry <fn>` / `--entry=<fn>` at `args[idx]`; returns how many arguments were consumed.
-fn parse_entry_flag(args: &[String], idx: usize, entries: &mut Vec<String>) -> Result<usize, ExitCode> {
+pub(crate) fn parse_entry_flag(args: &[String], idx: usize, entries: &mut Vec<String>) -> Result<usize, ExitCode> {
     let arg = args[idx].as_str();
     if arg == "--entry" {
         let Some(val) = args.get(idx + 1) else {

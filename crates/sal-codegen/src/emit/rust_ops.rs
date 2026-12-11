@@ -7,7 +7,12 @@ use super::super::{
 use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr};
 use sal_core::numeric::IntWidth;
 
+/// Rust spelling of a SAL identifier: keywords get a `sal_` prefix, and the `__sal_` prefix of
+/// emitter temporaries is reserved (`__sal_x` becomes `__sal_u__sal_x`, which no temporary uses).
 pub fn rs_ident(name: &str) -> String {
+    if name.starts_with("__sal_") {
+        return format!("__sal_u{name}");
+    }
     match name {
         "Self" => "SalSelf".to_string(),
         "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
@@ -123,6 +128,7 @@ fn emit_rs_ctor_fields(
 pub fn emit_rs_call(
     callee: &str,
     args: &[CallArg],
+    expected: Option<&TypeExpr>,
     ctx: &EmitContext,
     st: &RsFnState<'_>,
     uses: &mut RsUses,
@@ -137,16 +143,9 @@ pub fn emit_rs_call(
         }
         return Err(unsupported(TARGET, "arrayLength on non-Array"));
     }
-    if callee == "arrayGet" && args.len() == 2 {
-        let arr_ty = ctx
-            .infer_expr_type(&args[0].expr, &st.locals)
-            .ok_or_else(|| unsupported(TARGET, "arrayGet on unknown type"))?;
-        if matches!(ctx.resolve_base(&arr_ty), TypeExpr::Array { .. }) {
-            let arr = emit_rs_place(&args[0].expr, ctx, st, uses)?;
-            let idx = emit_rs_expr(&args[1].expr, Some(&TypeExpr::named("Int")), ctx, st, uses)?;
-            return Ok(format!("{arr}[({idx}) as usize]"));
-        }
-        return Err(unsupported(TARGET, "arrayGet on non-Array"));
+    // @sace-calls emit_rs_p111_call
+    if let Some(res) = super::rust_p111::emit_rs_p111_call(callee, args, expected, ctx, st, uses) {
+        return res;
     }
     if let Some(res) = emit_rs_dec_builtin(callee, args, ctx, st, uses) {
         return res;

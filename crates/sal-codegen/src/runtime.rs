@@ -3,13 +3,15 @@
 mod collections;
 mod cow;
 mod decimal;
+mod ordered;
+mod own;
 mod pool;
 
 pub use collections::{
     sal_rt_list_clone, sal_rt_list_drop, sal_rt_list_get, sal_rt_list_len, sal_rt_list_new,
     sal_rt_list_push, sal_rt_list_rc, sal_rt_list_set, sal_rt_live_allocations, sal_rt_map_clone,
-    sal_rt_map_drop, sal_rt_map_get, sal_rt_map_has, sal_rt_map_len, sal_rt_map_new,
-    sal_rt_map_rc, sal_rt_map_set,
+    sal_rt_map_drop, sal_rt_map_get, sal_rt_map_has, sal_rt_map_key_at, sal_rt_map_len,
+    sal_rt_map_new, sal_rt_map_rc, sal_rt_map_remove, sal_rt_map_set, sal_rt_map_val_at,
 };
 pub use decimal::{
     live_decimal_bytes_allocations, sal_rt_bytes_drop, sal_rt_bytes_get, sal_rt_bytes_len,
@@ -21,6 +23,16 @@ pub use decimal::{
     sal_rt_dec_to_int, sal_rt_dec_to_u64, sal_rt_has_arith_error, sal_rt_set_arith_error,
     sal_rt_take_arith_error,
 };
+pub use ordered::{
+    sal_rt_queue_clone, sal_rt_queue_drop, sal_rt_queue_len, sal_rt_queue_new, sal_rt_queue_peek,
+    sal_rt_queue_pop, sal_rt_queue_push, sal_rt_queue_rc, sal_rt_set_clone, sal_rt_set_contains,
+    sal_rt_set_drop, sal_rt_set_get_at, sal_rt_set_insert, sal_rt_set_len, sal_rt_set_new,
+    sal_rt_set_rc, sal_rt_set_remove,
+};
+pub use own::{
+    sal_rt_hash_init, sal_rt_hash_mix, sal_rt_own_clone, sal_rt_own_drop, sal_rt_own_get_word,
+    sal_rt_own_mark_child, sal_rt_own_new, sal_rt_own_set_word, sal_rt_own_take_child,
+};
 pub use pool::{
     sal_rt_pool_alloc, sal_rt_pool_capacity, sal_rt_pool_drop, sal_rt_pool_free, sal_rt_pool_get,
     sal_rt_pool_is_live, sal_rt_pool_len, sal_rt_pool_new, sal_rt_pool_new_bounded,
@@ -28,9 +40,11 @@ pub use pool::{
 };
 
 use cow::{CowTable, cow_clear, cow_new};
+use ordered::{OrderedMap, OrderedSet};
+use own::OwnBox;
 use pool::GenPool;
 use sal_core::numeric::Decimal128;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
@@ -39,7 +53,10 @@ pub(crate) struct RuntimeState {
     pub(crate) strings: BTreeMap<i64, Vec<u8>>,
     pub(crate) lists: CowTable<Vec<i64>>,
     pub(crate) pools: BTreeMap<i64, GenPool>,
-    pub(crate) maps: CowTable<BTreeMap<i64, i64>>,
+    pub(crate) maps: CowTable<OrderedMap>,
+    pub(crate) sets: CowTable<OrderedSet>,
+    pub(crate) queues: CowTable<VecDeque<i64>>,
+    pub(crate) owns: BTreeMap<i64, OwnBox>,
     pub(crate) decimals: BTreeMap<i64, Decimal128>,
     pub(crate) bytes: BTreeMap<i64, Vec<u8>>,
 }
@@ -51,6 +68,9 @@ static RUNTIME: LazyLock<Mutex<RuntimeState>> = LazyLock::new(|| {
         lists: cow_new(),
         pools: BTreeMap::new(),
         maps: cow_new(),
+        sets: cow_new(),
+        queues: cow_new(),
+        owns: BTreeMap::new(),
         decimals: BTreeMap::new(),
         bytes: BTreeMap::new(),
     })
@@ -86,6 +106,9 @@ pub fn reset_runtime_state() {
         cow_clear(&mut st.lists);
         st.pools.clear();
         cow_clear(&mut st.maps);
+        cow_clear(&mut st.sets);
+        cow_clear(&mut st.queues);
+        st.owns.clear();
         st.decimals.clear();
         st.bytes.clear();
     });
@@ -257,6 +280,35 @@ pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("sal_rt_map_get", sal_rt_map_get as *const u8),
         ("sal_rt_map_has", sal_rt_map_has as *const u8),
         ("sal_rt_map_len", sal_rt_map_len as *const u8),
+        ("sal_rt_map_remove", sal_rt_map_remove as *const u8),
+        ("sal_rt_map_key_at", sal_rt_map_key_at as *const u8),
+        ("sal_rt_map_val_at", sal_rt_map_val_at as *const u8),
+        ("sal_rt_set_new", sal_rt_set_new as *const u8),
+        ("sal_rt_set_clone", sal_rt_set_clone as *const u8),
+        ("sal_rt_set_drop", sal_rt_set_drop as *const u8),
+        ("sal_rt_set_rc", sal_rt_set_rc as *const u8),
+        ("sal_rt_set_insert", sal_rt_set_insert as *const u8),
+        ("sal_rt_set_contains", sal_rt_set_contains as *const u8),
+        ("sal_rt_set_remove", sal_rt_set_remove as *const u8),
+        ("sal_rt_set_len", sal_rt_set_len as *const u8),
+        ("sal_rt_set_get_at", sal_rt_set_get_at as *const u8),
+        ("sal_rt_queue_new", sal_rt_queue_new as *const u8),
+        ("sal_rt_queue_clone", sal_rt_queue_clone as *const u8),
+        ("sal_rt_queue_drop", sal_rt_queue_drop as *const u8),
+        ("sal_rt_queue_rc", sal_rt_queue_rc as *const u8),
+        ("sal_rt_queue_push", sal_rt_queue_push as *const u8),
+        ("sal_rt_queue_pop", sal_rt_queue_pop as *const u8),
+        ("sal_rt_queue_peek", sal_rt_queue_peek as *const u8),
+        ("sal_rt_queue_len", sal_rt_queue_len as *const u8),
+        ("sal_rt_own_new", sal_rt_own_new as *const u8),
+        ("sal_rt_own_mark_child", sal_rt_own_mark_child as *const u8),
+        ("sal_rt_own_get_word", sal_rt_own_get_word as *const u8),
+        ("sal_rt_own_set_word", sal_rt_own_set_word as *const u8),
+        ("sal_rt_own_take_child", sal_rt_own_take_child as *const u8),
+        ("sal_rt_own_clone", sal_rt_own_clone as *const u8),
+        ("sal_rt_own_drop", sal_rt_own_drop as *const u8),
+        ("sal_rt_hash_init", sal_rt_hash_init as *const u8),
+        ("sal_rt_hash_mix", sal_rt_hash_mix as *const u8),
         ("sal_rt_live_allocations", sal_rt_live_allocations as *const u8),
         ("sal_rt_io_print_i64", sal_rt_io_print_i64 as *const u8),
         ("sal_rt_io_print_str", sal_rt_io_print_str as *const u8),

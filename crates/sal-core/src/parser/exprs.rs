@@ -2,16 +2,20 @@ use super::{ParseError, Parser};
 use crate::ast::{BinOp, CallArg, Expr, Span, UnaryOp};
 use crate::lexer::TokenKind;
 
-pub(super) const UNARY_PRECEDENCE: u8 = 6;
-pub(super) const POSTFIX_PRECEDENCE: u8 = 7;
+pub(super) const UNARY_PRECEDENCE: u8 = 10;
+pub(super) const POSTFIX_PRECEDENCE: u8 = 11;
 
 pub(super) fn binary_precedence(op: BinOp) -> u8 {
     match op {
         BinOp::Or => 1,
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
-        BinOp::Add | BinOp::Sub => 4,
-        BinOp::Mul | BinOp::Div | BinOp::Rem => 5,
+        BinOp::BitOr => 4,
+        BinOp::BitXor => 5,
+        BinOp::BitAnd => 6,
+        BinOp::Shl | BinOp::Shr => 7,
+        BinOp::Add | BinOp::Sub => 8,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 9,
     }
 }
 
@@ -82,6 +86,33 @@ impl Parser {
         Ok(args)
     }
 
+    /// `[e0, e1, ...]`; newlines and a trailing comma are allowed inside the brackets.
+    fn parse_array_lit(&mut self) -> Result<Expr, ParseError> {
+        let span = self.consume(&TokenKind::LBracket, "`[`")?;
+        self.paren_depth += 1;
+        let mut elements = Vec::new();
+        let mut max_h = 0_usize;
+        self.skip_newlines();
+        while !matches!(self.peek_kind(), TokenKind::RBracket) {
+            elements.push(self.parse_expr()?);
+            max_h = max_h.max(self.last_expr_height);
+            self.skip_newlines();
+            if !matches!(self.peek_kind(), TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+            self.skip_newlines();
+        }
+        self.paren_depth = self.paren_depth.saturating_sub(1);
+        self.consume(&TokenKind::RBracket, "`]` to close the array literal")?;
+        self.last_expr_height = max_h.saturating_add(1);
+        Ok(Expr::ArrayLit { elements, span })
+    }
+
+    // @sace-calls parse_if_expr
+    // @sace-calls parse_match_expr
+    // @sace-calls parse_array_lit
+    // @sace-calls qualified_tail
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         match self.peek_kind().clone() {
             TokenKind::Int(n) => {
@@ -128,6 +159,7 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 let sp = self.advance().span;
+                let name = self.qualified_tail(name)?;
                 if matches!(self.peek_kind(), TokenKind::LParen) {
                     let args = self.parse_args()?;
                     let next_h = self.last_expr_height.saturating_add(1);
@@ -143,6 +175,18 @@ impl Parser {
                     Ok(Expr::Var(name, sp))
                 }
             }
+            TokenKind::If | TokenKind::Match => {
+                let saved_parens = std::mem::take(&mut self.paren_depth);
+                let expr = if matches!(self.peek_kind(), TokenKind::If) {
+                    self.parse_if_expr()
+                } else {
+                    self.parse_match_expr()
+                };
+                self.paren_depth = saved_parens;
+                self.last_expr_height = 1;
+                expr
+            }
+            TokenKind::LBracket => self.parse_array_lit(),
             TokenKind::LParen => {
                 self.advance();
                 self.paren_depth += 1;
@@ -155,6 +199,20 @@ impl Parser {
             }
             other => self.err(format!("expected expression, found `{other:?}`")),
         }
+    }
+
+    /// True at a unit suffix: `Cents`, or a qualified path whose last segment is
+    /// capitalised (`money::Cents`).
+    fn at_unit_suffix(&self) -> bool {
+        let mut idx = self.pos;
+        while let Some(TokenKind::Ident(segment)) = self.tokens.get(idx).map(|t| &t.kind) {
+            if matches!(self.tokens.get(idx + 1).map(|t| &t.kind), Some(TokenKind::ColonColon)) {
+                idx += 2;
+                continue;
+            }
+            return segment.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        }
+        false
     }
 
     fn parse_postfix(&mut self, initial: Option<Expr>) -> Result<Expr, ParseError> {
@@ -202,17 +260,14 @@ impl Parser {
                         span: sp,
                     };
                 }
-                // Unit suffix on the same line: e.g. `100 Cents`, `amount Cents`
-                TokenKind::Ident(unit_name)
-                    if unit_name
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_uppercase()) =>
-                {
-                    let unit = unit_name.clone();
+                // Unit suffix on the same line: e.g. `100 Cents`, `amount money::Cents`
+                // @sace-calls at_unit_suffix
+                TokenKind::Ident(_) if self.at_unit_suffix() => {
                     height = height.saturating_add(1);
                     self.check_depth(self.depth.saturating_add(height))?;
-                    let sp = self.advance().span;
+                    let sp = self.peek().span;
+                    let (first, _) = self.expect_ident("unit name")?;
+                    let unit = self.qualified_tail(first)?;
                     expr = Expr::UnitWrap {
                         expr: Box::new(expr),
                         unit,
@@ -248,7 +303,12 @@ impl Parser {
                     span: sp,
                 })
             }
-            TokenKind::Not => {
+            TokenKind::Not | TokenKind::Tilde => {
+                let op = if matches!(self.peek_kind(), TokenKind::Not) {
+                    UnaryOp::Not
+                } else {
+                    UnaryOp::BitNot
+                };
                 let sp = self.advance().span;
                 self.enter_depth()?;
                 let expr = self.parse_unary();
@@ -258,7 +318,7 @@ impl Parser {
                 self.check_depth(self.depth.saturating_add(next_h))?;
                 self.last_expr_height = next_h;
                 Ok(Expr::Unary {
-                    op: UnaryOp::Not,
+                    op,
                     expr: Box::new(expr),
                     span: sp,
                 })
@@ -298,6 +358,11 @@ impl Parser {
                 TokenKind::Star => Some(BinOp::Mul),
                 TokenKind::Slash => Some(BinOp::Div),
                 TokenKind::Percent => Some(BinOp::Rem),
+                TokenKind::Amp => Some(BinOp::BitAnd),
+                TokenKind::Pipe => Some(BinOp::BitOr),
+                TokenKind::Caret => Some(BinOp::BitXor),
+                TokenKind::Shl => Some(BinOp::Shl),
+                TokenKind::Shr => Some(BinOp::Shr),
                 _ => None,
             }
         }

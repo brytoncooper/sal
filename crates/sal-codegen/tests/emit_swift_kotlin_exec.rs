@@ -252,6 +252,8 @@ fn swift_and_kotlin_fail_closed_on_unsupported_constructs() {
     let wrap = |expr: Expr| Module {
         items: vec![Item::Fn(FnDecl {
             sig: FnSig {
+                namespace: Vec::new(),
+                visibility: sal_core::Visibility::Public,
                 name: "f".to_string(),
                 params: vec![Param { mode: ParamMode::Read, name: "x".to_string(), ty: TypeExpr::named("Int"), span }],
                 ret: TypeExpr::named("Int"),
@@ -273,7 +275,7 @@ fn swift_and_kotlin_fail_closed_on_unsupported_constructs() {
     let alias_arg = CallArg { mode: ParamMode::Edit, name: None, expr: Expr::Var("a".to_string(), span), span };
     let mut rec_alias = parse_module("record A\n  v: Int\nend\nfunction two(edit x: A, edit y: A) returns Int\n  effects none\ndo\n  return x.v + y.v\nend\n").expect("parse");
     rec_alias.items.push(Item::Fn(FnDecl {
-        sig: FnSig { name: "bad".to_string(), params: Vec::new(), ret: TypeExpr::named("Int"), effects: Default::default(), span },
+        sig: FnSig { namespace: Vec::new(), visibility: sal_core::Visibility::Public, name: "bad".to_string(), params: Vec::new(), ret: TypeExpr::named("Int"), effects: Default::default(), span },
         contracts: Vec::new(),
         body: vec![
             Stmt::Let {

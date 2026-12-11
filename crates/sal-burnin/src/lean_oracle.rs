@@ -68,6 +68,12 @@ impl LeanBatchOracle {
         Ok(Self::new(binary, DEFAULT_TIMEOUT))
     }
 
+    /// Replace the deadline for each invocation.
+    #[must_use]
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        Self { timeout, ..self }
+    }
+
     /// Send all queries to one process and return one ordered verdict per query.
     ///
     /// # Errors
@@ -225,22 +231,51 @@ fn invalid_output(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// A `policy_list` algorithm name such as `X25519MLKEM768` or `ML-DSA-65`: alphanumeric at
+/// both ends, `-` only inside, and at least one letter.
+fn is_suite_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.iter().any(u8::is_ascii_alphabetic)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
+/// An `OK:` payload: an integer, a `mantissa,scale` decimal, or a `kex:sig` suite. Rust's
+/// integer parsers accept a leading `+`, which the Lean oracle never prints.
+// @sace-calls is_suite_token
+fn is_ok_value(value: &str) -> bool {
+    if value.contains('+') {
+        return false;
+    }
+    if let Some((kex, sig)) = value.split_once(':') {
+        return is_suite_token(kex) && is_suite_token(sig);
+    }
+    value.split_once(',').map_or_else(
+        || value.parse::<i128>().is_ok(),
+        |(mantissa, scale)| mantissa.parse::<i128>().is_ok() && scale.parse::<u8>().is_ok(),
+    )
+}
+
+// @sace-calls is_ok_value
 fn parse_output(bytes: &[u8], count: usize) -> io::Result<Vec<LeanOracleResult>> {
     let output =
         std::str::from_utf8(bytes).map_err(|_| invalid_output("Lean oracle reply is not UTF-8"))?;
-    if !output.ends_with('\n') {
+    let Some(body) = output.strip_suffix('\n') else {
         return Err(invalid_output("Lean oracle reply lacks a final newline"));
+    };
+    if body.contains('\r') {
+        return Err(invalid_output(
+            "Lean oracle reply contains a carriage return",
+        ));
     }
-    let results = output
-        .lines()
+    let results = body
+        .split('\n')
         .map(|line| {
             if let Some(value) = line.strip_prefix("OK:") {
-                if value.split_once(',').map_or_else(
-                    || value.parse::<i128>().is_ok(),
-                    |(mantissa, scale)| {
-                        mantissa.parse::<i128>().is_ok() && scale.parse::<u8>().is_ok()
-                    },
-                ) {
+                if is_ok_value(value) {
                     return Ok(LeanOracleResult::Value(value.to_owned()));
                 }
             } else if let Some(kind) = line.strip_prefix("FAULT:")
@@ -258,6 +293,90 @@ fn parse_output(bytes: &[u8], count: usize) -> io::Result<Vec<LeanOracleResult>>
         ));
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::{LeanOracleResult, parse_output};
+    use std::io;
+
+    fn one(line: &str) -> io::Result<LeanOracleResult> {
+        let mut results = parse_output(format!("{line}\n").as_bytes(), 1)?;
+        results
+            .pop()
+            .ok_or_else(|| io::Error::other("missing verdict"))
+    }
+
+    #[test]
+    fn accepts_numeric_decimal_and_suite_replies() -> io::Result<()> {
+        for value in [
+            "42",
+            "-170141183460469231731687303715884105728",
+            "-199,2",
+            "0,28",
+            "X25519MLKEM768:ML-DSA-65",
+            "ML-KEM-768:SLH-DSA",
+            "X25519:Ed25519",
+        ] {
+            assert_eq!(
+                one(&format!("OK:{value}"))?,
+                LeanOracleResult::Value(value.to_owned())
+            );
+        }
+        assert_eq!(
+            one("FAULT:downgradeRejected")?,
+            LeanOracleResult::Fault("downgradeRejected".to_owned())
+        );
+        let batch = parse_output(b"OK:1\nOK:X25519:ML-DSA-65\nFAULT:partialMove\n", 3)?;
+        assert_eq!(batch.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_replies() {
+        for line in [
+            "OK:",
+            "OK:abc",
+            "OK:1,",
+            "OK:1,256",
+            "OK:,2",
+            "OK::ML-DSA-65",
+            "OK:X25519:",
+            "OK:X25519:ML-DSA-65:Ed25519",
+            "OK:X25519:ML DSA",
+            "OK:X25519:ML_DSA",
+            "OK:X25519,1:Ed25519",
+            "OK:-:-",
+            "OK:---:---",
+            "OK:-a:b-",
+            "OK:1:2",
+            "OK:X25519:-",
+            "OK:+42",
+            "OK:+1,+2",
+            "OK:+1,2",
+            "OK:1,+2",
+            "FAULT:",
+            "FAULT:partial-move",
+            "FAULT:x1",
+            "ok:1",
+            "",
+        ] {
+            assert!(one(line).is_err(), "accepted malformed reply {line:?}");
+        }
+        assert!(parse_output(b"OK:1", 1).is_err(), "missing final newline");
+        assert!(parse_output(b"OK:1\n", 2).is_err(), "short reply");
+        assert!(parse_output(b"OK:1\nOK:2\n", 1).is_err(), "long reply");
+        assert!(parse_output(&[0xff, b'\n'], 1).is_err(), "non-UTF-8 reply");
+        for crlf in [
+            &b"OK:1\r\n"[..],
+            b"OK:1\r\nOK:2\n",
+            b"FAULT:x\r\n",
+            b"OK:1\rOK:2\n",
+        ] {
+            assert!(parse_output(crlf, 1).is_err(), "carriage return {crlf:?}");
+            assert!(parse_output(crlf, 2).is_err(), "carriage return {crlf:?}");
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

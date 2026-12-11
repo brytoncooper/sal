@@ -243,6 +243,9 @@ fn emit_rs_binary(
     Ok(format!("({l} {op} {r})"))
 }
 
+// @sace-calls emit_rs_array_lit
+// @sace-calls emit_rs_bit_not
+// @sace-calls emit_rs_bitwise
 pub fn emit_rs_expr(
     expr: &Expr,
     expected: Option<&TypeExpr>,
@@ -296,7 +299,10 @@ pub fn emit_rs_expr(
         }
         Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
         Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
+        Expr::If { .. } | Expr::Match { .. } => Err(unsupported(TARGET, "if/match expressions")),
+        Expr::ArrayLit { elements, .. } => super::rust_p111::emit_rs_array_lit(elements, expected, ctx, st, uses),
         Expr::Cast { expr, ty, .. } => emit_rs_cast(expr, ty, ctx, st, uses),
+        Expr::Unary { op: UnaryOp::BitNot, expr, .. } => super::rust_p111::emit_rs_bit_not(expr, expected, ctx, st, uses),
         Expr::Unary { op: UnaryOp::Not, expr, .. } => {
             let bt = TypeExpr::named("Bool");
             Ok(format!("!({})", emit_rs_expr(expr, Some(&bt), ctx, st, uses)?))
@@ -338,6 +344,7 @@ pub fn emit_rs_expr(
             }
             Ok(format!("-({inner})"))
         }
+        Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => super::rust_p111::emit_rs_bitwise((*op, lhs, rhs), expected, ctx, st, uses),
         Expr::Binary { op, lhs, rhs, .. } => emit_rs_binary(*op, lhs, rhs, expected, ctx, st, uses),
         Expr::FieldAccess { base, field, .. } => {
             let place = format!("{}.{}", emit_rs_place(base, ctx, st, uses)?, rs_ident(field));
@@ -346,7 +353,7 @@ pub fn emit_rs_expr(
                 .is_some_and(|t| rs_needs_clone(&t, ctx));
             Ok(if clone_it { format!("({place}).clone()") } else { place })
         }
-        Expr::Call { callee, args, .. } => emit_rs_call(callee, args, ctx, st, uses),
+        Expr::Call { callee, args, .. } => emit_rs_call(callee, args, expected, ctx, st, uses),
         Expr::MethodCall { method, .. } => {
             Err(unsupported(TARGET, format!("method call `.{method}(...)`")))
         }

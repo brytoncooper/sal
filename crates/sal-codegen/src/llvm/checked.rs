@@ -44,6 +44,7 @@ impl FnEmitter<'_> {
         let ty = llvm_ty(&operand.ty);
         match (op, &operand.ty) {
             (UnaryOp::Not, _) => Ok(self.bool_of(&format!("icmp eq {ty} {v}, 0"))),
+            (UnaryOp::BitNot, MirType::Int(_)) => Ok(self.assign(&format!("xor {ty} {v}, -1"))),
             (UnaryOp::Neg, MirType::Decimal) => {
                 let r = self.rt_call("i64", "sal_rt_dec_neg", &[("i64", v)]);
                 self.check_rt_error();
@@ -63,9 +64,13 @@ impl FnEmitter<'_> {
     // @sace-calls decimal_binop
     // @sace-calls int_binop
     // @sace-calls logical
+    // @sace-calls bitwise
     pub fn binary(&mut self, op: BinOp, lhs: &MirExpr, rhs: &MirExpr) -> Result<String, LlvmError> {
         if matches!(op, BinOp::And | BinOp::Or) {
             return self.logical(op, lhs, rhs);
+        }
+        if op.is_bitwise() {
+            return self.bitwise(op, lhs, rhs);
         }
         let l = self.scalar(lhs)?;
         let r = self.scalar(rhs)?;

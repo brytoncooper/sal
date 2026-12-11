@@ -139,3 +139,47 @@ impl Heap {
         }
     }
 }
+
+/// Exact decimal equality across scales (`1.0 == 1.00`).
+fn decimal_eq(a: i128, a_scale: u8, b: i128, b_scale: u8) -> bool {
+    let (low, low_scale, high, high_scale) =
+        if a_scale <= b_scale { (a, a_scale, b, b_scale) } else { (b, b_scale, a, a_scale) };
+    10_i128
+        .checked_pow(u32::from(high_scale - low_scale))
+        .and_then(|factor| low.checked_mul(factor))
+        == Some(high)
+}
+
+impl Heap {
+    /// Structural `==` / `assertEq`: decimals compare by value, `Bytes` by content, and
+    /// records, choices, arrays, maps and secrets element by element.
+    // @sace-calls decimal_eq
+    // @sace-calls bytes_contents
+    // @sace-calls all_equal
+    // @sace-calls fields_equal
+    pub(super) fn values_equal(&self, left: &Value, right: &Value) -> bool {
+        match (left, right) {
+            (Value::Decimal(a, sa), Value::Decimal(b, sb)) => decimal_eq(*a, *sa, *b, *sb),
+            (Value::BytesHandle(a), Value::BytesHandle(b)) => {
+                a == b || self.bytes_contents(*a) == self.bytes_contents(*b)
+            }
+            (Value::Secret(a), Value::Secret(b)) => self.values_equal(a, b),
+            (Value::List(a), Value::List(b)) => self.all_equal(a, b),
+            (Value::Map(a), Value::Map(b)) => self.fields_equal(a, b),
+            (Value::Record(na, a), Value::Record(nb, b)) => na == nb && self.fields_equal(a, b),
+            (Value::Choice(ca, va, a), Value::Choice(cb, vb, b)) => {
+                ca == cb && va == vb && self.all_equal(a, b)
+            }
+            _ => left == right,
+        }
+    }
+
+    fn all_equal(&self, left: &[Value], right: &[Value]) -> bool {
+        left.len() == right.len() && left.iter().zip(right).all(|(a, b)| self.values_equal(a, b))
+    }
+
+    fn fields_equal(&self, left: &BTreeMap<String, Value>, right: &BTreeMap<String, Value>) -> bool {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|((ka, a), (kb, b))| ka == kb && self.values_equal(a, b))
+    }
+}

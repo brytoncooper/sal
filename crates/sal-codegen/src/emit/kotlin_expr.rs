@@ -136,6 +136,11 @@ pub fn emit_kt_binary(
     let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, locals);
     let l = emit_kt_expr(lhs, op_ty.as_ref(), ctx, locals)?;
     let r = emit_kt_expr(rhs, op_ty.as_ref(), ctx, locals)?;
+    // @sace-calls kt_is_aggregate
+    if matches!(op, BinOp::Eq | BinOp::Ne) && op_ty.as_ref().is_some_and(|t| super::kotlin_agg::kt_is_aggregate(t, ctx)) {
+        let neg = if op == BinOp::Ne { "!" } else { "" };
+        return Ok(format!("{neg}salEq({l}, {r})"));
+    }
     if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
         return match op {
             BinOp::Add => Ok(format!("salDecAdd({l}, {r})")),
@@ -148,7 +153,7 @@ pub fn emit_kt_binary(
             BinOp::Le => Ok(format!("(({l}).compareTo({r}) <= 0)")),
             BinOp::Gt => Ok(format!("(({l}).compareTo({r}) > 0)")),
             BinOp::Ge => Ok(format!("(({l}).compareTo({r}) >= 0)")),
-            BinOp::And | BinOp::Or => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
+            BinOp::And | BinOp::Or | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
         };
     }
     if is_arith && let Some(w) = op_ty.as_ref().and_then(|t| ctx.int_width(t)) {
@@ -176,10 +181,14 @@ pub fn emit_kt_binary(
         BinOp::Ge => ">=",
         BinOp::And => "&&",
         BinOp::Or => "||",
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => return Err(unsupported(TARGET, format!("bitwise `{op}`"))),
     };
     Ok(format!("(({l}) {tok} ({r}))"))
 }
 
+// @sace-calls emit_kt_bit_not
+// @sace-calls emit_kt_bitwise
+// @sace-calls emit_kt_array_lit
 pub fn emit_kt_expr(
     expr: &Expr,
     expected: Option<&TypeExpr>,
@@ -213,6 +222,7 @@ pub fn emit_kt_expr(
         Expr::Cast { expr, ty, .. } => emit_kt_cast(expr, ty, ctx, locals),
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => Ok(format!("!({})", emit_kt_expr(expr, None, ctx, locals)?)),
+            UnaryOp::BitNot => super::kotlin_p111::emit_kt_bit_not(expr, expected, ctx, locals),
             UnaryOp::Neg => {
                 if let Expr::IntLit(n, _) = expr.as_ref() {
                     let neg = n
@@ -236,16 +246,19 @@ pub fn emit_kt_expr(
                 Ok(format!("-({inner})"))
             }
         },
+        Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => super::kotlin_p111::emit_kt_bitwise((*op, lhs, rhs), expected, ctx, locals),
         Expr::Binary { op, lhs, rhs, .. } => emit_kt_binary(*op, lhs, rhs, expected, ctx, locals),
         Expr::FieldAccess { base, field, .. } => {
             let b = emit_kt_expr(base, None, ctx, locals)?;
             Ok(format!("{b}.{}", kt_ident(field)))
         }
-        Expr::Call { callee, args, .. } => emit_kt_call(callee, args, ctx, locals),
+        Expr::Call { callee, args, .. } => emit_kt_call(callee, args, expected, ctx, locals),
         Expr::MethodCall { method, .. } => {
             Err(unsupported(TARGET, format!("method call `.{method}(...)`")))
         }
         Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
         Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
+        Expr::If { .. } | Expr::Match { .. } => Err(unsupported(TARGET, "if/match expressions")),
+        Expr::ArrayLit { elements, .. } => super::kotlin_p111::emit_kt_array_lit(elements, expected, ctx, locals),
     }
 }

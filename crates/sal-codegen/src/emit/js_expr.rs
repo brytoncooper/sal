@@ -36,10 +36,15 @@ fn emit_ctor_fields(
 fn emit_js_call(
     callee: &str,
     args: &[CallArg],
+    expected: Option<&TypeExpr>,
     ctx: &EmitContext,
     locals: &BTreeMap<String, TypeExpr>,
 ) -> Result<String, EmitError> {
     check_call_aliasing(args, TARGET)?;
+    // @sace-calls emit_js_p111_call
+    if let Some(res) = super::js_p111::emit_js_p111_call(callee, args, expected, ctx, locals) {
+        return res;
+    }
     if let Some(rec) = ctx.records.get(callee) {
         return emit_ctor_fields(&rec.fields, args, None, ctx, locals);
     }
@@ -253,6 +258,9 @@ fn emit_js_neg(
     Ok(format!("-({val})"))
 }
 
+// @sace-calls emit_js_array_lit
+// @sace-calls emit_js_bit_not
+// @sace-calls emit_js_bitwise
 pub fn emit_js_expr(
     expr: &Expr,
     expected: Option<&TypeExpr>,
@@ -305,17 +313,21 @@ pub fn emit_js_expr(
         }
         Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
         Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
+        Expr::If { .. } | Expr::Match { .. } => Err(unsupported(TARGET, "if/match expressions")),
+        Expr::ArrayLit { elements, .. } => super::js_p111::emit_js_array_lit(elements, expected, ctx, locals),
         Expr::Cast { expr, ty, .. } => emit_js_cast(expr, ty, ctx, locals),
         Expr::Unary { op: UnaryOp::Neg, expr, .. } => emit_js_neg(expr, expected, ctx, locals),
+        Expr::Unary { op: UnaryOp::BitNot, expr, .. } => super::js_p111::emit_js_bit_not(expr, expected, ctx, locals),
         Expr::Unary { op: UnaryOp::Not, expr, .. } => {
             let b = TypeExpr::named("Bool");
             Ok(format!("!({})", emit_js_expr(expr, Some(&b), ctx, locals)?))
         }
+        Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => super::js_p111::emit_js_bitwise((*op, lhs, rhs), expected, ctx, locals),
         Expr::Binary { op, lhs, rhs, .. } => emit_js_binary(*op, lhs, rhs, expected, ctx, locals),
         Expr::FieldAccess { base, field, .. } => {
             Ok(format!("{}.{}", emit_js_expr(base, None, ctx, locals)?, js_ident(field)))
         }
-        Expr::Call { callee, args, .. } => emit_js_call(callee, args, ctx, locals),
+        Expr::Call { callee, args, .. } => emit_js_call(callee, args, expected, ctx, locals),
         Expr::MethodCall { method, .. } => Err(unsupported(TARGET, format!("method call `.{method}(...)`"))),
     }
 }

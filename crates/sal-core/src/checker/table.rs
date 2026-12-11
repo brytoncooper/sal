@@ -1,3 +1,4 @@
+use super::resolve::{NameIndex, resolve_item};
 use super::{CheckError, Diagnostic, diag};
 use crate::ast::{
     ChoiceDecl, FnDecl, FnSig, InterfaceDecl, Item, RecordDecl, Span, TypeExpr, UnitDecl,
@@ -81,13 +82,23 @@ pub struct SymbolTable {
     pub interfaces: BTreeMap<String, InterfaceDecl>,
     pub functions: BTreeMap<String, FnSig>,
     pub variants_to_choice: BTreeMap<String, String>,
+    /// Namespace and visibility of every declaration, by qualified name.
+    pub index: NameIndex,
 }
 
 impl SymbolTable {
     pub fn from_items<'a>(items: impl IntoIterator<Item = &'a Item>) -> Result<Self, CheckError> {
         let mut table = Self::default();
         let mut diags = Vec::new();
+        let mut tests = BTreeSet::new();
+        let items: Vec<&Item> = items.into_iter().collect();
+        table.index = NameIndex::from_items(items.iter().copied());
+        // Declarations are registered under qualified names; resolution
+        // diagnostics are reported when each item itself is checked.
+        // @sace-calls resolve_item
         for item in items {
+            let (resolved, _) = resolve_item(item, &table.index);
+            let item: &Item = &resolved;
             match item {
                 Item::Unit(u) => {
                     if table.units.insert(u.name.clone(), u.clone()).is_some() {
@@ -134,6 +145,11 @@ impl SymbolTable {
                         ));
                     }
                 }
+                Item::Test(t) => {
+                    if !tests.insert(t.name.clone()) {
+                        diags.push(diag(&t.name, t.span, format!("duplicate test `{}`", t.name), None));
+                    }
+                }
                 Item::Fn(FnDecl { sig, .. }) | Item::ExternFn(sig) => {
                     if table.functions.insert(sig.name.clone(), sig.clone()).is_some() {
                         diags.push(diag(
@@ -161,7 +177,11 @@ impl SymbolTable {
         }
     }
 
+    // @sace-calls is_never
     pub fn types_equal(&self, a: &TypeExpr, b: &TypeExpr) -> bool {
+        if super::branch_expr::is_never(a) || super::branch_expr::is_never(b) {
+            return true;
+        }
         match (a, b) {
             (TypeExpr::Named(na), TypeExpr::Named(nb)) => {
                 Self::canonical_type_name(na) == Self::canonical_type_name(nb)

@@ -4,8 +4,14 @@ mod c_expr;
 #[path = "c_ops.rs"]
 mod c_ops;
 
+#[path = "c_p111.rs"]
+mod c_p111;
+
 #[path = "c_runtime.rs"]
 mod c_runtime;
+
+#[path = "c_seq.rs"]
+mod c_seq;
 
 use super::contracts::{lower_fn_contracts, stmts_always_returns};
 use super::order::types_in_dependency_order;
@@ -16,6 +22,7 @@ use c_expr::{
 };
 use c_ops::{c_ident, c_int_lit_typed};
 use c_runtime::{CUses, emit_c_preamble};
+use c_seq::{CSetup, emit_c_discard};
 use sal_core::ast::{
     ChoiceDecl, Expr, FnDecl, FnSig, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr,
 };
@@ -128,6 +135,7 @@ fn emit_c_match_arm(
     Ok(is_wildcard)
 }
 
+// @sace-calls flush
 pub fn emit_c_match(
     out: &mut String,
     scrutinee: &Expr,
@@ -142,7 +150,9 @@ pub fn emit_c_match(
         .infer_expr_type(scrutinee, &st.locals)
         .ok_or_else(|| unsupported(TARGET, "match on unknown scrutinee type"))?;
     let scr_c = c_type(&scr_ty, ctx, uses)?;
-    let scr_expr = emit_c_expr(scrutinee, Some(&scr_ty), ctx, st, uses)?;
+    let mut setup = CSetup::default();
+    let scr_expr = emit_c_expr(scrutinee, Some(&scr_ty), ctx, st, uses, &mut setup)?;
+    setup.flush(out, &pad);
     let tmp = format!("sal_m{}", st.tmp_counter);
     st.tmp_counter += 1;
     let _ = writeln!(out, "{pad}{scr_c} {tmp} = {scr_expr};");
@@ -155,11 +165,15 @@ pub fn emit_c_match(
     };
     let _ = writeln!(out, "{pad}switch ({sw_expr}) {{");
     let mut has_wildcard = false;
+    // @sace-calls enter_switch
+    st.loops.enter_switch();
     for arm in arms {
         if emit_c_match_arm(out, arm, (&tmp, &scr_ty), indent + 4, ctx, st, uses)? {
             has_wildcard = true;
         }
     }
+    // @sace-calls leave_switch
+    st.loops.leave_switch();
     if !has_wildcard {
         if uses.fault_flag {
             let ret_c = c_type(st.ret_ty, ctx, uses)?;
@@ -180,7 +194,7 @@ pub fn emit_c_match(
     Ok(())
 }
 
-// @sace-calls strip_outer_parens emit_c_return
+// @sace-calls strip_outer_parens emit_c_return flush emit_c_discard
 fn emit_c_stmt(
     out: &mut String,
     stmt: &Stmt,
@@ -191,73 +205,38 @@ fn emit_c_stmt(
 ) -> Result<(), EmitError> {
     let pad = " ".repeat(indent);
     match stmt {
-        Stmt::Let { name, ty, value, .. } => {
-            if let Some(t) = ty {
-                let _ = c_decl(t, name, ctx, uses)?;
-            }
-            let rhs = emit_c_expr(value, ty.as_ref(), ctx, st, uses)?;
-            let var_ty = match ty {
-                Some(t) => t.clone(),
-                None => ctx
-                    .infer_expr_type(value, &st.locals)
-                    .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?,
-            };
-            let decl = c_decl(&var_ty, name, ctx, uses)?;
-            let _ = writeln!(out, "{pad}{decl} = {rhs};");
-            st.record_ptrs.remove(name.as_str());
-            st.scalar_ptrs.remove(name.as_str());
-            st.locals.insert(name.clone(), var_ty);
+        Stmt::Let { name, ty, value, .. } if name == "_" => {
+            emit_c_discard(out, ty.as_ref(), value, &pad, ctx, st, uses)?;
         }
-        Stmt::Assign { target, value, .. } => {
-            let target_ty = ctx.infer_expr_type(target, &st.locals);
-            let lhs = emit_c_expr(target, None, ctx, st, uses)?;
-            let rhs = emit_c_expr(value, target_ty.as_ref(), ctx, st, uses)?;
-            let _ = writeln!(out, "{pad}{lhs} = {rhs};");
-        }
+        Stmt::Let { .. } => c_p111::emit_c_let(out, stmt, &pad, ctx, st, uses)?,
+        Stmt::Assign { target, value, .. } => c_p111::emit_c_assign(out, target, value, &pad, ctx, st, uses)?,
         Stmt::If { cond, then_body, else_body, .. } => {
             let bt = TypeExpr::named("Bool");
-            let c = emit_c_expr(cond, Some(&bt), ctx, st, uses)?;
+            let mut setup = CSetup::default();
+            let c = emit_c_expr(cond, Some(&bt), ctx, st, uses, &mut setup)?;
+            setup.flush(out, &pad);
             let _ = writeln!(out, "{pad}if ({}) {{", strip_outer_parens(&c));
-            let saved_l = st.locals.clone();
-            let saved_r = st.record_ptrs.clone();
-            let saved_s = st.scalar_ptrs.clone();
-            for s in then_body {
-                emit_c_stmt(out, s, indent + 4, ctx, st, uses)?;
-            }
-            st.locals = saved_l.clone();
-            st.record_ptrs = saved_r.clone();
-            st.scalar_ptrs = saved_s.clone();
+            let (saved_l, saved_r, saved_s) = (st.locals.clone(), st.record_ptrs.clone(), st.scalar_ptrs.clone());
+            for s in then_body { emit_c_stmt(out, s, indent + 4, ctx, st, uses)?; }
+            (st.locals, st.record_ptrs, st.scalar_ptrs) = (saved_l.clone(), saved_r.clone(), saved_s.clone());
             if !else_body.is_empty() {
                 let _ = writeln!(out, "{pad}}} else {{");
-                for s in else_body {
-                    emit_c_stmt(out, s, indent + 4, ctx, st, uses)?;
-                }
-                st.locals = saved_l;
-                st.record_ptrs = saved_r;
-                st.scalar_ptrs = saved_s;
+                for s in else_body { emit_c_stmt(out, s, indent + 4, ctx, st, uses)?; }
+                (st.locals, st.record_ptrs, st.scalar_ptrs) = (saved_l, saved_r, saved_s);
             }
             let _ = writeln!(out, "{pad}}}");
         }
-        Stmt::While { cond, body, .. } => {
-            let bt = TypeExpr::named("Bool");
-            let c = emit_c_expr(cond, Some(&bt), ctx, st, uses)?;
-            let _ = writeln!(out, "{pad}while ({}) {{", strip_outer_parens(&c));
-            let saved_l = st.locals.clone();
-            let saved_r = st.record_ptrs.clone();
-            let saved_s = st.scalar_ptrs.clone();
-            for s in body {
-                emit_c_stmt(out, s, indent + 4, ctx, st, uses)?;
-            }
-            st.locals = saved_l;
-            st.record_ptrs = saved_r;
-            st.scalar_ptrs = saved_s;
-            let _ = writeln!(out, "{pad}}}");
-        }
+        Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` range without an integer type")),
+        Stmt::Break(_) | Stmt::Continue(_) => c_p111::emit_c_jump(out, matches!(stmt, Stmt::Break(_)), &pad, st)?,
+        Stmt::While { cond, body, .. } => c_p111::emit_c_while(out, cond, body, indent, ctx, st, uses)?,
         Stmt::Return { value, .. } => {
             emit_c_return(out, value.as_ref(), indent, ctx, st, uses)?;
         }
         Stmt::Expr { expr, .. } => {
-            let _ = writeln!(out, "{pad}{};", emit_c_expr(expr, None, ctx, st, uses)?);
+            let mut setup = CSetup::default();
+            let rendered = emit_c_expr(expr, None, ctx, st, uses, &mut setup)?;
+            setup.flush(out, &pad);
+            let _ = writeln!(out, "{pad}{rendered};");
         }
         Stmt::Match { scrutinee, arms, .. } => {
             emit_c_match(out, scrutinee, arms, indent, ctx, st, uses)?;
@@ -320,6 +299,7 @@ fn emit_c_fn(
         tmp_counter: 0,
         ensures: &lc.ensures,
         result_name: &lc.result_name,
+        loops: c_p111::CLoops::default(),
     };
     for p in &f.sig.params {
         state.locals.insert(p.name.clone(), p.ty.clone());
@@ -342,7 +322,7 @@ fn emit_c_fn(
         && !lc.ensures.is_empty()
         && !stmts_always_returns(&f.body)
     {
-        emit_c_contract_checks(out, &lc.ensures, 4, ctx, &state, uses)?;
+        emit_c_contract_checks(out, &lc.ensures, 4, ctx, &mut state, uses)?;
     }
     out.push_str("}\n\n");
     Ok(())

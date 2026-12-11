@@ -50,6 +50,7 @@ fn io_err(what: &str, path: &Path, e: &std::io::Error) -> LlvmError {
     LlvmError::Io(format!("{what} `{}`: {e}", path.display()))
 }
 
+// @sace-calls mangle_symbol
 /// Emit `mir` as LLVM IR and compile it with `clang` into a native relocatable object.
 pub fn compile_mir_llvm_object(mir: &MirModule, opt: LlvmOptLevel) -> Result<LlvmArtifact, LlvmError> {
     let start = Instant::now();
@@ -78,7 +79,7 @@ pub fn compile_mir_llvm_object(mir: &MirModule, opt: LlvmOptLevel) -> Result<Llv
         ir,
         target_triple: format!("{}-{} (clang `{}`)", env::consts::ARCH, env::consts::OS, clang.display()),
         compile_micros: start.elapsed().as_micros(),
-        exports: mir.functions.iter().map(|f| f.name.clone()).collect(),
+        exports: mir.functions.iter().map(|f| crate::mir::mangle_symbol(&f.name)).collect(),
         opt,
     })
 }

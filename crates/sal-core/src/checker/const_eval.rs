@@ -248,12 +248,26 @@ pub(super) fn check_old_expr(
         checker.push(span, "`old(...)` is only allowed inside `ensures` contract clauses", None);
         return checker.check_expr_expected(expr, expected);
     }
+    let mut roots = std::collections::BTreeSet::new();
+    super::exprs::collect_expr_root_vars(expr, &mut roots);
+    // `old(...)` is evaluated at function entry, where only parameters exist; pattern and
+    // other contract-local bindings (ids after the parameters) have no entry value.
+    let param_count = u64::try_from(checker.sig.params.len()).unwrap_or(u64::MAX);
+    if let Some(local) = roots
+        .iter()
+        .find(|root| *root != "result" && checker.locals.get(*root).is_some_and(|b| b.id >= param_count))
+    {
+        checker.push(
+            span,
+            format!("`old(...)` may only reference function parameters, not the local binding `{local}`"),
+            Some("move the `old(...)` around the parameter the binding came from".to_string()),
+        );
+        return None;
+    }
     let has_result_param = checker.sig.params.iter().any(|p| p.name == "result");
     let saved_result = if has_result_param {
         None
     } else {
-        let mut roots = std::collections::BTreeSet::new();
-        super::exprs::collect_expr_root_vars(expr, &mut roots);
         if roots.contains("result") {
             checker.push(
                 span,

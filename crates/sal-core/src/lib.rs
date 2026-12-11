@@ -12,7 +12,7 @@ pub mod parser;
 pub use ast::{
     BinOp, ChoiceDecl, ChoiceVariant, ContractClause, EffectSet, Expr, Field, FnDecl, FnSig,
     InterfaceDecl, Item, MatchArm, Module, Param, ParamMode, Pattern, RecordDecl, Span, Stmt,
-    TypeExpr, UnaryOp, UnitDecl,
+    TestDecl, TypeExpr, UnaryOp, UnitDecl, Visibility, qualify,
 };
 pub use builtins::{BUILTIN_SPECS, BuiltinSpec, lookup_builtin};
 pub use checker::targets::{

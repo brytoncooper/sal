@@ -1,7 +1,9 @@
+use super::arrays::agg_local;
+use super::control::BranchSink;
 use super::lower::{FnLowerer, LocalSlot, SlotAddr};
 use super::{JitError, JitType, clif_type_of, jit_type_of};
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, types};
+use cranelift_codegen::ir::{InstBuilder, MemFlagsData, TrapCode, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module as ClifModule;
 use sal_core::ast::{CallArg, Expr, MatchArm, Pattern};
@@ -109,6 +111,9 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         expected: &str,
         dst: Value,
     ) -> Result<(), JitError> {
+        if self.lower_agg_common(expr, &JitType::Choice(expected.to_string()), dst)? {
+            return Ok(());
+        }
         match expr {
             Expr::Var(vname, _) => {
                 if let Some(LocalSlot::Choice { choice_name, addr }) =
@@ -243,35 +248,24 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                     self.builder.def_var(var, val);
                     self.locals.insert(bname.clone(), LocalSlot::Scalar { var, ty: *scalar });
                 }
-                JitType::Record(rec_name) => {
-                    let size = self.env.records.get(rec_name).map_or(8, |l| l.size_bytes);
+                kind => {
+                    let size = self.agg_size(kind);
                     let (slot, dst) = self.alloc_record_slot(size);
                     let src = offset_ptr(self.builder, base, field.offset);
                     copy_slot_bytes(self.builder, src, dst, size);
-                    self.locals.insert(
-                        bname.clone(),
-                        LocalSlot::Record { rec_name: rec_name.clone(), addr: SlotAddr::Stack(slot) },
-                    );
-                }
-                JitType::Choice(sub_choice) => {
-                    let size = self.env.choices.get(sub_choice).map_or(8, |l| l.size_bytes);
-                    let (slot, dst) = self.alloc_record_slot(size);
-                    let src = offset_ptr(self.builder, base, field.offset);
-                    copy_slot_bytes(self.builder, src, dst, size);
-                    self.locals.insert(
-                        bname.clone(),
-                        LocalSlot::Choice {
-                            choice_name: sub_choice.clone(),
-                            addr: SlotAddr::Stack(slot),
-                        },
-                    );
+                    self.locals.insert(bname.clone(), agg_local(kind.clone(), SlotAddr::Stack(slot)));
                 }
             }
         }
         Ok(())
     }
 
-    pub fn lower_match(&mut self, scrutinee: &Expr, arms: &[MatchArm]) -> Result<(), JitError> {
+    pub fn lower_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        sink: &mut BranchSink,
+    ) -> Result<Option<Value>, JitError> {
         let (discr, choice_info) = self.resolve_match_scrutinee(scrutinee)?;
         let merge_block = self.builder.create_block();
         let mut all_terminated = true;
@@ -285,7 +279,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 self.builder.seal_block(arm_block);
                 let saved = self.locals.clone();
                 self.terminated = false;
-                self.lower_stmts(&arm.body)?;
+                self.lower_arm_body(&arm.body, merge_block, sink)?;
                 if !self.terminated {
                     self.builder.ins().jump(merge_block, &[]);
                     all_terminated = false;
@@ -331,7 +325,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 self.bind_variant_payload(cname, name, bindings, base_ptr)?;
             }
             self.terminated = false;
-            self.lower_stmts(&arm.body)?;
+            self.lower_arm_body(&arm.body, merge_block, sink)?;
             if !self.terminated {
                 self.builder.ins().jump(merge_block, &[]);
                 all_terminated = false;
@@ -341,18 +335,13 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             self.builder.seal_block(next_block);
         }
 
-        if !matched_unconditionally {
+        if !matched_unconditionally && sink.is_value() {
+            // Exhaustive value `match`: no arm matching is unreachable.
+            self.builder.ins().trap(TrapCode::HEAP_OUT_OF_BOUNDS);
+        } else if !matched_unconditionally {
             self.builder.ins().jump(merge_block, &[]);
             all_terminated = false;
         }
-        if all_terminated {
-            self.builder.seal_block(merge_block);
-            self.terminated = true;
-        } else {
-            self.builder.switch_to_block(merge_block);
-            self.builder.seal_block(merge_block);
-            self.terminated = false;
-        }
-        Ok(())
+        Ok(self.finish_branches(merge_block, all_terminated, sink))
     }
 }

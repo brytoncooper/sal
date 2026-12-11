@@ -51,6 +51,8 @@ pub(super) struct WasmEmitter<'a> {
     pub(super) param_bindings: BTreeMap<String, Binding>,
     pub(super) old_bindings: BTreeMap<usize, Binding>,
     pub(super) in_old_capture: bool,
+    /// Enclosing loops as `(break block depth, continue block depth)` in `code.depth()` terms.
+    pub(super) loop_stack: Vec<(u32, u32)>,
 }
 
 impl<'a> WasmEmitter<'a> {
@@ -238,7 +240,8 @@ fn expr_uses_agg(env: &WasmEnv<'_>, expr: &Expr) -> bool {
         Expr::FieldAccess { .. } => true,
         Expr::Var(name, _) => env.variants.contains_key(name),
         Expr::Call { callee, args, .. } => {
-            env.shapes.contains_key(callee)
+            matches!(callee.as_str(), "arrayGet" | "arraySet" | "arrayLength")
+                || env.shapes.contains_key(callee)
                 || env.variants.contains_key(callee)
                 || env.fns.get(callee).is_some_and(|d| {
                     matches!(d.ret, RetShape::Sret(_))
@@ -264,6 +267,8 @@ fn expr_uses_agg(env: &WasmEnv<'_>, expr: &Expr) -> bool {
         | Expr::Cast { expr, .. }
         | Expr::Old { expr, .. } => expr_uses_agg(env, expr),
         Expr::Binary { lhs, rhs, .. } => expr_uses_agg(env, lhs) || expr_uses_agg(env, rhs),
+        // Array literals and branch expressions may materialise aggregates in the frame.
+        Expr::ArrayLit { .. } | Expr::If { .. } | Expr::Match { .. } => true,
         _ => false,
     }
 }
@@ -280,6 +285,10 @@ pub fn stmts_use_agg(env: &WasmEnv<'_>, stmts: &[Stmt]) -> bool {
             expr_uses_agg(env, cond) || stmts_use_agg(env, then_body) || stmts_use_agg(env, else_body)
         }
         Stmt::While { cond, body, .. } => expr_uses_agg(env, cond) || stmts_use_agg(env, body),
+        Stmt::ForRange { start, end, body, .. } => {
+            expr_uses_agg(env, start) || expr_uses_agg(env, end) || stmts_use_agg(env, body)
+        }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Match { scrutinee, arms, .. } => {
             expr_uses_agg(env, scrutinee)
                 || arms.iter().any(|a| {
@@ -366,6 +375,7 @@ pub fn lower_wasm_function(
         param_bindings,
         old_bindings: BTreeMap::new(),
         in_old_capture: false,
+        loop_stack: Vec::new(),
     };
     if may_need_frame {
         emitter.saved_sp = Some(emitter.fresh_local(ValType::I32));

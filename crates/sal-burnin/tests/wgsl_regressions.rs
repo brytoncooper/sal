@@ -17,6 +17,8 @@ fn assert_wgsl_value(source: &str, entry: &str, expected: i32) {
 
 #[test]
 fn named_constructor_arguments_preserve_call_site_order() {
+    // Sibling constructor arguments may not alias an `edit` (P0-5): `entry` pins the
+    // name-to-field mapping, `nestedEntry` the order of a constructor inside a binary operand.
     let source = "\
 record Cell
   v: Int32
@@ -31,12 +33,13 @@ function bump(edit value: Int32) returns Int32 do
 end
 function entry() returns Int32 do
   let mut cell: Cell = Cell(v: (1 as Int32))
-  let pair: Pair = Pair(second: bump(edit cell.v), first: cell.v)
+  let bumped: Int32 = bump(edit cell.v)
+  let pair: Pair = Pair(second: bumped * (10 as Int32), first: cell.v)
   return pair.first
 end
 function nestedEntry() returns Int32 do
   let mut cell: Cell = Cell(v: (1 as Int32))
-  return cell.v * (100 as Int32) + Pair(second: bump(edit cell.v), first: cell.v).first
+  return cell.v * (100 as Int32) + Pair(second: (0 as Int32), first: bump(edit cell.v)).first
 end
 ";
     assert_wgsl_value(source, "entry", 2);
@@ -134,8 +137,17 @@ function readFirst(before: Int32, ran: Bool) returns Int32 do
 end
 function entry() returns Int32 do
   let mut cell: Cell = Cell(v: (1 as Int32))
-  let snapshot: Snapshot = Snapshot(before: cell.v, ran: (true and bump(edit cell.v)))
-  let before: Int32 = readFirst(cell.v, false or (true and bump(edit cell.v)))
+  let packed: Int32 = cell.v * (10 as Int32) + (if true and bump(edit cell.v)
+    (1 as Int32)
+  else
+    (0 as Int32)
+  end)
+  let snapshot: Snapshot = Snapshot(before: packed / (10 as Int32), ran: packed == (11 as Int32))
+  let before: Int32 = readFirst(cell.v, snapshot.ran) + (if false or (true and bump(edit cell.v))
+    (0 as Int32)
+  else
+    (100 as Int32)
+  end)
   while (cell.v < 5) and bump(edit cell.v)
     cell.v = cell.v + 1
   end

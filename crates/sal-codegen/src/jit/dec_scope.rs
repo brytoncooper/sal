@@ -50,7 +50,7 @@ fn type_contains_decimal(
         TypeExpr::Generic { args, .. } => args
             .iter()
             .any(|arg| type_contains_decimal(arg, env, visited, false)),
-        TypeExpr::Array { elem, .. } => type_contains_decimal(elem, env, visited, false),
+        TypeExpr::Array { elem, .. } => type_contains_decimal(elem, env, visited, opaque_only),
     }
 }
 
@@ -94,6 +94,16 @@ fn expr_mentions_decimal(expr: &Expr) -> bool {
             expr_mentions_decimal(receiver)
                 || args.iter().any(|a| expr_mentions_decimal(&a.expr))
         }
+        // @sace-calls stmts_mention_decimal
+        Expr::If { cond, then_body, else_body, .. } => {
+            expr_mentions_decimal(cond)
+                || stmts_mention_decimal(then_body)
+                || stmts_mention_decimal(else_body)
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            expr_mentions_decimal(scrutinee) || arms.iter().any(|arm| stmts_mention_decimal(&arm.body))
+        }
+        Expr::ArrayLit { elements, .. } => elements.iter().any(expr_mentions_decimal),
     }
 }
 
@@ -113,6 +123,10 @@ fn stmts_mention_decimal(stmts: &[Stmt]) -> bool {
         Stmt::While { cond, body, .. } => {
             expr_mentions_decimal(cond) || stmts_mention_decimal(body)
         }
+        Stmt::ForRange { start, end, body, .. } => {
+            expr_mentions_decimal(start) || expr_mentions_decimal(end) || stmts_mention_decimal(body)
+        }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Match { scrutinee, arms, .. } => {
             expr_mentions_decimal(scrutinee)
                 || arms.iter().any(|arm| stmts_mention_decimal(&arm.body))
@@ -144,7 +158,7 @@ pub fn module_uses_decimal(sal_mod: &Module) -> bool {
                 || sig.params.iter().any(|p| type_expr_mentions_decimal(&p.ty))
                 || type_expr_mentions_decimal(&sig.ret)
         }
-        Item::Interface(_) => false,
+        Item::Interface(_) | Item::Test(_) => false,
     })
 }
 
@@ -219,6 +233,7 @@ fn jit_type_contains_decimal(
     match ty {
         JitType::Scalar(ClifScalar::Decimal) => true,
         JitType::Scalar(_) => false,
+        JitType::Array(elem, _) => jit_type_contains_decimal(elem, env, visited),
         JitType::Record(rec_name) => {
             if !visited.insert((false, rec_name.clone())) {
                 return false;
@@ -266,6 +281,19 @@ pub fn emit_keep_agg_decimals<M: ClifModule>(
             Ok(())
         }
         JitType::Scalar(_) => Ok(()),
+        JitType::Array(elem, len) => {
+            if !jit_type_contains_decimal(elem, lowerer.env, &mut BTreeSet::new()) {
+                return Ok(());
+            }
+            let stride = lowerer.agg_size(elem);
+            for idx in 0..*len {
+                let Some(off) = idx.checked_mul(stride).and_then(|o| i32::try_from(o).ok()).and_then(|o| base_off.checked_add(o)) else {
+                    return lowerer.err("decimal array element offset overflow");
+                };
+                emit_keep_agg_decimals(lowerer, base, off, elem)?;
+            }
+            Ok(())
+        }
         JitType::Record(rec_name) => {
             if !jit_type_contains_decimal(ty, lowerer.env, &mut BTreeSet::new()) {
                 return Ok(());

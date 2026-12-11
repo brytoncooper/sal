@@ -1,6 +1,8 @@
+use super::arrays::agg_local;
 use super::builtins::BuiltinCache;
 use super::checked::{ClifTargetMode, TrapSink};
 use super::choice::{ChoiceLayout, copy_slot_bytes, offset_ptr};
+use super::control::BranchSink;
 use super::dec_scope::{DecFrameMode, dec_frame_mode, emit_dec_mark, emit_dec_release, type_may_contain_decimal};
 use super::numeric::lower_zero_scalar;
 use super::{ClifScalar, JitError, JitType, clif_type_of, jit_type_of, scalar_of_type_expr};
@@ -26,6 +28,8 @@ pub enum LocalSlot {
     EditScalar { ptr_var: Variable, ty: ClifScalar },
     Record { rec_name: String, addr: SlotAddr },
     Choice { choice_name: String, addr: SlotAddr },
+    /// A fixed-size array; `ty` is always a [`JitType::Array`].
+    Array { ty: JitType, addr: SlotAddr },
 }
 
 pub struct LowerEnv<'a> {
@@ -60,6 +64,8 @@ pub struct FnLowerer<'a, 'b, 'c, M: ClifModule> {
     pub old_slots: BTreeMap<usize, LocalSlot>,
     pub in_old_capture: bool,
     pub terminated: bool,
+    /// Innermost-last `(break target, continue target)` blocks of the enclosing loops.
+    pub loop_stack: Vec<(Block, Block)>,
 }
 
 impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
@@ -70,7 +76,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
     pub fn ret_clif_ty(&self) -> Type {
         match self.ret_ty {
             JitType::Scalar(s) => clif_type_of(s),
-            JitType::Record(_) | JitType::Choice(_) => types::I64,
+            JitType::Record(_) | JitType::Choice(_) | JitType::Array(..) => types::I64,
         }
     }
 
@@ -95,10 +101,14 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
     }
 
     pub fn expr_aggregate_kind(&self, expr: &Expr) -> Option<JitType> {
+        if let Some(kind) = self.compound_aggregate_kind(expr) {
+            return Some(kind);
+        }
         match expr {
             Expr::Var(vname, _) => match self.locals.get(vname) {
                 Some(LocalSlot::Record { rec_name, .. }) => Some(JitType::Record(rec_name.clone())),
                 Some(LocalSlot::Choice { choice_name, .. }) => Some(JitType::Choice(choice_name.clone())),
+                Some(LocalSlot::Array { ty, .. }) => Some(ty.clone()),
                 Some(LocalSlot::Scalar { .. } | LocalSlot::EditScalar { .. }) => None,
                 None => self.env.variants.get(vname).map(|(c, _)| JitType::Choice(c.clone())),
             },
@@ -111,13 +121,13 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 }
                 self.env.fn_sigs.get(callee).and_then(|sig| {
                     let ret = jit_type_of(&sig.ret, self.env.units, self.env.records, self.env.choices);
-                    matches!(ret, JitType::Record(_) | JitType::Choice(_)).then_some(ret)
+                    (!matches!(ret, JitType::Scalar(_))).then_some(ret)
                 })
             }
             Expr::FieldAccess { base, field, .. } => match self.expr_aggregate_kind(base)? {
                 JitType::Record(rec_name) => {
                     let f = self.env.records.get(&rec_name)?.field_offsets.get(field)?;
-                    matches!(f.kind, JitType::Record(_) | JitType::Choice(_)).then(|| f.kind.clone())
+                    (!matches!(f.kind, JitType::Scalar(_))).then(|| f.kind.clone())
                 }
                 _ => None,
             },
@@ -127,6 +137,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                     match slot {
                         LocalSlot::Record { rec_name, .. } => Some(JitType::Record(rec_name.clone())),
                         LocalSlot::Choice { choice_name, .. } => Some(JitType::Choice(choice_name.clone())),
+                        LocalSlot::Array { ty, .. } => Some(ty.clone()),
                         LocalSlot::Scalar { .. } | LocalSlot::EditScalar { .. } => None,
                     }
                 } else {
@@ -138,22 +149,17 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
     }
 
     fn lower_let(&mut self, name: &str, declared_ty: Option<&TypeExpr>, value: &Expr) -> Result<(), JitError> {
-        match self.expr_aggregate_kind(value) {
-            Some(JitType::Record(rec_name)) => {
-                let size = self.env.records.get(&rec_name).map_or(8, |l| l.size_bytes);
-                let (slot, dst) = self.alloc_record_slot(size);
-                self.lower_record_into(value, &rec_name, dst)?;
-                self.locals.insert(name.to_string(), LocalSlot::Record { rec_name, addr: SlotAddr::Stack(slot) });
+        let declared = declared_ty
+            .map(|t| jit_type_of(t, self.env.units, self.env.records, self.env.choices))
+            .filter(|k| !matches!(k, JitType::Scalar(_)));
+        match declared.or_else(|| self.expr_aggregate_kind(value)) {
+            Some(kind) => {
+                let (slot, dst) = self.alloc_record_slot(self.agg_size(&kind));
+                self.lower_agg_into(value, &kind, dst)?;
+                self.locals.insert(name.to_string(), agg_local(kind, SlotAddr::Stack(slot)));
                 Ok(())
             }
-            Some(JitType::Choice(choice_name)) => {
-                let size = self.env.choices.get(&choice_name).map_or(8, |l| l.size_bytes);
-                let (slot, dst) = self.alloc_record_slot(size);
-                self.lower_choice_into(value, &choice_name, dst)?;
-                self.locals.insert(name.to_string(), LocalSlot::Choice { choice_name, addr: SlotAddr::Stack(slot) });
-                Ok(())
-            }
-            _ => {
+            None => {
                 let hint = declared_ty.map(|t| scalar_of_type_expr(t, self.env.units));
                 let (val, scalar) = self.lower_scalar_expr_hint(value, hint)?;
                 let final_scalar = hint.unwrap_or(scalar);
@@ -199,6 +205,10 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 Some(LocalSlot::Choice { choice_name, addr }) => {
                     let dst = self.record_addr_val(&addr);
                     self.lower_agg_into_safe(value, &JitType::Choice(choice_name), dst)
+                }
+                Some(LocalSlot::Array { ty, addr }) => {
+                    let dst = self.record_addr_val(&addr);
+                    self.lower_agg_into_safe(value, &ty, dst)
                 }
                 None => self.err(format!("cannot assign to unknown `{vname}`")),
             },
@@ -251,58 +261,6 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         Ok(())
     }
 
-    fn lower_branch(&mut self, block: Block, body: &[Stmt], merge: Block) -> Result<bool, JitError> {
-        self.builder.switch_to_block(block);
-        self.builder.seal_block(block);
-        self.terminated = false;
-        let saved_locals = self.locals.clone();
-        let res = self.lower_stmts(body);
-        self.locals = saved_locals;
-        res?;
-        if !self.terminated {
-            self.builder.ins().jump(merge, &[]);
-        }
-        Ok(self.terminated)
-    }
-
-    fn lower_if(&mut self, cond: &Expr, then_body: &[Stmt], else_body: &[Stmt]) -> Result<(), JitError> {
-        let (cond_val, _) = self.lower_scalar_expr(cond)?;
-        let then_block = self.builder.create_block();
-        let else_block = self.builder.create_block();
-        let merge_block = self.builder.create_block();
-        self.builder.ins().brif(cond_val, then_block, &[], else_block, &[]);
-        let then_term = self.lower_branch(then_block, then_body, merge_block)?;
-        let else_term = self.lower_branch(else_block, else_body, merge_block)?;
-        if then_term && else_term {
-            self.builder.seal_block(merge_block);
-            self.terminated = true;
-        } else {
-            self.builder.switch_to_block(merge_block);
-            self.builder.seal_block(merge_block);
-            self.terminated = false;
-        }
-        Ok(())
-    }
-
-    fn lower_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<(), JitError> {
-        let header = self.builder.create_block();
-        let body_block = self.builder.create_block();
-        let exit = self.builder.create_block();
-        self.builder.ins().jump(header, &[]);
-        self.builder.switch_to_block(header);
-        let (cond_val, _) = self.lower_scalar_expr(cond)?;
-        if self.builder.func.dfg.value_type(cond_val) != types::I64 {
-            return self.err("`while` condition must evaluate to Bool/Int");
-        }
-        self.builder.ins().brif(cond_val, body_block, &[], exit, &[]);
-        let _ = self.lower_branch(body_block, body, header)?;
-        self.builder.seal_block(header);
-        self.builder.switch_to_block(exit);
-        self.builder.seal_block(exit);
-        self.terminated = false;
-        Ok(())
-    }
-
     pub fn lower_stmts(&mut self, stmts: &[Stmt]) -> Result<(), JitError> {
         for stmt in stmts {
             if self.terminated {
@@ -311,25 +269,27 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             match stmt {
                 Stmt::Let { name, ty, value, .. } => self.lower_let(name, ty.as_ref(), value)?,
                 Stmt::Assign { target, value, .. } => self.lower_assign(target, value)?,
-                Stmt::If { cond, then_body, else_body, .. } => self.lower_if(cond, then_body, else_body)?,
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    let _ = self.lower_if(cond, then_body, else_body, &mut BranchSink::Stmt)?;
+                }
                 Stmt::While { cond, body, .. } => self.lower_while(cond, body)?,
-                Stmt::Match { scrutinee, arms, .. } => self.lower_match(scrutinee, arms)?,
+                Stmt::ForRange { var, start, end, body, .. } => self.lower_for_range(var, start, end, body)?,
+                Stmt::Break(_) => self.lower_loop_exit(true)?,
+                Stmt::Continue(_) => self.lower_loop_exit(false)?,
+                Stmt::Match { scrutinee, arms, .. } => {
+                    let _ = self.lower_match(scrutinee, arms, &mut BranchSink::Stmt)?;
+                }
                 Stmt::Return { value, .. } => self.lower_return(value.as_ref())?,
                 Stmt::Expr { expr, .. } => match self.expr_aggregate_kind(expr) {
-                    Some(JitType::Record(ref rname)) => {
-                        let size = self.env.records.get(rname).map_or(8, |l| l.size_bytes);
-                        let (_, dst) = self.alloc_record_slot(size);
-                        self.lower_record_into(expr, rname, dst)?;
+                    Some(kind) => {
+                        let (_, dst) = self.alloc_record_slot(self.agg_size(&kind));
+                        self.lower_agg_into(expr, &kind, dst)?;
                     }
-                    Some(JitType::Choice(ref cname)) => {
-                        let size = self.env.choices.get(cname).map_or(8, |l| l.size_bytes);
-                        let (_, dst) = self.alloc_record_slot(size);
-                        self.lower_choice_into(expr, cname, dst)?;
-                    }
-                    _ => { let _ = self.lower_scalar_expr(expr)?; }
+                    None => { let _ = self.lower_scalar_expr(expr)?; }
                 },
             }
         }
+        self.fill_unreachable_tail();
         Ok(())
     }
 
@@ -339,17 +299,11 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             let is_edit = p.mode == ParamMode::Edit;
             let is_take = p.mode == ParamMode::Take;
             let slot = match jty {
-                JitType::Record(rec_name) if is_take => {
-                    let size = self.env.records.get(&rec_name).map_or(8, |l| l.size_bytes);
+                kind if is_take && !matches!(kind, JitType::Scalar(_)) => {
+                    let size = self.agg_size(&kind);
                     let (stack_slot, dst) = self.alloc_record_slot(size);
                     copy_slot_bytes(self.builder, block_params[idx], dst, size);
-                    LocalSlot::Record { rec_name, addr: SlotAddr::Stack(stack_slot) }
-                }
-                JitType::Choice(choice_name) if is_take => {
-                    let size = self.env.choices.get(&choice_name).map_or(8, |l| l.size_bytes);
-                    let (stack_slot, dst) = self.alloc_record_slot(size);
-                    copy_slot_bytes(self.builder, block_params[idx], dst, size);
-                    LocalSlot::Choice { choice_name, addr: SlotAddr::Stack(stack_slot) }
+                    agg_local(kind, SlotAddr::Stack(stack_slot))
                 }
                 other => {
                     let var_ty = match &other {
@@ -362,10 +316,9 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                         self.edit_dec_params.push((var, other.clone()));
                     }
                     match other {
-                        JitType::Record(rec_name) => LocalSlot::Record { rec_name, addr: SlotAddr::Ptr(var) },
-                        JitType::Choice(choice_name) => LocalSlot::Choice { choice_name, addr: SlotAddr::Ptr(var) },
                         JitType::Scalar(ty) if is_edit => LocalSlot::EditScalar { ptr_var: var, ty },
                         JitType::Scalar(ty) => LocalSlot::Scalar { var, ty },
+                        agg => agg_local(agg, SlotAddr::Ptr(var)),
                     }
                 }
             };
@@ -403,14 +356,14 @@ pub fn lower_function<M: ClifModule>(
     builder.switch_to_block(entry);
     builder.seal_block(entry);
     let block_params: Vec<Value> = builder.block_params(entry).to_vec();
-    let returns_agg = matches!(ret_ty, JitType::Record(_) | JitType::Choice(_));
+    let returns_agg = matches!(ret_ty, JitType::Record(_) | JitType::Choice(_) | JitType::Array(..));
     let dec_mode = dec_frame_mode(f, &ret_ty, env);
     let dec_mark = emit_dec_mark(&f.sig.name, dec_mode, &mut builder, jit_module, builtins)?;
     let mut lowerer = FnLowerer {
         fn_name: &f.sig.name, builder: &mut builder, jit_module, env, builtins,
         locals: BTreeMap::new(), ret_ty, dec_mode, dec_mark, edit_dec_params: Vec::new(),
         contracts: &f.contracts, param_locals: BTreeMap::new(), old_slots: BTreeMap::new(),
-        in_old_capture: false, terminated: false,
+        in_old_capture: false, terminated: false, loop_stack: Vec::new(),
         sret_ptr: returns_agg.then(|| block_params[f.sig.params.len()]),
     };
     lowerer.lower_body(f, &block_params)?;

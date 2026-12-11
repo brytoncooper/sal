@@ -7,9 +7,9 @@
 mod scan;
 
 use super::SymbolTable;
-use crate::ast::{Item, Module};
+use crate::ast::{ContractClause, Item, Module};
 use crate::contract::ResourceFacts;
-use scan::{Key, Node, scan_symbol};
+use scan::{Key, Node};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -88,6 +88,9 @@ pub enum TargetIncompatibilityReason {
     UsesExternFn,
     UsesInterface,
     UsesBuiltin(String),
+    /// An item this target does not lower as an export, such as a `test` item, which only
+    /// `sal test` runs (on the Native JIT).
+    PendingLowering(String),
     /// A referenced type is not declared in the module.
     UnknownType(String),
     /// A called function is incompatible, or the callee is not declared in the module.
@@ -111,6 +114,7 @@ impl fmt::Display for TargetIncompatibilityReason {
             Self::UsesExternFn => ("UsesExternFn", None),
             Self::UsesInterface => ("UsesInterface", None),
             Self::UsesBuiltin(d) => ("UsesBuiltin", Some(d)),
+            Self::PendingLowering(d) => ("PendingLowering", Some(d)),
             Self::UnknownType(d) => ("UnknownType", Some(d)),
             Self::TransitiveCallee(d) => ("TransitiveCallee", Some(d)),
         };
@@ -184,15 +188,18 @@ pub struct ModuleTargetReport {
     pub types: BTreeMap<String, SymbolTargetReport>,
     /// Functions and extern functions by name.
     pub functions: BTreeMap<String, SymbolTargetReport>,
+    /// Test items by name; a `test "foo"` never shares a key with `function foo`.
+    pub tests: BTreeMap<String, SymbolTargetReport>,
 }
 
 impl ModuleTargetReport {
     #[must_use]
     pub fn for_item(&self, item: &Item) -> Option<&SymbolTargetReport> {
-        if item.namespace() == "type" {
-            self.types.get(item.name())
-        } else {
-            self.functions.get(item.name())
+        let name = item.qualified_name();
+        match item.namespace() {
+            "type" => self.types.get(&name),
+            "test" => self.tests.get(&name),
+            _ => self.functions.get(&name),
         }
     }
 }
@@ -273,7 +280,10 @@ fn propagate(nodes: &mut BTreeMap<Key, Node>) {
 // @sace-calls scan_symbol
 /// Compute every symbol's capability tier and per-target verdict, including transitive ones.
 #[must_use]
+// @sace-calls resolve_module
 pub fn analyze_module_targets(module: &Module) -> ModuleTargetReport {
+    // Symbols are keyed and linked by their qualified (`a::b::name`) names.
+    let module = &super::resolve_module(module);
     // Duplicate declarations yield an empty table, so every user call fails closed.
     let table = SymbolTable::from_items(&module.items).unwrap_or_default();
     let mut nodes: BTreeMap<Key, Node> = module
@@ -285,8 +295,62 @@ pub fn analyze_module_targets(module: &Module) -> ModuleTargetReport {
     propagate(&mut nodes);
     let mut report = ModuleTargetReport::default();
     for ((namespace, name), node) in nodes {
-        let map = if namespace == "type" { &mut report.types } else { &mut report.functions };
+        let map = match namespace {
+            "type" => &mut report.types,
+            "test" => &mut report.tests,
+            _ => &mut report.functions,
+        };
         map.insert(name, node.finish());
     }
     report
+}
+
+// @sace-calls reject
+// @sace-calls use_type
+// @sace-calls use_sig
+// @sace-calls use_choice
+// @sace-calls use_stmts
+// @sace-calls use_expr
+// @sace-calls as_fn
+fn scan_symbol(item: &Item, table: &SymbolTable) -> Node {
+    let mut node = Node::default();
+    match item {
+        Item::Unit(u) => node.use_type(&u.base),
+        Item::Record(r) => {
+            for field in &r.fields {
+                node.use_type(&field.ty);
+            }
+        }
+        Item::Choice(c) => node.use_choice(c),
+        Item::Interface(i) => {
+            node.reject(EMITTED, &TargetIncompatibilityReason::UsesInterface);
+            for method in &i.methods {
+                node.use_sig(method, table);
+            }
+        }
+        Item::Fn(f) => {
+            node.use_sig(&f.sig, table);
+            for clause in &f.contracts {
+                let (ContractClause::Requires(e, _) | ContractClause::Ensures(e, _)) = clause;
+                node.use_expr(e, table);
+            }
+            node.use_stmts(&f.body, table);
+        }
+        Item::Test(t) => {
+            // `sal test` runs test items on the Native JIT; no other target exports them.
+            let reason = TargetIncompatibilityReason::PendingLowering("test items".to_string());
+            let exported: Vec<TargetId> =
+                TargetId::ALL.into_iter().filter(|t| *t != TargetId::Native).collect();
+            node.reject(&exported, &reason);
+            node.use_sig(&t.as_fn().sig, table);
+            node.use_stmts(&t.body, table);
+        }
+        Item::ExternFn(sig) => {
+            use TargetId::{Js, Rust, St, Wgsl};
+            node.facts.uses_ffi = true;
+            node.reject(&[Rust, Js, Wgsl, St], &TargetIncompatibilityReason::UsesExternFn);
+            node.use_sig(sig, table);
+        }
+    }
+    node
 }

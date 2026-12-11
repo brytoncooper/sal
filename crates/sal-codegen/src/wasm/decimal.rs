@@ -84,6 +84,14 @@ fn expr_mentions_dec(expr: &Expr) -> bool {
         Expr::MethodCall { receiver, args, .. } => {
             expr_mentions_dec(receiver) || args.iter().any(|a| expr_mentions_dec(&a.expr))
         }
+        // @sace-calls stmts_mention_dec
+        Expr::If { cond, then_body, else_body, .. } => {
+            expr_mentions_dec(cond) || stmts_mention_dec(then_body) || stmts_mention_dec(else_body)
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            expr_mentions_dec(scrutinee) || arms.iter().any(|arm| stmts_mention_dec(&arm.body))
+        }
+        Expr::ArrayLit { elements, .. } => elements.iter().any(expr_mentions_dec),
     }
 }
 
@@ -97,6 +105,10 @@ fn stmts_mention_dec(stmts: &[Stmt]) -> bool {
             expr_mentions_dec(cond) || stmts_mention_dec(then_body) || stmts_mention_dec(else_body)
         }
         Stmt::While { cond, body, .. } => expr_mentions_dec(cond) || stmts_mention_dec(body),
+        Stmt::ForRange { start, end, body, .. } => {
+            expr_mentions_dec(start) || expr_mentions_dec(end) || stmts_mention_dec(body)
+        }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Match { scrutinee, arms, .. } => {
             expr_mentions_dec(scrutinee) || arms.iter().any(|a| stmts_mention_dec(&a.body))
         }
@@ -124,7 +136,7 @@ pub fn wasm_module_uses_decimal(module: &Module) -> bool {
                 || sig.params.iter().any(|p| ty_mentions_dec(&p.ty))
                 || ty_mentions_dec(&sig.ret)
         }
-        Item::Interface(_) => false,
+        Item::Interface(_) | Item::Test(_) => false,
     })
 }
 
@@ -329,6 +341,12 @@ fn emit_keep_agg_decimals(
                     emit_keep_type_decimals(emitter, &slot.ty, &loc.add_offset(slot.offset))?;
                 }
                 emitter.code.end();
+            }
+        }
+        AggKind::Array(elem, len) => {
+            let stride = emitter.env.elem_stride(elem)?;
+            for idx in 0..*len {
+                emit_keep_type_decimals(emitter, elem, &loc.add_offset(idx * stride))?;
             }
         }
     }

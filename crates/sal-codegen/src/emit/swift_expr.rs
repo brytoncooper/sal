@@ -229,11 +229,15 @@ pub fn emit_swift_binary(
         BinOp::Ge => ">=",
         BinOp::And => "&&",
         BinOp::Or => "||",
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => return Err(unsupported(TARGET, format!("bitwise `{op}`"))),
     };
     Ok(format!("(({l}) {tok} ({r}))"))
 }
 
 // @sace-calls emit_swift_checked_int
+// @sace-calls emit_swift_bit_not
+// @sace-calls emit_swift_bitwise
+// @sace-calls emit_swift_array_lit
 pub fn emit_swift_expr(
     expr: &Expr,
     expected: Option<&TypeExpr>,
@@ -267,6 +271,7 @@ pub fn emit_swift_expr(
         Expr::Cast { expr, ty, .. } => emit_swift_cast(expr, ty, ctx, locals),
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => Ok(format!("!({})", emit_swift_expr(expr, None, ctx, locals)?)),
+            UnaryOp::BitNot => super::swift_p111::emit_swift_bit_not(expr, expected, ctx, locals),
             UnaryOp::Neg => {
                 if let Expr::IntLit(n, _) = expr.as_ref() {
                     let neg = n
@@ -291,6 +296,9 @@ pub fn emit_swift_expr(
                 }
             }
         },
+        Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => {
+            super::swift_p111::emit_swift_bitwise((*op, lhs, rhs), expected, ctx, locals)
+        }
         Expr::Binary { op, lhs, rhs, .. } => {
             emit_swift_binary(*op, lhs, rhs, expected, ctx, locals)
         }
@@ -298,11 +306,13 @@ pub fn emit_swift_expr(
             let b = emit_swift_expr(base, None, ctx, locals)?;
             Ok(format!("{b}.{}", swift_ident(field)))
         }
-        Expr::Call { callee, args, .. } => emit_swift_call(callee, args, ctx, locals),
+        Expr::Call { callee, args, .. } => emit_swift_call(callee, args, expected, ctx, locals),
         Expr::MethodCall { method, .. } => {
             Err(unsupported(TARGET, format!("method call `.{method}(...)`")))
         }
         Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
         Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
+        Expr::If { .. } | Expr::Match { .. } => Err(unsupported(TARGET, "if/match expressions")),
+        Expr::ArrayLit { elements, .. } => super::swift_p111::emit_swift_array_lit(elements, expected, ctx, locals),
     }
 }

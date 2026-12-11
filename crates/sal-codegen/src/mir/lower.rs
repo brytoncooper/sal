@@ -1,7 +1,8 @@
 //! Checked AST → `SAL-MIR` lowering: module collection, layouts, entry reachability,
 //! statements, unique local naming, and explicit `requires` / `ensures` / `old(...)` traps.
 
-use super::opt::{TypeRefs, block_terminates, block_uses_decimal};
+use super::opt::block_terminates;
+use super::refs::{TypeRefs, block_uses_decimal};
 use super::{
     MirChoice, MirDecFrame, MirError, MirExpr, MirExprKind, MirExtern, MirField, MirFunction,
     MirModule, MirParam, MirRecord, MirStmt, MirType, MirVariant, TRAP_CONTRACT,
@@ -34,6 +35,7 @@ fn layout_offset(offset: i32, owner: &str) -> Result<u32, MirError> {
 }
 
 impl<'a> ModuleCtx<'a> {
+    // @sace-calls relayout
     fn collect(module: &'a Module) -> Result<Self, MirError> {
         let mut ctx = Self {
             tys: MirModule::default(),
@@ -62,7 +64,8 @@ impl<'a> ModuleCtx<'a> {
                 Item::ExternFn(sig) => {
                     ctx.externs.insert(sig.name.as_str(), sig);
                 }
-                Item::Interface(_) => {}
+                // Tests are run by the test runner; they are never exported functions.
+                Item::Interface(_) | Item::Test(_) => {}
             }
         }
         let (rl, cl, variants) =
@@ -97,6 +100,7 @@ impl<'a> ModuleCtx<'a> {
             let ty = ctx.resolve(base);
             ctx.tys.units.insert(name.clone(), ty);
         }
+        super::layout::relayout(&mut ctx.tys)?;
         Ok(ctx)
     }
 
@@ -141,7 +145,8 @@ impl<'a> ModuleCtx<'a> {
                 let inner = opaque && name == "Secret";
                 args.iter().any(|a| self.mentions_decimal(a, inner, seen))
             }
-            TypeExpr::Array { elem, .. } => self.mentions_decimal(elem, false, seen),
+            // Arrays are inline values (not opaque handles): their decimals are kept per frame.
+            TypeExpr::Array { elem, .. } => self.mentions_decimal(elem, opaque, seen),
         }
     }
 
@@ -151,19 +156,23 @@ impl<'a> ModuleCtx<'a> {
     }
 }
 
-/// Lower `module`, tree-shaking to `entries` when given.
+/// Lower `module` (namespace-resolved first), tree-shaking to `entries` when given.
 // @sace-calls collect
+// @sace-calls resolve_entry
 // @sace-calls lower_fn
 // @sace-calls mir_params
 // @sace-calls resolve
 // @sace-calls block_uses_decimal
 pub(super) fn lower_module(module: &Module, entries: Option<&[&str]>) -> Result<MirModule, MirError> {
+    let resolved = sal_core::checker::resolve_module(module);
+    let module = &resolved;
     let ctx = ModuleCtx::collect(module)?;
     let mut work: Vec<&str> = Vec::new();
     match entries {
         Some(list) => {
             for &entry in list.iter().rev() {
-                let Some((&key, _)) = ctx.fns.get_key_value(entry) else {
+                let known = |name: &str| ctx.fns.get_key_value(name).map(|(&key, _)| key);
+                let Some(key) = super::reach::resolve_entry(entry, known) else {
                     return Err(MirError::EntryNotFound(entry.to_string()));
                 };
                 work.push(key);
@@ -234,9 +243,11 @@ pub(super) struct FnLower<'m, 'a> {
     params: BTreeMap<String, (String, MirType)>,
     pub old_slots: BTreeMap<usize, (String, MirType)>,
     pub in_old_capture: bool,
+    /// Preamble statements produced while lowering the current expression (see `flush`).
+    pub(super) pre: Vec<MirStmt>,
 }
 
-fn not(cond: MirExpr) -> MirExpr {
+pub(super) fn not(cond: MirExpr) -> MirExpr {
     MirExpr::new(MirType::Bool, MirExprKind::Unary { op: UnaryOp::Not, operand: Box::new(cond) })
 }
 
@@ -251,6 +262,7 @@ impl<'m, 'a> FnLower<'m, 'a> {
             params: BTreeMap::new(),
             old_slots: BTreeMap::new(),
             in_old_capture: false,
+            pre: Vec::new(),
         }
     }
 
@@ -258,7 +270,7 @@ impl<'m, 'a> FnLower<'m, 'a> {
         Err(MirError::Lower { function: self.decl.sig.name.clone(), message: msg.into() })
     }
 
-    fn fresh(&mut self, base: &str) -> String {
+    pub(super) fn fresh(&mut self, base: &str) -> String {
         let mut name = base.to_string();
         let mut n = 0u32;
         while self.used.contains(&name) {
@@ -286,6 +298,7 @@ impl<'m, 'a> FnLower<'m, 'a> {
         Ok(v)
     }
 
+    // @sace-calls flush
     // @sace-calls dec_frame
     // @sace-calls lower_return
     // @sace-calls bind
@@ -303,12 +316,15 @@ impl<'m, 'a> FnLower<'m, 'a> {
         for clause in &decl.contracts {
             if let ContractClause::Requires(e, _) = clause {
                 let cond = self.lower_expr(e, Some(&MirType::Bool))?;
+                self.flush(&mut body);
                 body.push(MirStmt::TrapIf { cond: not(cond), code: TRAP_CONTRACT });
             }
         }
         self.in_old_capture = true;
-        for (key, inner) in collect_old_exprs(&decl.contracts) {
+        // Literal-only `old(1)` snapshots nothing: it is lowered in place with its use-site hint.
+        for (key, inner) in collect_old_exprs(&decl.contracts).into_iter().filter(|(_, e)| !e.is_untyped_numeric()) {
             let value = self.lower_expr(inner, None)?;
+            self.flush(&mut body);
             let name = self.fresh("old");
             self.old_slots.insert(key, (name.clone(), value.ty.clone()));
             body.push(MirStmt::Let { name, ty: value.ty.clone(), value });
@@ -336,12 +352,18 @@ impl<'m, 'a> FnLower<'m, 'a> {
         (mode, keep.map(|p| p.name.clone()).collect())
     }
 
+    // @sace-calls flush
+    // @sace-calls lowered_ends
     pub(super) fn lower_return(&mut self, value: Option<&Expr>, out: &mut Vec<MirStmt>) -> Result<(), MirError> {
         let ret = self.ret.clone();
         let val = match value {
             Some(e) => Some(self.typed(e, &ret, "return")?),
             None => None,
         };
+        self.flush(out);
+        if super::stmt::lowered_ends(out) {
+            return Ok(());
+        }
         if !self.decl.contracts.iter().any(|c| matches!(c, ContractClause::Ensures(..))) {
             out.push(MirStmt::Return(val));
             return Ok(());
@@ -362,7 +384,10 @@ impl<'m, 'a> FnLower<'m, 'a> {
         for clause in &decl.contracts {
             if let ContractClause::Ensures(e, _) = clause {
                 match self.lower_expr(e, Some(&MirType::Bool)) {
-                    Ok(cond) => out.push(MirStmt::TrapIf { cond: not(cond), code: TRAP_CONTRACT }),
+                    Ok(cond) => {
+                        self.flush(out);
+                        out.push(MirStmt::TrapIf { cond: not(cond), code: TRAP_CONTRACT });
+                    }
                     Err(err) => res = Err(err),
                 }
             }

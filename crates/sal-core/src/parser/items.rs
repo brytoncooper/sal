@@ -1,15 +1,18 @@
 use super::{ParseError, Parser};
 use crate::ast::{
     ChoiceDecl, ChoiceVariant, ContractClause, EffectSet, Field, FnDecl, FnSig, InterfaceDecl,
-    Item, Param, RecordDecl, Span, TypeExpr, UnitDecl,
+    Item, Param, RecordDecl, Span, TestDecl, TypeExpr, UnitDecl, Visibility,
 };
 use crate::lexer::TokenKind;
 use std::collections::BTreeSet;
 
 impl Parser {
         pub fn parse_type(&mut self) -> Result<TypeExpr, ParseError> {
+        // @sace-calls consume_type_close
+        // @sace-calls qualified_tail
         self.enter_depth()?;
         let (name, _) = self.expect_ident("type name")?;
+        let name = self.qualified_tail(name)?;
         let res = if matches!(self.peek_kind(), TokenKind::Lt) {
             self.advance();
             if name == "Array" {
@@ -38,13 +41,13 @@ impl Parser {
                             ));
                         }
                     };
-                    self.consume(&TokenKind::Gt, "`>`")?;
+                    self.consume_type_close()?;
                     TypeExpr::Array {
                         elem: Box::new(elem),
                         size,
                     }
                 } else {
-                    self.consume(&TokenKind::Gt, "`>`")?;
+                    self.consume_type_close()?;
                     TypeExpr::Generic {
                         name,
                         args: vec![elem],
@@ -60,7 +63,7 @@ impl Parser {
                         break;
                     }
                 }
-                self.consume(&TokenKind::Gt, "`>`")?;
+                self.consume_type_close()?;
                 TypeExpr::Generic { name, args }
             }
         } else {
@@ -156,6 +159,10 @@ impl Parser {
         };
 
         Ok(FnSig {
+
+            namespace: Vec::new(),
+
+            visibility: Visibility::Public,
             name,
             params,
             ret,
@@ -169,7 +176,13 @@ impl Parser {
         let (name, _) = self.expect_ident("unit name")?;
         self.consume(&TokenKind::Colon, "`:`")?;
         let base = self.parse_type()?;
-        Ok(UnitDecl { name, base, span })
+        Ok(UnitDecl {
+            name,
+            base,
+            namespace: Vec::new(),
+            visibility: Visibility::Public,
+            span,
+        })
     }
 
     fn parse_record(&mut self, is_must: bool, start_span: Span) -> Result<RecordDecl, ParseError> {
@@ -190,6 +203,8 @@ impl Parser {
         }
         self.consume(&TokenKind::End, "`end`")?;
         Ok(RecordDecl {
+            namespace: Vec::new(),
+            visibility: Visibility::Public,
             name,
             is_must,
             fields,
@@ -235,6 +250,8 @@ impl Parser {
         }
         self.consume(&TokenKind::End, "`end`")?;
         Ok(ChoiceDecl {
+            namespace: Vec::new(),
+            visibility: Visibility::Public,
             name,
             variants,
             span,
@@ -252,6 +269,8 @@ impl Parser {
         }
         self.consume(&TokenKind::End, "`end`")?;
         Ok(InterfaceDecl {
+            namespace: Vec::new(),
+            visibility: Visibility::Public,
             name,
             methods,
             span,
@@ -278,13 +297,44 @@ impl Parser {
             }
         }
         self.skip_newlines();
-        self.consume(&TokenKind::Do, "`do`")?;
+        if matches!(self.peek_kind(), TokenKind::Do) {
+            self.advance();
+        }
         let body = self.parse_block(&[TokenKind::End])?;
         self.consume(&TokenKind::End, "`end`")?;
         Ok(FnDecl {
             sig,
             contracts,
             body,
+        })
+    }
+
+    /// `test "name" [effects ...] [do] ... end`
+    fn parse_test(&mut self) -> Result<TestDecl, ParseError> {
+        let span = self.advance().span;
+        let TokenKind::Str(name) = self.peek_kind().clone() else {
+            return self.err("expected a test name string after `test`, e.g. `test \"adds totals\"`");
+        };
+        self.advance();
+        self.skip_newlines();
+        let effects = if matches!(self.peek_kind(), TokenKind::Effects) {
+            self.advance();
+            self.parse_effects()?
+        } else {
+            EffectSet::none()
+        };
+        self.skip_newlines();
+        if matches!(self.peek_kind(), TokenKind::Do) {
+            self.advance();
+        }
+        let body = self.parse_block(&[TokenKind::End])?;
+        self.consume(&TokenKind::End, "`end`")?;
+        Ok(TestDecl {
+            name,
+            effects,
+            body,
+            namespace: Vec::new(),
+            span,
         })
     }
 
@@ -303,6 +353,8 @@ impl Parser {
             TokenKind::Choice => Ok(Item::Choice(self.parse_choice()?)),
             TokenKind::Interface => Ok(Item::Interface(self.parse_interface()?)),
             TokenKind::Function => Ok(Item::Fn(self.parse_fn()?)),
+            // @sace-calls parse_test
+            TokenKind::Ident(word) if word == "test" => Ok(Item::Test(self.parse_test()?)),
             TokenKind::Extern => {
                 let span = self.advance().span;
                 let mut sig = self.parse_signature()?;
@@ -325,7 +377,7 @@ impl Parser {
                 self.err("SAL uses `function name(...) returns Type do ... end` for functions")
             }
             other => self.err(format!(
-                "expected top-level declaration (`unit`, `record`, `must record`, `choice`, `interface`, `function`, `extern function`), found `{other:?}`"
+                "expected top-level declaration (`unit`, `record`, `must record`, `choice`, `interface`, `function`, `extern function`, `test`), found `{other:?}`"
             )),
         }
     }

@@ -195,6 +195,8 @@ fn try_and_old_expressions_fail_closed() {
     let single_int_fn = |name: &str, expr: Expr| Module {
         items: vec![Item::Fn(FnDecl {
             sig: FnSig {
+                namespace: Vec::new(),
+                visibility: sal_core::Visibility::Public,
                 name: name.to_string(),
                 params: vec![Param {
                     mode: ParamMode::Read,
@@ -245,6 +247,8 @@ fn aliased_and_scalar_edit_params_fail_closed() {
         items: vec![
             Item::Fn(FnDecl {
                 sig: FnSig {
+                    namespace: Vec::new(),
+                    visibility: sal_core::Visibility::Public,
                     name: "swap".to_string(),
                     params: vec![p("a"), p("b")],
                     ret: TypeExpr::named("Int"),
@@ -256,6 +260,8 @@ fn aliased_and_scalar_edit_params_fail_closed() {
             }),
             Item::Fn(FnDecl {
                 sig: FnSig {
+                    namespace: Vec::new(),
+                    visibility: sal_core::Visibility::Public,
                     name: "caller".to_string(),
                     params: Vec::new(),
                     ret: TypeExpr::named("Int"),

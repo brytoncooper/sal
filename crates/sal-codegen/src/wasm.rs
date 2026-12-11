@@ -2,7 +2,11 @@
 //! Zero-dependency, pure-Rust WebAssembly 1.0 binary emitter for SAL.
 
 mod agg;
+mod agg_eq;
+mod arrays;
+mod bits;
 mod checked;
+mod control;
 mod decimal;
 mod encode;
 mod es_bridge;
@@ -51,6 +55,8 @@ pub struct WasmArtifact {
 pub(crate) enum AggKind {
     Record(String),
     Choice(String),
+    /// Fixed-size `Array<T, N>`: `N` contiguous element slots (8 bytes per scalar).
+    Array(Box<WasmType>, u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +130,13 @@ impl<'a> WasmEnv<'a> {
 
     pub fn lookup_agg(&self, ty: &TypeExpr) -> Option<AggKind> {
         match self.peel_unit(ty) {
+            TypeExpr::Array { elem, size } => {
+                let elem = match self.lookup_agg(elem) {
+                    Some(kind) => WasmType::Agg(kind),
+                    None => WasmType::Scalar(self.scalar_kind(elem)?),
+                };
+                Some(AggKind::Array(Box::new(elem), u32::try_from(*size).ok()?))
+            }
             TypeExpr::Named(n) if self.shapes.contains_key(n) => Some(AggKind::Record(n.clone())),
             TypeExpr::Named(n) if self.choices.contains_key(n) => Some(AggKind::Choice(n.clone())),
             _ => None,
@@ -155,6 +168,9 @@ impl<'a> WasmEnv<'a> {
             AggKind::Choice(n) => self.choices.get(n).map(|c| c.byte_len).ok_or_else(|| {
                 WasmError::Lower { function: n.clone(), message: format!("unknown choice `{n}`") }
             }),
+            AggKind::Array(elem, len) => self.elem_stride(elem)?.checked_mul(*len).ok_or_else(|| {
+                WasmError::Lower { function: "<type>".to_string(), message: "array byte size overflow".to_string() }
+            }),
         }
     }
 
@@ -168,6 +184,7 @@ impl<'a> WasmEnv<'a> {
 
     pub fn agg_contains_decimal(&self, kind: &AggKind) -> bool {
         match kind {
+            AggKind::Array(elem, _) => self.type_contains_decimal(elem),
             AggKind::Record(n) => self.shapes.get(n).is_some_and(|s| {
                 s.order.iter().any(|(_, slot)| self.type_contains_decimal(&slot.ty))
             }),
@@ -301,7 +318,9 @@ impl<'a> WasmEnv<'a> {
                 .ok_or_else(|| WasmError::Module(format!("unknown WASM import `{sym}`")))?;
             let type_idx = intern_func_type(&mut types, ft);
             import_indices.insert(sym.clone(), imports.len() as u32);
-            imports.push(ImportFunc { module: "env", name: sym.clone(), type_idx });
+            // Namespaced externs import their bare symbol, matching the JIT / AOT / LLVM linkers.
+            let name = sym.rsplit("::").next().unwrap_or(sym).to_string();
+            imports.push(ImportFunc { module: "env", name, type_idx });
         }
         let import_count = imports.len() as u32;
         let mut bodies: Vec<FuncBody> = Vec::with_capacity(raw_bodies.len());
@@ -365,8 +384,12 @@ impl<'a> WasmEnv<'a> {
 }
 
 /// Compile a type-checked SAL [`Module`] directly to a WebAssembly 1.0 binary.
+/// Namespaces are resolved first (exports keep their qualified `a::b::name`) and `test`
+/// items are skipped.
 pub fn compile_module_wasm(module: &Module) -> Result<WasmArtifact, WasmError> {
     let start = Instant::now();
+    let resolved = sal_core::checker::resolve_module(module);
+    let module = &resolved;
     let mut units: BTreeMap<String, TypeExpr> = BTreeMap::new();
     let mut record_decls: Vec<&RecordDecl> = Vec::new();
     let mut choice_decls: Vec<&ChoiceDecl> = Vec::new();
@@ -381,7 +404,7 @@ pub fn compile_module_wasm(module: &Module) -> Result<WasmArtifact, WasmError> {
             Item::Choice(c) => choice_decls.push(c),
             Item::ExternFn(e) => extern_decls.push(e),
             Item::Fn(f) => fn_decls.push(f),
-            Item::Interface(_) => {}
+            Item::Interface(_) | Item::Test(_) => {}
         }
     }
 

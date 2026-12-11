@@ -7,6 +7,9 @@ mod js_expr;
 #[path = "js_runtime.rs"]
 mod js_runtime;
 
+#[path = "js_p111.rs"]
+mod js_p111;
+
 use super::contracts::{lower_fn_contracts, stmts_always_returns};
 use super::{EmitContext, EmitError, choice_has_payload, unsupported};
 use js_runtime::{emit_js_ensures_checks, emit_js_entry_contracts, emit_js_return, js_ident};
@@ -27,6 +30,8 @@ pub struct JsFnState<'a> {
     ensures: &'a [Expr],
     result_name: &'a str,
     match_seq: usize,
+    /// Enclosing loops; loop `d` is labelled `sal_loop{d}` so `break` escapes a `switch`.
+    loop_depth: usize,
 }
 
 fn emit_js_choice_match(
@@ -207,14 +212,22 @@ fn emit_js_stmt(
             }
             let _ = writeln!(out, "{pad}}}");
         }
+        Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` range without an integer type")),
+        Stmt::Break(_) | Stmt::Continue(_) => {
+            let depth = st.loop_depth.checked_sub(1).ok_or_else(|| unsupported(TARGET, "`break` / `continue` outside a loop"))?;
+            let kw = if matches!(stmt, Stmt::Break(_)) { "break" } else { "continue" };
+            let _ = writeln!(out, "{pad}{kw} sal_loop{depth};");
+        }
         Stmt::While { cond, body, .. } => {
             let b = TypeExpr::named("Bool");
             let c = emit_js_expr(cond, Some(&b), st.ctx, &st.locals)?;
-            let _ = writeln!(out, "{pad}while ({c}) {{");
+            let _ = writeln!(out, "{pad}sal_loop{}: while ({c}) {{", st.loop_depth);
             let saved = st.locals.clone();
+            st.loop_depth += 1;
             for s in body {
                 emit_js_stmt(out, s, indent + 2, st)?;
             }
+            st.loop_depth -= 1;
             st.locals = saved;
             let _ = writeln!(out, "{pad}}}");
         }
@@ -265,6 +278,7 @@ pub fn emit_js_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(),
         ensures: &lc.ensures,
         result_name: &lc.result_name,
         match_seq: 0,
+        loop_depth: 0,
     };
     if !lc.requires.is_empty() || !lc.old_bindings.is_empty() {
         emit_js_entry_contracts(out, &lc, &mut st)?;
@@ -357,6 +371,8 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
             Item::Choice(c) => emit_js_choice(&mut out, c, ctx)?,
             Item::Fn(f) => emit_js_fn(&mut out, f, ctx)?,
             Item::ExternFn(sig) => return Err(unsupported(TARGET, format!("extern function `{}`", sig.name))),
+            // Tests run only in the interpreter; targets never emit them.
+            Item::Test(_) => {}
             Item::Interface(i) => return Err(unsupported(TARGET, format!("interface `{}`", i.name))),
         }
     }

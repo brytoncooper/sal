@@ -226,6 +226,8 @@ fn lexes_extern_and_try_keywords_and_preserves_hints() {
 fn extern_fn_item_metadata_contract_and_typecheck() {
     let sp = Span::new(1, 1);
     let sig = FnSig {
+        namespace: Vec::new(),
+        visibility: sal_core::Visibility::Public,
         name: "c_abs".to_string(),
         params: vec![Param { mode: ParamMode::Read, name: "x".to_string(), ty: TypeExpr::named("Int"), span: sp }],
         ret: TypeExpr::named("Int"),
@@ -242,6 +244,8 @@ fn extern_fn_item_metadata_contract_and_typecheck() {
 
     let caller = Item::Fn(FnDecl {
         sig: FnSig {
+            namespace: Vec::new(),
+            visibility: sal_core::Visibility::Public,
             name: "useAbs".to_string(),
             params: vec![],
             ret: TypeExpr::named("Int"),
@@ -267,6 +271,8 @@ fn try_expr_unwraps_result_and_option_and_rejects_plain_type() {
     let make_fn = |param_ty: TypeExpr, ret_ty: TypeExpr| {
         Item::Fn(FnDecl {
             sig: FnSig {
+                namespace: Vec::new(),
+                visibility: sal_core::Visibility::Public,
                 name: "unwrapIt".to_string(),
                 params: vec![Param { mode: ParamMode::Read, name: "v".to_string(), ty: param_ty, span: sp }],
                 ret: ret_ty,
@@ -293,7 +299,7 @@ fn try_expr_unwraps_result_and_option_and_rejects_plain_type() {
     assert!(has_diag(&err_ret, "requires enclosing function"), "{:?}", err_ret.diagnostics);
     let err = check_module(&Module { items: vec![make_fn(TypeExpr::named("Int"), TypeExpr::named("Int"))] }).expect_err("must reject try Int");
     assert!(has_diag(&err, "`try` requires"), "{:?}", err.diagnostics);
-    let ext_with_ref = Item::ExternFn(FnSig { name: "custom".to_string(), params: vec![], ret: TypeExpr::named("Cents"), effects: EffectSet::none(), span: sp });
+    let ext_with_ref = Item::ExternFn(FnSig { namespace: Vec::new(), visibility: sal_core::Visibility::Public, name: "custom".to_string(), params: vec![], ret: TypeExpr::named("Cents"), effects: EffectSet::none(), span: sp });
     assert!(extract_refs(&ext_with_ref).contains(&SymbolRef { name: "Cents".to_string(), kind: SymbolRefKind::TypeRef }));
 }
 

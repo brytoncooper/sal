@@ -27,6 +27,10 @@ fn emit_binary_expr(
     rhs: &Expr,
     hint: Option<WasmScalar>,
 ) -> Result<WasmScalar, WasmError> {
+    if op.is_bitwise() {
+        // @sace-calls emit_bitwise_op
+        return emitter.emit_bitwise_op(op, lhs, rhs, hint);
+    }
     if matches!(op, BinOp::And | BinOp::Or) {
         let _ = emitter.emit_expr(lhs)?;
         emitter.code.i64_const(0);
@@ -87,6 +91,10 @@ pub fn emit_unary_expr(
     expr: &Expr,
     hint: Option<WasmScalar>,
 ) -> Result<WasmScalar, WasmError> {
+    if matches!(op, UnaryOp::BitNot) {
+        // @sace-calls emit_bit_not
+        return emitter.emit_bit_not(expr, hint);
+    }
     if matches!(op, UnaryOp::Neg) {
         if let Expr::IntLit(n, _) = expr {
             let neg_val = n.checked_neg().ok_or_else(|| WasmError::Lower {
@@ -198,6 +206,10 @@ impl<'a> WasmEmitter<'a> {
         args: &[CallArg],
         sret: Option<&MemLoc>,
     ) -> Result<Option<WasmScalar>, WasmError> {
+        // @sace-calls emit_intrinsic_call
+        if let Some(scalar) = self.emit_intrinsic_call(callee, args, None)? {
+            return Ok(Some(scalar));
+        }
         if let Some(target) = self.env.fns.get(callee).cloned() {
             let writebacks = self.emit_call_args(callee, &target.decl.sig.params, args, false)?;
             if let Some(dst) = sret {
@@ -339,12 +351,14 @@ impl<'a> WasmEmitter<'a> {
                 self.code.load_val(wasm_val_type(scalar), off);
                 Ok(scalar)
             }
-            Expr::Call { callee, args, .. } => self
-                .emit_invoke(callee, args, None)?
-                .ok_or_else(|| WasmError::Lower {
-                    function: self.fn_name.to_string(),
-                    message: format!("call to `{callee}` does not yield a scalar value"),
-                }),
+            Expr::Call { callee, args, .. } => match self.emit_intrinsic_call(callee, args, hint)? {
+                Some(scalar) => Ok(scalar),
+                None => self.emit_invoke(callee, args, None)?
+                    .ok_or_else(|| WasmError::Lower {
+                        function: self.fn_name.to_string(),
+                        message: format!("call to `{callee}` does not yield a scalar value"),
+                    }),
+            },
             Expr::Old { expr: inner, .. } => {
                 if let Some(binding) =
                     self.old_bindings.get(&crate::jit::contracts::old_expr_key(expr)).cloned()
@@ -362,6 +376,8 @@ impl<'a> WasmEmitter<'a> {
                     self.fail("`old(...)` is only valid inside `ensures` contracts")
                 }
             }
+            // @sace-calls emit_branch_value
+            Expr::If { .. } | Expr::Match { .. } => self.emit_branch_value(expr, hint),
             _ => self.fail("unsupported expression in WebAssembly 1.0 backend"),
         }
     }

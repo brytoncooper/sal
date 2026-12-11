@@ -9,11 +9,16 @@ mod kotlin_expr;
 #[path = "kotlin_rt.rs"]
 mod kotlin_rt;
 
+#[path = "kotlin_p111.rs"]
+mod kotlin_p111;
+
+#[path = "kotlin_agg.rs"]
+mod kotlin_agg;
+
 use super::contracts::{lower_fn_contracts, stmts_always_returns};
 use super::{EmitContext, EmitError, unsupported};
-use sal_core::ast::{
-    ChoiceDecl, Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, RecordDecl, Stmt, TypeExpr,
-};
+use kotlin_agg::{KT_EQ_RT, emit_kt_choice, emit_kt_record, kt_copy_value};
+use sal_core::ast::{Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const TARGET: &str = "kotlin";
@@ -36,6 +41,8 @@ pub struct KtFnCtx<'a> {
     pub ensures: &'a [Expr],
     pub result_name: &'a str,
     pub match_seq: usize,
+    /// Enclosing loops; loop `d` is labelled `salLoop{d}@` so `break` escapes a `when`.
+    pub loop_depth: usize,
 }
 
 pub fn kt_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
@@ -163,11 +170,8 @@ pub fn emit_kt_match(
                         if b != "_" {
                             let fty = kt_type(&f.ty, fc.ctx)?;
                             let fname = kt_ident(&f.name);
-                            let rhs = if fc.ctx.is_record_type(&f.ty) {
-                                format!("{tmp}.{fname}.deepCopy()")
-                            } else {
-                                format!("{tmp}.{fname}")
-                            };
+                            // Payload records and arrays are copied out: bindings own their value.
+                            let rhs = kt_copy_value(&format!("{tmp}.{fname}"), &f.ty, fc.ctx);
                             let _ = writeln!(out, "{pad}        val {}: {fty} = {rhs}", kt_ident(b));
                             fc.locals.insert(b.clone(), f.ty.clone());
                             fc.edit_records.remove(b.as_str());
@@ -227,7 +231,11 @@ pub fn emit_kt_stmt(
             if let Expr::Var(v, _) = target
                 && fc.edit_records.contains(v.as_str())
             {
-                let _ = writeln!(out, "{pad}{}.assignFrom({raw})", kt_ident(v));
+                // `edit` arrays are shared references: whole assignment copies the elements in.
+                let _ = match tgt_ty.as_ref().filter(|t| fc.ctx.array_parts(t).is_some()) {
+                    Some(ty) => writeln!(out, "{pad}{}.copyInto({})", kotlin_call::kt_copy_if_record(value, ty, raw, fc.ctx), kt_ident(v)),
+                    None => writeln!(out, "{pad}{}.assignFrom({raw})", kt_ident(v)),
+                };
             } else {
                 let lhs = kotlin_expr::emit_kt_expr(target, None, fc.ctx, &fc.locals)?;
                 let rhs = match tgt_ty.as_ref() {
@@ -240,14 +248,22 @@ pub fn emit_kt_stmt(
         Stmt::If { cond, then_body, else_body, .. } => {
             emit_kt_if(out, cond, then_body, else_body, indent, false, fc)?;
         }
+        Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` range without an integer type")),
+        Stmt::Break(_) | Stmt::Continue(_) => {
+            let depth = fc.loop_depth.checked_sub(1).ok_or_else(|| unsupported(TARGET, "`break` / `continue` outside a loop"))?;
+            let kw = if matches!(stmt, Stmt::Break(_)) { "break" } else { "continue" };
+            let _ = writeln!(out, "{pad}{kw}@salLoop{depth}");
+        }
         Stmt::While { cond, body, .. } => {
             let c = kotlin_expr::emit_kt_expr(cond, Some(&TypeExpr::named("Bool")), fc.ctx, &fc.locals)?;
-            let _ = writeln!(out, "{pad}while ({c}) {{");
+            let _ = writeln!(out, "{pad}salLoop{}@ while ({c}) {{", fc.loop_depth);
             let saved = fc.locals.clone();
             let saved_e = fc.edit_records.clone();
+            fc.loop_depth += 1;
             for s in body {
                 emit_kt_stmt(out, s, indent + 4, fc)?;
             }
+            fc.loop_depth -= 1;
             fc.locals = saved;
             fc.edit_records = saved_e;
             let _ = writeln!(out, "{pad}}}");
@@ -276,6 +292,7 @@ pub fn emit_kt_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(),
         ensures: &lc.ensures,
         result_name: &lc.result_name,
         match_seq: 0,
+        loop_depth: 0,
     };
     let mut params = Vec::with_capacity(f.sig.params.len());
     for p in &f.sig.params {
@@ -309,63 +326,11 @@ pub fn emit_kt_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(),
     Ok(())
 }
 
-pub fn emit_kt_record(out: &mut String, r: &RecordDecl, ctx: &EmitContext) -> Result<(), EmitError> {
-    let rname = kt_ident(&r.name);
-    let mut fields = Vec::with_capacity(r.fields.len());
-    let mut nested = Vec::new();
-    let mut assigns = Vec::with_capacity(r.fields.len());
-    for f in &r.fields {
-        let ft = kt_type(&f.ty, ctx)?;
-        let fname = kt_ident(&f.name);
-        fields.push(format!("    var {fname}: {ft}"));
-        if ctx.is_record_type(&f.ty) {
-            nested.push(format!("{fname} = {fname}.deepCopy()"));
-            assigns.push(format!("        this.{fname} = src.{fname}.deepCopy()"));
-        } else {
-            assigns.push(format!("        this.{fname} = src.{fname}"));
-        }
-    }
-    if fields.is_empty() {
-        let _ = writeln!(
-            out,
-            "class {rname} {{\n    fun deepCopy(): {rname} = {rname}()\n    fun assignFrom(src: {rname}) {{ if (src === this) return }}\n}}\n",
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "data class {rname}(\n{}\n) {{\n    fun deepCopy(): {rname} = copy({})\n    fun assignFrom(src: {rname}) {{\n        if (src === this) return\n{}\n    }}\n}}\n",
-            fields.join(",\n"),
-            nested.join(", "),
-            assigns.join("\n")
-        );
-    }
-    Ok(())
-}
-
-pub fn emit_kt_choice(out: &mut String, c: &ChoiceDecl, ctx: &EmitContext) -> Result<(), EmitError> {
-    let cname = kt_ident(&c.name);
-    let _ = writeln!(out, "sealed class {cname} {{");
-    for v in &c.variants {
-        let vname = kt_ident(&v.name);
-        if v.fields.is_empty() {
-            let _ = writeln!(out, "    data object {vname} : {cname}()");
-        } else {
-            let mut fs = Vec::with_capacity(v.fields.len());
-            for f in &v.fields {
-                fs.push(format!("val {}: {}", kt_ident(&f.name), kt_type(&f.ty, ctx)?));
-            }
-            let _ = writeln!(out, "    data class {vname}({}) : {cname}()", fs.join(", "));
-        }
-    }
-    out.push_str("}\n\n");
-    Ok(())
-}
-
 pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     // Check parameter modes before a caller can report a secondary alias error.
     for sig in ctx.functions.values() {
         for p in &sig.params {
-            if p.mode == ParamMode::Edit && !ctx.is_record_type(&p.ty) {
+            if p.mode == ParamMode::Edit && !ctx.is_record_type(&p.ty) && ctx.array_parts(&p.ty).is_none() {
                 return Err(unsupported(TARGET, format!("scalar `edit` parameter `{}`", p.name)));
             }
         }
@@ -383,6 +348,9 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
         if uses_dec {
             kotlin_rt::emit_kt_decimal_rt(&mut out);
         }
+    }
+    if has_fn || items.iter().any(|i| matches!(i, Item::Record(_) | Item::Choice(_))) {
+        out.push_str(KT_EQ_RT);
     }
     for &item in items {
         match item {
@@ -405,6 +373,8 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
                     params.join(", ")
                 );
             }
+            // Tests run only in the interpreter; targets never emit them.
+            Item::Test(_) => {}
             Item::Interface(i) => {
                 return Err(unsupported(TARGET, format!("interface `{}`", i.name)));
             }

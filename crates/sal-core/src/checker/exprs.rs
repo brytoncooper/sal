@@ -1,10 +1,13 @@
+use super::arrays::check_array_lit;
+use super::binary::check_binary_expr;
+use super::bitwise::check_bit_not;
+use super::branch_expr::{branch_expr_may_exit, check_branch_expr, collect_branch_root_vars};
 use super::builtins::check_builtin_variant_var;
 use super::const_eval::{
     check_const_int_for_type, check_float_literal, check_int_literal, check_old_expr, check_try_expr,
 };
-use super::table;
 use super::{FnChecker, MAX_CHECK_DEPTH};
-use crate::ast::{BinOp, Expr, Span, TypeExpr, UnaryOp};
+use crate::ast::{Expr, Span, TypeExpr, UnaryOp};
 use crate::numeric::IntWidth;
 use std::collections::BTreeSet;
 
@@ -33,6 +36,8 @@ pub(super) fn expr_contains_try(expr: &Expr) -> bool {
         Expr::MethodCall { receiver, args, .. } => {
             expr_contains_try(receiver) || args.iter().any(|a| expr_contains_try(&a.expr))
         }
+        // @sace-calls branch_expr_may_exit
+        Expr::If { .. } | Expr::Match { .. } | Expr::ArrayLit { .. } => branch_expr_may_exit(expr),
     }
 }
 
@@ -51,152 +56,14 @@ pub(super) fn collect_expr_root_vars(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_root_vars(lhs, out);
             collect_expr_root_vars(rhs, out);
         }
-        Expr::Call { args, .. } => {
-            for arg in args {
-                collect_expr_root_vars(&arg.expr, out);
-            }
-        }
+        Expr::Call { args, .. } => args.iter().for_each(|a| collect_expr_root_vars(&a.expr, out)),
         Expr::MethodCall { receiver, args, .. } => {
             collect_expr_root_vars(receiver, out);
-            for arg in args {
-                collect_expr_root_vars(&arg.expr, out);
-            }
+            args.iter().for_each(|a| collect_expr_root_vars(&a.expr, out));
         }
-        Expr::IntLit(_, _)
-        | Expr::FloatLit(_, _, _)
-        | Expr::BoolLit(_, _)
-        | Expr::StrLit(_, _) => {}
-    }
-}
-
-fn check_binary_operands(
-    checker: &mut FnChecker<'_>,
-    lhs: &Expr,
-    rhs: &Expr,
-    num_hint: Option<&TypeExpr>,
-) -> Option<(TypeExpr, TypeExpr)> {
-    fn hint_priority(expr: &Expr) -> u8 {
-        match expr {
-            Expr::Var(n, _) if n == "None" => 2,
-            Expr::Call { callee, .. } if matches!(callee.as_str(), "None" | "Ok" | "Err") => 2,
-            Expr::Call { callee, args, .. } if callee == "Some" => {
-                args.iter().map(|a| hint_priority(&a.expr)).max().unwrap_or(0)
-            }
-            _ if expr.is_untyped_numeric() => 1,
-            _ => 0,
-        }
-    }
-    if num_hint.is_none() && hint_priority(lhs) > hint_priority(rhs) {
-        let rt = checker.check_expr(rhs)?;
-        let lt = checker.check_expr_expected(lhs, Some(&rt))?;
-        Some((lt, rt))
-    } else {
-        let lt = checker.check_expr_expected(lhs, num_hint)?;
-        let r_hint = if checker.table.is_numeric_type(&lt)
-            || matches!(&lt, TypeExpr::Generic { name, .. } if name == "Option" || name == "Result")
-        {
-            Some(&lt)
-        } else {
-            num_hint
-        };
-        let rt = checker.check_expr_expected(rhs, r_hint)?;
-        Some((lt, rt))
-    }
-}
-
-fn check_binary_expr(
-    checker: &mut FnChecker<'_>,
-    full_expr: &Expr,
-    op: BinOp,
-    lhs: &Expr,
-    rhs: &Expr,
-    span: Span,
-    expected: Option<&TypeExpr>,
-) -> Option<TypeExpr> {
-    match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-            let num_hint = expected.filter(|t| checker.table.is_numeric_type(t));
-            let (lt, rt) = check_binary_operands(checker, lhs, rhs, num_hint)?;
-            if !checker.table.types_equal(&lt, &rt) {
-                checker.push(
-                    span,
-                    format!("cannot apply `{op}` to mismatched types `{lt}` and `{rt}`"),
-                    Some("convert widths or units explicitly with `as` if intended".to_string()),
-                );
-                return None;
-            }
-            if !checker.table.is_numeric_type(&lt) {
-                checker.push(span, format!("arithmetic operator `{op}` requires numeric type, got `{lt}`"), None);
-                return None;
-            }
-            if matches!(op, BinOp::Div | BinOp::Rem)
-                && matches!(
-                    &lt,
-                    TypeExpr::Named(n)
-                        if n == "Decimal"
-                            || checker.table.units.get(n).is_some_and(|u| u.base == TypeExpr::named("Decimal"))
-                )
-            {
-                checker.push(span, format!("operator `{op}` is not supported on exact `Decimal` without explicit rounding"), None);
-                return None;
-            }
-            if !check_const_int_for_type(checker, full_expr, &lt, span) {
-                return None;
-            }
-            Some(lt)
-        }
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let (lt, rt) = check_binary_operands(checker, lhs, rhs, None)?;
-            if table::contains_secret(checker.table, &lt)
-                || table::contains_secret(checker.table, &rt)
-            {
-                checker.push(
-                    span,
-                    format!("information-flow violation: cannot compare secret-containing values `{lt}` and `{rt}` with `{op}`"),
-                    Some("declassify or verify secrets via a constant-time boundary helper".to_string()),
-                );
-                return None;
-            }
-            if matches!(op, BinOp::Eq | BinOp::Ne) {
-                if checker.table.is_must_type(&lt) || checker.table.is_must_type(&rt) {
-                    checker.push(
-                        span,
-                        format!("cannot compare linear `must` values `{lt}` and `{rt}` with `{op}`"),
-                        Some("pattern-match or destructure linear `must` values instead of comparing them".to_string()),
-                    );
-                    return None;
-                }
-                if !checker.table.types_equal(&lt, &rt) {
-                    checker.push(span, format!("cannot compare `{lt}` and `{rt}` with `{op}`"), None);
-                    return None;
-                }
-            } else if !checker.table.types_equal(&lt, &rt) || !checker.table.is_numeric_type(&lt) {
-                checker.push(span, format!("ordering `{op}` requires matching numeric types, got `{lt}` and `{rt}`"), None);
-                return None;
-            }
-            Some(TypeExpr::named("Bool"))
-        }
-        BinOp::And | BinOp::Or => {
-            let lt = checker.check_expr(lhs);
-            let before_rhs = checker.moved_ids.clone();
-            let rt = checker.check_expr(rhs);
-            if checker.moved_ids != before_rhs {
-                checker.push(
-                    rhs.span(),
-                    format!("cannot move (`take`) a value inside the right-hand side of short-circuit `{op}`"),
-                    Some("move linear values outside short-circuit logical expressions".to_string()),
-                );
-                checker.moved_ids = before_rhs;
-            }
-            let (Some(lt), Some(rt)) = (lt, rt) else {
-                return None;
-            };
-            if lt != TypeExpr::named("Bool") || rt != TypeExpr::named("Bool") {
-                checker.push(span, format!("logical `{op}` requires `Bool` operands, got `{lt}` and `{rt}`"), None);
-                return None;
-            }
-            Some(TypeExpr::named("Bool"))
-        }
+        // @sace-calls collect_branch_root_vars
+        Expr::If { .. } | Expr::Match { .. } | Expr::ArrayLit { .. } => collect_branch_root_vars(expr, out),
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) => {}
     }
 }
 
@@ -344,6 +211,8 @@ impl<'a> FnChecker<'a> {
                 }
                 Some(TypeExpr::named("Bool"))
             }
+            // @sace-calls check_bit_not
+            UnaryOp::BitNot => check_bit_not(self, expr, span, expected),
         }
     }
 
@@ -409,6 +278,7 @@ impl<'a> FnChecker<'a> {
             Expr::Unary { op, expr: inner, span } => {
                 self.check_unary(expr, *op, inner, *span, expected)
             }
+            // @sace-calls check_binary_expr
             Expr::Binary { op, lhs, rhs, span } => {
                 check_binary_expr(self, expr, *op, lhs, rhs, *span, expected)
             }
@@ -424,6 +294,10 @@ impl<'a> FnChecker<'a> {
                 self.check_no_unconsumed_must(*span);
                 ty
             }
+            // @sace-calls check_branch_expr
+            Expr::If { .. } | Expr::Match { .. } => check_branch_expr(self, expr, expected),
+            // @sace-calls check_array_lit
+            Expr::ArrayLit { elements, span } => check_array_lit(self, elements, *span, expected),
         };
         self.depth = self.depth.saturating_sub(1);
         let is_local_place = expr.root_var().is_some_and(|root| self.locals.contains_key(root));

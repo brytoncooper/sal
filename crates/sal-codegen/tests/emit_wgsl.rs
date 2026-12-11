@@ -211,6 +211,8 @@ fn rejects_gpu_illegal_types_and_items() {
     let zero_arr = Module {
         items: vec![Item::Fn(FnDecl {
             sig: FnSig {
+                namespace: Vec::new(),
+                visibility: sal_core::Visibility::Public,
                 name: "z".to_string(),
                 params: vec![Param {
                     mode: ParamMode::Read,
@@ -271,6 +273,8 @@ fn rejects_aliased_edit_arguments() {
         items: vec![
             Item::Fn(FnDecl {
                 sig: FnSig {
+                    namespace: Vec::new(),
+                    visibility: sal_core::Visibility::Public,
                     name: "swapF32".to_string(),
                     params: vec![edit_param("a"), edit_param("b")],
                     ret: TypeExpr::named("Unit"),
@@ -282,6 +286,8 @@ fn rejects_aliased_edit_arguments() {
             }),
             Item::Fn(FnDecl {
                 sig: FnSig {
+                    namespace: Vec::new(),
+                    visibility: sal_core::Visibility::Public,
                     name: "caller".to_string(),
                     params: Vec::new(),
                     ret: TypeExpr::named("Float32"),

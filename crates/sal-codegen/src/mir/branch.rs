@@ -1,0 +1,251 @@
+//! Expression-valued `if` / `match`, lazy `&&` / `||`, and evaluation-order-preserving spills.
+//!
+//! A branch expression becomes preamble statements: a fresh `let $br: T` followed by a
+//! structured `If` / `Match` whose non-diverging branches end in `$br = <tail>`; the expression
+//! itself is then just `$br`. When every branch diverges (`return` / `break` / `continue`) only
+//! the `If` / `Match` is emitted and the dead remainder is skipped by `lowered_ends`.
+//!
+//! Because preambles run before the statement that uses them, any operand lowered *earlier*
+//! than a preamble-producing sibling is first spilled into a `$t` temporary at the preamble's
+//! start ([`FnLower::spill_exprs`]), so left-to-right evaluation order is preserved. A `&&` /
+//! `||` right operand that needs a preamble is guarded by an `If` and never runs eagerly.
+
+use super::lower::{FnLower, not};
+use super::stmt::{choice_of, lowered_ends};
+use super::{MirArm, MirError, MirExpr, MirExprKind, MirPlace, MirStmt, MirType, ScalarRepr};
+use sal_core::ast::{BinOp, Expr, Stmt};
+use std::collections::BTreeMap;
+
+/// Live branch result: the lowered tail and, for an untyped literal tail, its source (re-typed
+/// against the joined branch type, which is always safe because literals reference no locals).
+struct BranchValue<'e> {
+    value: MirExpr,
+    literal: Option<&'e Expr>,
+}
+
+/// Lowered branch body and its value (`None` when the branch diverges).
+type Branch<'e> = (Vec<MirStmt>, Option<BranchValue<'e>>);
+
+/// Values that cannot change between their lowering point and a later preamble: constants and
+/// compiler temporaries (`$`-prefixed locals are written once, before any read).
+fn is_stable(e: &MirExpr) -> bool {
+    match &e.kind {
+        MirExprKind::Int(_) | MirExprKind::Float(_) | MirExprKind::Bool(_) | MirExprKind::Zero => true,
+        MirExprKind::Local(name) => name.starts_with('$'),
+        _ => false,
+    }
+}
+
+/// Placeholder for an expression whose preamble already diverged (it is never evaluated).
+pub(super) fn dead_value(hint: Option<&MirType>) -> MirExpr {
+    MirExpr::new(hint.cloned().unwrap_or(MirType::Unit), MirExprKind::Zero)
+}
+
+// @sace-calls not
+/// `e` as a canonical `0` / `1` Bool.
+pub(super) fn truth(e: MirExpr) -> MirExpr {
+    if e.ty == MirType::Bool { e } else { not(not(e)) }
+}
+
+impl FnLower<'_, '_> {
+    // @sace-calls is_stable
+    /// Spill every unstable value in `vals` (all lowered before the preamble starting at `mark`)
+    /// into `$t` temporaries inserted at `mark`, in order. No-op if nothing was emitted.
+    pub(super) fn spill_exprs<'x>(&mut self, mark: usize, vals: impl IntoIterator<Item = &'x mut MirExpr>) {
+        if self.pre.len() == mark {
+            return;
+        }
+        let mut at = mark;
+        for v in vals {
+            if is_stable(v) {
+                continue;
+            }
+            let name = self.fresh("$t");
+            let ty = v.ty.clone();
+            let value = std::mem::replace(v, MirExpr::new(ty.clone(), MirExprKind::Local(name.clone())));
+            self.pre.insert(at, MirStmt::Let { name, ty, value });
+            at += 1;
+        }
+    }
+
+    // @sace-calls spill_exprs
+    /// Single-value [`Self::spill_exprs`].
+    pub(super) fn spill_at(&mut self, mark: usize, mut e: MirExpr) -> MirExpr {
+        self.spill_exprs(mark, std::iter::once(&mut e));
+        e
+    }
+
+    // @sace-calls is_stable
+    /// Bind `e` to a `$t` temporary (at the end of the preamble) unless it is already stable.
+    pub(super) fn spill_value(&mut self, e: MirExpr) -> MirExpr {
+        if is_stable(&e) {
+            return e;
+        }
+        let name = self.fresh("$t");
+        let ty = e.ty.clone();
+        self.pre.push(MirStmt::Let { name: name.clone(), ty: ty.clone(), value: e });
+        MirExpr::new(ty, MirExprKind::Local(name))
+    }
+
+    // @sace-calls branch_stmts
+    /// Lower an `Expr::If` / `Expr::Match` into preamble statements; returns the result value.
+    pub(super) fn lower_branch_expr(&mut self, e: &Expr, hint: Option<&MirType>) -> Result<MirExpr, MirError> {
+        let outer = std::mem::take(&mut self.pre);
+        let res = self.branch_stmts(e, hint);
+        let stmts = std::mem::replace(&mut self.pre, outer);
+        self.pre.extend(stmts);
+        res
+    }
+
+    // @sace-calls choice_of
+    // @sace-calls lower_pattern
+    // @sace-calls lower_cond
+    // @sace-calls value_body
+    // @sace-calls join
+    // @sace-calls dead_value
+    // @sace-calls lowered_ends
+    fn branch_stmts(&mut self, e: &Expr, hint: Option<&MirType>) -> Result<MirExpr, MirError> {
+        match e {
+            Expr::If { cond, then_body, else_body, .. } => {
+                let cond = self.lower_cond(cond)?;
+                if lowered_ends(&self.pre) {
+                    return Ok(dead_value(hint));
+                }
+                let head = std::mem::take(&mut self.pre);
+                let mut branches = vec![self.value_body(then_body, hint)?, self.value_body(else_body, hint)?];
+                let (decl, value) = self.join(&mut branches, hint)?;
+                let mut bodies = branches.into_iter().map(|(b, _)| b);
+                let (then_body, else_body) = (bodies.next().unwrap_or_default(), bodies.next().unwrap_or_default());
+                self.pre = head;
+                self.pre.extend(decl);
+                self.pre.push(MirStmt::If { cond, then_body, else_body });
+                Ok(value)
+            }
+            Expr::Match { scrutinee, arms, .. } => {
+                let scrutinee = self.lower_expr(scrutinee, None)?;
+                if lowered_ends(&self.pre) {
+                    return Ok(dead_value(hint));
+                }
+                let head = std::mem::take(&mut self.pre);
+                let m = self.m;
+                let choice = choice_of(&m.tys, &scrutinee.ty);
+                let (mut patterns, mut branches) = (Vec::new(), Vec::new());
+                for arm in arms {
+                    self.scopes.push(BTreeMap::new());
+                    let res = self.lower_pattern(&arm.pattern, choice).and_then(|p| self.value_body(&arm.body, hint).map(|b| (p, b)));
+                    self.scopes.pop();
+                    let (pattern, branch) = res?;
+                    let wildcard = pattern == super::MirPattern::Wildcard;
+                    patterns.push(pattern);
+                    branches.push(branch);
+                    if wildcard {
+                        break;
+                    }
+                }
+                let (decl, value) = self.join(&mut branches, hint)?;
+                let arms = patterns.into_iter().zip(branches).map(|(pattern, (body, _))| MirArm { pattern, body }).collect();
+                self.pre = head;
+                self.pre.extend(decl);
+                self.pre.push(MirStmt::Match { scrutinee, arms });
+                Ok(value)
+            }
+            _ => self.err("expected an `if` / `match` expression"),
+        }
+    }
+
+    // @sace-calls value_tail
+    /// Lower one branch in its own scope: leading statements, then the value tail.
+    fn value_body<'e>(&mut self, body: &'e [Stmt], hint: Option<&MirType>) -> Result<Branch<'e>, MirError> {
+        self.scopes.push(BTreeMap::new());
+        let mut out = Vec::new();
+        let res = self.value_tail(body, hint, &mut out);
+        self.scopes.pop();
+        Ok((out, res?))
+    }
+
+    // @sace-calls lowered_ends
+    // @sace-calls flush
+    // @sace-calls lower_stmts_into
+    fn value_tail<'e>(&mut self, body: &'e [Stmt], hint: Option<&MirType>, out: &mut Vec<MirStmt>) -> Result<Option<BranchValue<'e>>, MirError> {
+        let Some((tail, init)) = body.split_last() else {
+            return self.err("a branch of an `if`/`match` expression must produce a value");
+        };
+        self.lower_stmts_into(init, out)?;
+        if lowered_ends(out) {
+            return Ok(None);
+        }
+        let Stmt::Expr { expr, .. } = tail else {
+            self.lower_stmts_into(std::slice::from_ref(tail), out)?;
+            if !lowered_ends(out) {
+                return self.err("a branch of an `if`/`match` expression must end with a value or diverge");
+            }
+            return Ok(None);
+        };
+        let value = self.lower_expr(expr, hint)?;
+        self.flush(out);
+        if lowered_ends(out) {
+            return Ok(None);
+        }
+        Ok(Some(BranchValue { value, literal: expr.is_untyped_numeric().then_some(expr) }))
+    }
+
+    // @sace-calls dead_value
+    /// Join live branch values into one `$br` local; all-diverging branches yield a dead value.
+    fn join(&mut self, branches: &mut [Branch<'_>], hint: Option<&MirType>) -> Result<(Option<MirStmt>, MirExpr), MirError> {
+        let typed = branches.iter().filter_map(|(_, v)| v.as_ref()).find(|v| v.literal.is_none());
+        let typed = typed.or_else(|| branches.iter().find_map(|(_, v)| v.as_ref()));
+        let Some(ty) = typed.map(|v| v.value.ty.clone()) else {
+            return Ok((None, dead_value(hint)));
+        };
+        let name = self.fresh("$br");
+        let place = MirPlace { local: name.clone(), fields: Vec::new(), ty: ty.clone() };
+        for (body, slot) in branches.iter_mut() {
+            let Some(v) = slot.take() else { continue };
+            let value = match v.literal {
+                Some(lit) if v.value.ty != ty => self.lower_expr(lit, Some(&ty))?,
+                _ => v.value,
+            };
+            if value.ty != ty {
+                return self.err(format!("`if`/`match` expression branches have mismatched types: {ty:?} and {:?}", value.ty));
+            }
+            body.push(MirStmt::Assign { place: place.clone(), value });
+        }
+        let decl = MirStmt::Let { name: name.clone(), ty: ty.clone(), value: MirExpr::new(ty.clone(), MirExprKind::Zero) };
+        Ok((Some(decl), MirExpr::new(ty, MirExprKind::Local(name))))
+    }
+
+    // @sace-calls truth
+    // @sace-calls lowered_ends
+    // @sace-calls not
+    // @sace-calls dead_value
+    /// `&&` / `||`. A right operand needing preamble statements is lowered as
+    /// `let $sc = lhs; if $sc (or `not $sc`) { <rhs preamble>; $sc = rhs }`, so it never runs
+    /// eagerly; otherwise the backend's short-circuit `Binary` is kept.
+    pub(super) fn lower_logical(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<MirExpr, MirError> {
+        let l = self.lower_expr(lhs, None)?;
+        if lowered_ends(&self.pre) {
+            return Ok(dead_value(Some(&MirType::Bool)));
+        }
+        let outer = std::mem::take(&mut self.pre);
+        let r = self.lower_expr(rhs, None);
+        let rhs_pre = std::mem::replace(&mut self.pre, outer);
+        let r = r?;
+        if l.ty.scalar_repr() != Some(ScalarRepr::I64) || r.ty.scalar_repr() != Some(ScalarRepr::I64) {
+            return self.err(format!("logical `{op}` operands must be Bool/Int"));
+        }
+        if rhs_pre.is_empty() {
+            return Ok(MirExpr::new(MirType::Bool, MirExprKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }));
+        }
+        let name = self.fresh("$sc");
+        let flag = MirExpr::new(MirType::Bool, MirExprKind::Local(name.clone()));
+        self.pre.push(MirStmt::Let { name: name.clone(), ty: MirType::Bool, value: truth(l) });
+        let cond = if op == BinOp::And { flag.clone() } else { not(flag.clone()) };
+        let mut then_body = rhs_pre;
+        if !lowered_ends(&then_body) {
+            let place = MirPlace { local: name, fields: Vec::new(), ty: MirType::Bool };
+            then_body.push(MirStmt::Assign { place, value: truth(r) });
+        }
+        self.pre.push(MirStmt::If { cond, then_body, else_body: Vec::new() });
+        Ok(flag)
+    }
+}

@@ -1,14 +1,17 @@
-use super::builtins::{check_array_builtin_call, check_builtin_variant_call};
+use super::alias::{PlaceAccess, record_arg_access};
+use super::bitwise::check_rotate_builtin_call;
+use super::builtins::{check_array_builtin_call, check_assert_builtin_call, check_builtin_variant_call};
 use super::exprs::{collect_expr_root_vars, expr_contains_try};
 use super::{FnChecker, table};
 use crate::ast::{CallArg, Expr, Field, FnSig, Param, ParamMode, Span, TypeExpr};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
-struct CallAliasTracker {
-    edit_roots: BTreeSet<String>,
-    taken_roots: BTreeSet<String>,
-    all_roots: BTreeSet<String>,
+pub(super) struct CallAliasTracker {
+    /// Field-path accesses of the arguments checked so far.
+    pub(super) accesses: Vec<PlaceAccess>,
+    pub(super) taken_roots: BTreeSet<String>,
+    pub(super) all_roots: BTreeSet<String>,
 }
 
 impl<'a> FnChecker<'a> {
@@ -103,89 +106,36 @@ impl<'a> FnChecker<'a> {
         arg_ty
     }
 
-    fn check_read_roots_aliasing(
-        &mut self,
-        roots: &BTreeSet<String>,
-        span: Span,
-        tracker: &mut CallAliasTracker,
-    ) {
-        for root_s in roots {
-            if tracker.edit_roots.contains(root_s) {
-                self.push(
-                    span,
-                    format!("MVS aliasing violation: `{root_s}` cannot be passed as `read` while exclusively borrowed via `edit` in the same call"),
-                    None,
-                );
-            } else if tracker.taken_roots.contains(root_s) {
-                self.push(
-                    span,
-                    format!("MVS aliasing violation: `{root_s}` cannot be passed as `read` while moved via `take` in the same call"),
-                    None,
-                );
-            }
-            tracker.all_roots.insert(root_s.clone());
-        }
-    }
-
     fn check_call_arg_aliasing(
         &mut self,
         sig_name: &str,
         arg: &CallArg,
         param: &Param,
-        arg_roots: &BTreeSet<String>,
         tracker: &mut CallAliasTracker,
     ) {
-        // @sace-calls check_read_roots_aliasing
-        match param.mode {
-            ParamMode::Edit => {
-                if let Some(root) = arg.expr.root_var() {
-                    let root_s = root.to_string();
-                    if let Some(b) = self.locals.get(root)
-                        && !b.mutable
-                    {
-                        self.push(
-                            arg.span,
-                            format!("cannot pass immutable binding `{root}` as `edit`"),
-                            Some(format!("declare `{root}` as `let mut` or `edit`")),
-                        );
-                    }
-                    if tracker.all_roots.contains(&root_s)
-                        || !tracker.edit_roots.insert(root_s.clone())
-                    {
-                        self.push(
-                            arg.span,
-                            format!("MVS aliasing violation: `{root}` cannot be passed as `edit` while also accessed in the same call to `{sig_name}`"),
-                            None,
-                        );
-                    }
-                    tracker.all_roots.insert(root_s);
-                } else {
-                    self.push(
-                        arg.span,
-                        format!("`edit` argument for `{}` must be a mutable variable or field", param.name),
-                        None,
-                    );
-                    tracker.all_roots.extend(arg_roots.iter().cloned());
-                }
+        // @sace-calls record_arg_access
+        if param.mode == ParamMode::Edit {
+            match arg.expr.root_var().map(|root| (root, self.locals.get(root).map(|b| b.mutable))) {
+                Some((_, Some(true))) => {}
+                Some((root, Some(false))) => self.push(
+                    arg.span,
+                    format!("cannot pass immutable binding `{root}` as `edit`"),
+                    Some(format!("declare `{root}` as `let mut` or `edit`")),
+                ),
+                // Variants (`Red`, `None`), `Unit` and other non-locals are not places.
+                Some((root, None)) => self.push(
+                    arg.span,
+                    format!("`edit` argument for `{}` must be a mutable variable or field, got `{root}`", param.name),
+                    None,
+                ),
+                None => self.push(
+                    arg.span,
+                    format!("`edit` argument for `{}` must be a mutable variable or field", param.name),
+                    None,
+                ),
             }
-            ParamMode::Take => {
-                if let Some(root) = arg.expr.root_var() {
-                    let root_s = root.to_string();
-                    if tracker.edit_roots.contains(&root_s) || tracker.all_roots.contains(&root_s) {
-                        self.push(
-                            arg.span,
-                            format!("MVS aliasing violation: `{root}` cannot be moved via `take` while also accessed in the same call"),
-                            None,
-                        );
-                    }
-                    tracker.all_roots.insert(root_s.clone());
-                    tracker.taken_roots.insert(root_s);
-                } else {
-                    self.check_read_roots_aliasing(arg_roots, arg.span, tracker);
-                }
-            }
-            ParamMode::Read => self.check_read_roots_aliasing(arg_roots, arg.span, tracker),
         }
+        record_arg_access(self, sig_name, arg, param.mode, tracker);
     }
 
     fn check_call_against_sig(
@@ -230,7 +180,7 @@ impl<'a> FnChecker<'a> {
             }
             let mut arg_roots = BTreeSet::new();
             collect_expr_root_vars(&arg.expr, &mut arg_roots);
-            self.check_call_arg_aliasing(&sig.name, arg, param, &arg_roots, &mut tracker);
+            self.check_call_arg_aliasing(&sig.name, arg, param, &mut tracker);
             for root_s in &arg_roots {
                 if let Some(b) = self.locals.get(root_s)
                     && !before_arg_moved.contains(&b.id)
@@ -340,9 +290,11 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) {
         // @sace-calls check_ctor_arg, check_try_with_must_args, collect_expr_root_vars
+        // @sace-calls record_arg_access
         if args.len() != fields.len() {
             self.push(span, format!("{kind} `{callee}` expects {} field(s), got {}", fields.len(), args.len()), None);
         }
+        let mut aliases = CallAliasTracker::default();
         let mut seen_fields = BTreeSet::new();
         let mut seen_roots = BTreeSet::new();
         let mut taken_roots = BTreeSet::new();
@@ -366,6 +318,11 @@ impl<'a> FnChecker<'a> {
             }
             let is_must = self.check_ctor_arg(kind, callee, ef, arg, &mut seen_roots, &mut taken_roots);
             arg_is_must.push(is_must);
+            // Nested `edit` arguments and branch assignments alias sibling fields exactly as
+            // in a call; whole-variable `take` conflicts are reported by `check_ctor_arg`.
+            if arg.mode != ParamMode::Take {
+                record_arg_access(self, callee, arg, ParamMode::Read, &mut aliases);
+            }
         }
         self.check_try_with_must_args(args, &arg_is_must, span);
         if args.len() == fields.len() {
@@ -404,6 +361,13 @@ impl<'a> FnChecker<'a> {
             return res;
         }
         if let Some(res) = check_array_builtin_call(self, callee, args, span) {
+            return res;
+        }
+        // @sace-calls check_rotate_builtin_call
+        // @sace-calls check_assert_builtin_call
+        if let Some(res) = check_rotate_builtin_call(self, callee, args, span, expected)
+            .or_else(|| check_assert_builtin_call(self, callee, args, span))
+        {
             return res;
         }
         if let Some(sig) = super::builtins::builtin_fn_sig(callee) {

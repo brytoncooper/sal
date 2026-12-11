@@ -1,26 +1,17 @@
-//! Deterministic handle-based Copy-on-Write `List` and `Map` C-ABI runtime operations
-//! plus live allocation accounting.
+//! Deterministic handle-based Copy-on-Write `List` and insertion-ordered `Map` C-ABI runtime
+//! operations plus live allocation accounting.
 
 use super::cow::{
-    cow_clone_handle, cow_drop_handle, cow_get, cow_get_mut_isolated, cow_insert,
+    cow_alloc, cow_clone_handle, cow_drop_handle, cow_get, cow_get_mut_isolated,
     cow_live_buffers, cow_ref_count,
 };
-use super::{alloc_handle, with_state};
-use std::collections::BTreeMap;
+use super::ordered::{OrderedMap, count_i64, trap_zero};
+use super::with_state;
 
 /// Allocate an empty `List<I64>` (`rc == 1`) and return its handle (`>= 1`, or `0` on exhaustion).
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_list_new() -> i64 {
-    with_state(|st| {
-        let Some(id) = alloc_handle(st) else {
-            return 0;
-        };
-        if cow_insert(&mut st.lists, id, Vec::new()) {
-            id
-        } else {
-            0
-        }
-    })
+    with_state(|st| cow_alloc(&mut st.lists, &mut st.next_handle, Vec::new()))
 }
 
 /// Create an O(1) zero-copy CoW alias of a `List<I64>` handle (`0` if `handle` is invalid).
@@ -100,19 +91,10 @@ pub extern "C" fn sal_rt_list_set(handle: i64, idx: i64, val: i64) -> i64 {
     })
 }
 
-/// Allocate an empty deterministic `Map<I64, I64>` (`rc == 1`, backed by `BTreeMap`).
+/// Allocate an empty deterministic insertion-ordered `Map<I64, I64>` (`rc == 1`).
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_map_new() -> i64 {
-    with_state(|st| {
-        let Some(id) = alloc_handle(st) else {
-            return 0;
-        };
-        if cow_insert(&mut st.maps, id, BTreeMap::new()) {
-            id
-        } else {
-            0
-        }
-    })
+    with_state(|st| cow_alloc(&mut st.maps, &mut st.next_handle, OrderedMap::default()))
 }
 
 /// Create an O(1) zero-copy CoW alias of a `Map<I64, I64>` handle (`0` if `handle` is invalid).
@@ -134,6 +116,8 @@ pub extern "C" fn sal_rt_map_rc(handle: i64) -> i64 {
 }
 
 /// Insert or overwrite `key -> val` in `Map<I64, I64>` (in-place if `rc == 1`, CoW split if `rc > 1`).
+///
+/// Overwriting an existing key keeps its original insertion position.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_map_set(handle: i64, key: i64, val: i64) -> i64 {
     with_state(|st| {
@@ -149,7 +133,7 @@ pub extern "C" fn sal_rt_map_set(handle: i64, key: i64, val: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_map_get(handle: i64, key: i64) -> i64 {
     with_state(|st| {
-        let Some(&val) = cow_get(&st.maps, handle).and_then(|map| map.get(&key)) else {
+        let Some(val) = cow_get(&st.maps, handle).and_then(|map| map.get(key)) else {
             super::decimal::set_arith_error_flag();
             return 0;
         };
@@ -160,7 +144,7 @@ pub extern "C" fn sal_rt_map_get(handle: i64, key: i64) -> i64 {
 /// Return `1` if `key` is present in `Map<I64, I64>`, otherwise `0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_map_has(handle: i64, key: i64) -> i64 {
-    with_state(|st| i64::from(cow_get(&st.maps, handle).is_some_and(|map| map.contains_key(&key))))
+    with_state(|st| i64::from(cow_get(&st.maps, handle).is_some_and(|map| map.contains_key(key))))
 }
 
 /// Return the number of entries in `Map<I64, I64>` (`0` if `handle` is invalid).
@@ -172,15 +156,54 @@ pub extern "C" fn sal_rt_map_len(handle: i64) -> i64 {
     })
 }
 
-/// Return total live backing allocations (`list_bufs + map_bufs + pools + decimals + bytes`).
+/// Remove `key` from `Map<I64, I64>` preserving the insertion order of the remaining entries.
+///
+/// Returns `1` if removed, `0` if absent or invalid; absent keys never split a shared buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_remove(handle: i64, key: i64) -> i64 {
+    with_state(|st| {
+        if !cow_get(&st.maps, handle).is_some_and(|map| map.contains_key(key)) {
+            return 0;
+        }
+        cow_get_mut_isolated(&mut st.maps, handle).map_or(0, |map| i64::from(map.remove(key)))
+    })
+}
+
+/// Return the key at insertion-order position `idx`, trapping (sticky error + `0`) on invalid
+/// handle or out-of-bounds index.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_key_at(handle: i64, idx: i64) -> i64 {
+    with_state(|st| {
+        cow_get(&st.maps, handle)
+            .and_then(|map| map.entry_at(idx))
+            .map_or_else(trap_zero, |(key, _)| key)
+    })
+}
+
+/// Return the value at insertion-order position `idx`, trapping (sticky error + `0`) on invalid
+/// handle or out-of-bounds index.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_map_val_at(handle: i64, idx: i64) -> i64 {
+    with_state(|st| {
+        cow_get(&st.maps, handle)
+            .and_then(|map| map.entry_at(idx))
+            .map_or_else(trap_zero, |(_, val)| val)
+    })
+}
+
+/// Return total live backing allocations
+/// (`list_bufs + map_bufs + set_bufs + queue_bufs + pools + decimals + bytes + owns`).
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_live_allocations() -> i64 {
     with_state(|st| {
         let total = cow_live_buffers(&st.lists)
             .saturating_add(cow_live_buffers(&st.maps))
+            .saturating_add(cow_live_buffers(&st.sets))
+            .saturating_add(cow_live_buffers(&st.queues))
             .saturating_add(st.pools.len())
             .saturating_add(st.decimals.len())
-            .saturating_add(st.bytes.len());
-        i64::try_from(total).unwrap_or(i64::MAX)
+            .saturating_add(st.bytes.len())
+            .saturating_add(st.owns.len());
+        count_i64(total)
     })
 }

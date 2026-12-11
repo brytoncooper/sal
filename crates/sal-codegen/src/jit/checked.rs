@@ -336,6 +336,7 @@ pub fn emit_checked_int_binop<M: ClifModule>(
             Ok((builder.ins().uextend(types::I64, cmp), ClifScalar::Bool))
         }
         BinOp::And | BinOp::Or => Err("logical op handled via short-circuit".to_string()),
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => Err(format!("bitwise `{op}` is not lowered by the JIT yet")),
     }
 }
 

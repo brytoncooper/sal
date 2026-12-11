@@ -3,6 +3,7 @@
 
 use super::decimal::emit_dec_frame_release;
 use super::encode::{CodeBuf, RawFuncBody, SP_GLOBAL_IDX, STACK_INIT_BYTES, ValType};
+use super::control::WasmSink;
 use super::lower::{Binding, MemLoc, WasmEmitter};
 use super::numeric::{WasmScalar, emit_zero_val, wasm_val_type};
 use super::{AggKind, RetShape, WasmError, WasmType};
@@ -68,19 +69,17 @@ impl<'a> WasmEmitter<'a> {
         cond: &Expr,
         then_body: &[Stmt],
         else_body: &[Stmt],
+        sink: &mut WasmSink,
     ) -> Result<(), WasmError> {
         let _ = self.emit_expr(cond)?;
         self.code.i64_const(0);
         self.code.op(0x52);
         self.code.if_void();
-        let saved = self.bindings.clone();
-        self.emit_block(then_body)?;
-        self.bindings = saved;
-        if !else_body.is_empty() {
+        // @sace-calls emit_arm
+        self.emit_arm(then_body, sink)?;
+        if !else_body.is_empty() || sink.yields_value() {
             self.code.else_();
-            let saved_else = self.bindings.clone();
-            self.emit_block(else_body)?;
-            self.bindings = saved_else;
+            self.emit_arm(else_body, sink)?;
         }
         self.code.end();
         Ok(())
@@ -88,13 +87,18 @@ impl<'a> WasmEmitter<'a> {
 
     pub fn emit_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<(), WasmError> {
         self.code.block_void();
+        let exit = self.code.depth();
         self.code.loop_void();
+        let head = self.code.depth();
         let _ = self.emit_expr(cond)?;
         self.code.op(0x50);
         self.code.br_if(1);
         let saved = self.bindings.clone();
-        self.emit_block(body)?;
+        self.loop_stack.push((exit, head));
+        let res = self.emit_block(body);
+        self.loop_stack.pop();
         self.bindings = saved;
+        res?;
         self.code.br(0);
         self.code.end();
         self.code.end();
@@ -106,6 +110,7 @@ impl<'a> WasmEmitter<'a> {
         scrutinee: &Expr,
         choice_name: &str,
         arms: &[MatchArm],
+        sink: &mut WasmSink,
     ) -> Result<(), WasmError> {
         let kind = AggKind::Choice(choice_name.to_string());
         let size = self.env.agg_byte_len(&kind)?;
@@ -120,10 +125,7 @@ impl<'a> WasmEmitter<'a> {
         for arm in arms {
             match &arm.pattern {
                 Pattern::Wildcard => {
-                    let saved = self.bindings.clone();
-                    let res = self.emit_block(&arm.body);
-                    self.bindings = saved;
-                    res?;
+                    self.emit_arm(&arm.body, sink)?;
                     self.code.br(0);
                     break;
                 }
@@ -174,7 +176,7 @@ impl<'a> WasmEmitter<'a> {
                             }
                         }
                     }
-                    let res = self.emit_block(&arm.body);
+                    let res = self.emit_arm(&arm.body, sink);
                     self.bindings = saved;
                     res?;
                     self.code.br(1);
@@ -185,13 +187,16 @@ impl<'a> WasmEmitter<'a> {
                 }
             }
         }
+        if sink.yields_value() {
+            self.code.unreachable();
+        }
         self.code.end();
         Ok(())
     }
 
-    pub fn emit_match(&mut self, scrutinee: &Expr, arms: &[MatchArm]) -> Result<(), WasmError> {
+    pub fn emit_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], sink: &mut WasmSink) -> Result<(), WasmError> {
         if let Some(WasmType::Agg(AggKind::Choice(choice_name))) = self.infer_expr_type(scrutinee) {
-            return self.emit_choice_match(scrutinee, &choice_name, arms);
+            return self.emit_choice_match(scrutinee, &choice_name, arms, sink);
         }
         let discr_scalar = self.emit_expr(scrutinee)?;
         let discr_vty = wasm_val_type(discr_scalar);
@@ -205,10 +210,7 @@ impl<'a> WasmEmitter<'a> {
         for arm in arms {
             match &arm.pattern {
                 Pattern::Wildcard => {
-                    let saved = self.bindings.clone();
-                    let res = self.emit_block(&arm.body);
-                    self.bindings = saved;
-                    res?;
+                    self.emit_arm(&arm.body, sink)?;
                     self.code.br(0);
                     break;
                 }
@@ -231,7 +233,7 @@ impl<'a> WasmEmitter<'a> {
                     }
                     self.code.if_void();
                     let saved = self.bindings.clone();
-                    let res = self.emit_block(&arm.body);
+                    let res = self.emit_arm(&arm.body, sink);
                     self.bindings = saved;
                     res?;
                     self.code.br(1);
@@ -248,7 +250,7 @@ impl<'a> WasmEmitter<'a> {
                     }
                     self.code.if_void();
                     let saved = self.bindings.clone();
-                    let res = self.emit_block(&arm.body);
+                    let res = self.emit_arm(&arm.body, sink);
                     self.bindings = saved;
                     res?;
                     self.code.br(1);
@@ -259,11 +261,21 @@ impl<'a> WasmEmitter<'a> {
                 }
             }
         }
+        if sink.yields_value() {
+            self.code.unreachable();
+        }
         self.code.end();
         Ok(())
     }
 
     pub fn emit_expr_stmt(&mut self, expr: &Expr) -> Result<(), WasmError> {
+        match expr {
+            Expr::If { cond, then_body, else_body, .. } => {
+                return self.emit_if(cond, then_body, else_body, &mut WasmSink::Stmt);
+            }
+            Expr::Match { scrutinee, arms, .. } => return self.emit_match(scrutinee, arms, &mut WasmSink::Stmt),
+            _ => {}
+        }
         if let Expr::Call { callee, args, .. } = expr {
             let ret = self
                 .env
@@ -287,6 +299,11 @@ impl<'a> WasmEmitter<'a> {
                 }
             }
         }
+        // A discarded aggregate value (record / choice / array) is still evaluated, into scratch.
+        if let Some(WasmType::Agg(kind)) = self.infer_expr_type(expr) {
+            let loc = MemLoc::Frame(self.reserve_frame(self.env.agg_byte_len(&kind)?)?);
+            return self.emit_agg_into(expr, &kind, &loc);
+        }
         let _ = self.emit_expr(expr)?;
         self.code.drop_();
         Ok(())
@@ -298,10 +315,15 @@ impl<'a> WasmEmitter<'a> {
                 Stmt::Let { name, ty, value, .. } => self.emit_binding(name, ty.as_ref(), value)?,
                 Stmt::Assign { target, value, .. } => self.emit_mutation(target, value)?,
                 Stmt::If { cond, then_body, else_body, .. } => {
-                    self.emit_if(cond, then_body, else_body)?;
+                    self.emit_if(cond, then_body, else_body, &mut WasmSink::Stmt)?;
                 }
                 Stmt::While { cond, body, .. } => self.emit_while(cond, body)?,
-                Stmt::Match { scrutinee, arms, .. } => self.emit_match(scrutinee, arms)?,
+                // @sace-calls emit_for_range
+                Stmt::ForRange { var, start, end, body, .. } => self.emit_for_range(var, start, end, body)?,
+                // @sace-calls emit_loop_exit
+                Stmt::Break(_) => self.emit_loop_exit(true)?,
+                Stmt::Continue(_) => self.emit_loop_exit(false)?,
+                Stmt::Match { scrutinee, arms, .. } => self.emit_match(scrutinee, arms, &mut WasmSink::Stmt)?,
                 Stmt::Return { value, .. } => self.emit_exit(value.as_ref())?,
                 Stmt::Expr { expr, .. } => self.emit_expr_stmt(expr)?,
             }

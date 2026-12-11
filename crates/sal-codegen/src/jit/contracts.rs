@@ -6,7 +6,7 @@ use super::{ClifScalar, JitError, JitType, clif_type_of};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, TrapCode, Value, types};
 use cranelift_module::Module as ClifModule;
-use sal_core::ast::{ContractClause, Expr};
+use sal_core::ast::{ContractClause, Expr, Stmt};
 
 /// Deterministic Cranelift user trap code emitted in AOT mode when a contract clause fails.
 const CONTRACT_TRAP_CODE: TrapCode = match TrapCode::user(4) {
@@ -20,46 +20,90 @@ pub(crate) fn old_expr_key(expr: &Expr) -> usize {
     std::ptr::from_ref(expr).addr()
 }
 
-/// Collects every top-level `Expr::Old` node inside `ContractClause::Ensures` clauses
-/// in deterministic declaration and left-to-right pre-order.
+/// One pending node of the `old(...)` collection walk.
+enum OldWalk<'e> {
+    Expr(&'e Expr),
+    Stmt(&'e Stmt),
+}
+
+/// Pushes the children of `stmt` so they pop in left-to-right source order.
+fn push_stmt_children<'e>(stmt: &'e Stmt, stack: &mut Vec<OldWalk<'e>>) {
+    let mut children: Vec<OldWalk<'e>> = Vec::new();
+    match stmt {
+        Stmt::Let { value, .. } => children.push(OldWalk::Expr(value)),
+        Stmt::Assign { target, value, .. } => children.extend([OldWalk::Expr(target), OldWalk::Expr(value)]),
+        Stmt::If { cond, then_body, else_body, .. } => {
+            children.push(OldWalk::Expr(cond));
+            children.extend(then_body.iter().chain(else_body).map(OldWalk::Stmt));
+        }
+        Stmt::While { cond, body, .. } => {
+            children.push(OldWalk::Expr(cond));
+            children.extend(body.iter().map(OldWalk::Stmt));
+        }
+        Stmt::ForRange { start, end, body, .. } => {
+            children.extend([OldWalk::Expr(start), OldWalk::Expr(end)]);
+            children.extend(body.iter().map(OldWalk::Stmt));
+        }
+        Stmt::Match { scrutinee, arms, .. } => {
+            children.push(OldWalk::Expr(scrutinee));
+            children.extend(arms.iter().flat_map(|arm| arm.body.iter()).map(OldWalk::Stmt));
+        }
+        Stmt::Return { value, .. } => children.extend(value.iter().map(OldWalk::Expr)),
+        Stmt::Expr { expr, .. } => children.push(OldWalk::Expr(expr)),
+        Stmt::Break(_) | Stmt::Continue(_) => {}
+    }
+    stack.extend(children.into_iter().rev());
+}
+
+/// Pushes the children of `expr` so they pop in left-to-right source order.
+fn push_expr_children<'e>(expr: &'e Expr, stack: &mut Vec<OldWalk<'e>>) {
+    let mut children: Vec<OldWalk<'e>> = Vec::new();
+    match expr {
+        Expr::UnitWrap { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::FieldAccess { base: inner, .. }
+        | Expr::Try { expr: inner, .. }
+        | Expr::Old { expr: inner, .. } => children.push(OldWalk::Expr(inner)),
+        Expr::Binary { lhs, rhs, .. } => children.extend([OldWalk::Expr(lhs), OldWalk::Expr(rhs)]),
+        Expr::Call { args, .. } => children.extend(args.iter().map(|arg| OldWalk::Expr(&arg.expr))),
+        Expr::MethodCall { receiver, args, .. } => {
+            children.push(OldWalk::Expr(receiver));
+            children.extend(args.iter().map(|arg| OldWalk::Expr(&arg.expr)));
+        }
+        Expr::If { cond, then_body, else_body, .. } => {
+            children.push(OldWalk::Expr(cond));
+            children.extend(then_body.iter().chain(else_body.iter()).map(OldWalk::Stmt));
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            children.push(OldWalk::Expr(scrutinee));
+            children.extend(arms.iter().flat_map(|arm| arm.body.iter()).map(OldWalk::Stmt));
+        }
+        Expr::ArrayLit { elements, .. } => children.extend(elements.iter().map(OldWalk::Expr)),
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) | Expr::Var(..) => {}
+    }
+    stack.extend(children.into_iter().rev());
+}
+
+/// Collects every outermost `Expr::Old` node inside `ContractClause::Ensures` clauses
+/// (including those inside `if` / `match` branch bodies) in deterministic declaration and
+/// left-to-right pre-order.
+// @sace-calls push_expr_children
+// @sace-calls push_stmt_children
 #[must_use]
 pub(crate) fn collect_old_exprs(contracts: &[ContractClause]) -> Vec<(usize, &Expr)> {
     let mut out = Vec::new();
-    let mut stack: Vec<&Expr> = Vec::new();
+    let mut stack: Vec<OldWalk<'_>> = Vec::new();
     for clause in contracts {
-        if let ContractClause::Ensures(root, _) = clause {
-            stack.push(root);
-            while let Some(expr) = stack.pop() {
-                match expr {
-                    Expr::Old { expr: inner, .. } => {
-                        out.push((old_expr_key(expr), inner.as_ref()));
-                    }
-                    Expr::UnitWrap { expr: inner, .. }
-                    | Expr::Cast { expr: inner, .. }
-                    | Expr::Unary { expr: inner, .. }
-                    | Expr::FieldAccess { base: inner, .. }
-                    | Expr::Try { expr: inner, .. } => stack.push(inner),
-                    Expr::Binary { lhs, rhs, .. } => {
-                        stack.push(rhs);
-                        stack.push(lhs);
-                    }
-                    Expr::Call { args, .. } => {
-                        for arg in args.iter().rev() {
-                            stack.push(&arg.expr);
-                        }
-                    }
-                    Expr::MethodCall { receiver, args, .. } => {
-                        for arg in args.iter().rev() {
-                            stack.push(&arg.expr);
-                        }
-                        stack.push(receiver);
-                    }
-                    Expr::IntLit(..)
-                    | Expr::FloatLit(..)
-                    | Expr::BoolLit(..)
-                    | Expr::StrLit(..)
-                    | Expr::Var(..) => {}
-                }
+        let ContractClause::Ensures(root, _) = clause else {
+            continue;
+        };
+        stack.push(OldWalk::Expr(root));
+        while let Some(node) = stack.pop() {
+            match node {
+                OldWalk::Expr(expr @ Expr::Old { expr: inner, .. }) => out.push((old_expr_key(expr), inner.as_ref())),
+                OldWalk::Expr(expr) => push_expr_children(expr, &mut stack),
+                OldWalk::Stmt(stmt) => push_stmt_children(stmt, &mut stack),
             }
         }
     }
@@ -110,25 +154,12 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         let res = (|| -> Result<(), JitError> {
             for (key, inner) in old_exprs {
                 let slot = match self.expr_aggregate_kind(inner) {
-                    Some(JitType::Record(rec_name)) => {
-                        let size = self.env.records.get(&rec_name).map_or(8, |l| l.size_bytes);
-                        let (stack_slot, dst) = self.alloc_record_slot(size);
-                        self.lower_record_into(inner, &rec_name, dst)?;
-                        LocalSlot::Record {
-                            rec_name,
-                            addr: SlotAddr::Stack(stack_slot),
-                        }
+                    Some(kind) => {
+                        let (stack_slot, dst) = self.alloc_record_slot(self.agg_size(&kind));
+                        self.lower_agg_into(inner, &kind, dst)?;
+                        super::arrays::agg_local(kind, SlotAddr::Stack(stack_slot))
                     }
-                    Some(JitType::Choice(choice_name)) => {
-                        let size = self.env.choices.get(&choice_name).map_or(8, |l| l.size_bytes);
-                        let (stack_slot, dst) = self.alloc_record_slot(size);
-                        self.lower_choice_into(inner, &choice_name, dst)?;
-                        LocalSlot::Choice {
-                            choice_name,
-                            addr: SlotAddr::Stack(stack_slot),
-                        }
-                    }
-                    _ => {
+                    None => {
                         let (val, scalar) = self.lower_scalar_expr(inner)?;
                         let var = self.builder.declare_var(clif_type_of(scalar));
                         self.builder.def_var(var, val);
@@ -159,18 +190,8 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             let ptr_var = self.builder.declare_var(self.env.ptr_ty);
             self.builder.def_var(ptr_var, sret);
             match &self.ret_ty {
-                JitType::Record(rec_name) => LocalSlot::Record {
-                    rec_name: rec_name.clone(),
-                    addr: SlotAddr::Ptr(ptr_var),
-                },
-                JitType::Choice(choice_name) => LocalSlot::Choice {
-                    choice_name: choice_name.clone(),
-                    addr: SlotAddr::Ptr(ptr_var),
-                },
-                JitType::Scalar(ty) => LocalSlot::Scalar {
-                    var: ptr_var,
-                    ty: *ty,
-                },
+                JitType::Scalar(ty) => LocalSlot::Scalar { var: ptr_var, ty: *ty },
+                agg => super::arrays::agg_local(agg.clone(), SlotAddr::Ptr(ptr_var)),
             }
         } else {
             let scalar = match self.ret_ty {

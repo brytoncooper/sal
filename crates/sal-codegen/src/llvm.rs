@@ -6,16 +6,21 @@
 //! pointer, `Bool` as `i64`). MVS provenance is encoded as `noalias` / `readonly` /
 //! `nocapture` / `nonnull` / `dereferenceable` parameter attributes, checked arithmetic
 //! lowers to `llvm.*.with.overflow.*` intrinsics, and every trap branches to one shared
-//! `cold noreturn` `@.sal.trap(i32 code)` stub that calls `abort()`.
+//! `cold noreturn` `@.sal.trap(i32 code)` stub that calls `abort()`. Namespaced functions are
+//! defined under their bijective plain-ASCII `sal_ns_...` symbol (see
+//! [`crate::mir::mangle_symbol`]); top-level names are emitted unchanged.
 
+mod array;
+mod bitwise;
 mod checked;
 mod compile;
+mod control;
 mod expr;
 mod func;
 
 pub use compile::{compile_mir_llvm_object, find_clang};
 
-use crate::mir::{MirError, MirModule, MirParam, MirType, ScalarRepr, lower_module_to_mir};
+use crate::mir::{MirError, MirModule, MirParam, MirType, ScalarRepr, extern_symbol, lower_module_to_mir, mangle_symbol};
 use sal_core::ast::{Module, ParamMode};
 use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
@@ -135,6 +140,14 @@ pub(crate) fn global(name: &str) -> String {
     format!("@\"{}\"", escape_bytes(name.as_bytes()))
 }
 
+// @sace-calls mangle_symbol
+// @sace-calls extern_symbol
+/// Native symbol of a callable: externs keep their bare C name, SAL functions are mangled
+/// (`verify_mir` guarantees these never collide).
+pub(crate) fn callable_symbol(name: &str, is_extern: bool) -> String {
+    if is_extern { extern_symbol(name).to_string() } else { mangle_symbol(name) }
+}
+
 fn escape_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
@@ -187,7 +200,7 @@ const fn ext_attr(ty: &MirType) -> &'static str {
 /// ABI return type: aggregates return `i64 0` (value written through `sret`), extern `Unit` is `void`.
 pub(crate) fn ret_llvm(ret: &MirType, is_extern: bool) -> &'static str {
     match ret {
-        MirType::Record(_) | MirType::Choice(_) => "i64",
+        _ if ret.is_aggregate() => "i64",
         MirType::Unit if is_extern => "void",
         other => llvm_ty(other),
     }
@@ -242,6 +255,7 @@ pub(crate) fn param_list(mir: &MirModule, params: &[MirParam], ret: &MirType, na
     parts.join(", ")
 }
 
+// @sace-calls callable_symbol
 // @sace-calls emit_function
 // @sace-calls ret_sig_llvm
 /// Emit a complete LLVM IR module for `mir`; `opt = Oz` adds `optsize minsize` to every function.
@@ -249,7 +263,7 @@ pub fn emit_mir_llvm_ir(mir: &MirModule, opt: LlvmOptLevel) -> Result<String, Ll
     let mut st = ModState::default();
     for ext in &mir.externs {
         let rsig = ret_sig_llvm(&ext.ret, true);
-        st.declare(&ext.name, &rsig, &param_list(mir, &ext.params, &ext.ret, false));
+        st.declare(&callable_symbol(&ext.name, true), &rsig, &param_list(mir, &ext.params, &ext.ret, false));
     }
     let mut bodies = String::new();
     for f in &mir.functions {

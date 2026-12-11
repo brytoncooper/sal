@@ -192,6 +192,14 @@ fn runtime_symbols_are_complete_and_unique() {
         "sal_rt_pool_free", "sal_rt_pool_is_live", "sal_rt_pool_len", "sal_rt_pool_capacity",
         "sal_rt_map_new", "sal_rt_map_clone", "sal_rt_map_drop", "sal_rt_map_rc",
         "sal_rt_map_set", "sal_rt_map_get", "sal_rt_map_has", "sal_rt_map_len",
+        "sal_rt_map_remove", "sal_rt_map_key_at", "sal_rt_map_val_at", "sal_rt_set_new",
+        "sal_rt_set_clone", "sal_rt_set_drop", "sal_rt_set_rc", "sal_rt_set_insert",
+        "sal_rt_set_contains", "sal_rt_set_remove", "sal_rt_set_len", "sal_rt_set_get_at",
+        "sal_rt_queue_new", "sal_rt_queue_clone", "sal_rt_queue_drop", "sal_rt_queue_rc",
+        "sal_rt_queue_push", "sal_rt_queue_pop", "sal_rt_queue_peek", "sal_rt_queue_len",
+        "sal_rt_own_new", "sal_rt_own_mark_child", "sal_rt_own_get_word", "sal_rt_own_set_word",
+        "sal_rt_own_take_child", "sal_rt_own_clone", "sal_rt_own_drop", "sal_rt_hash_init",
+        "sal_rt_hash_mix",
         "sal_rt_live_allocations", "sal_rt_io_print_i64", "sal_rt_io_print_str",
         "sal_rt_has_arith_error", "sal_rt_set_arith_error", "sal_rt_take_arith_error", "sal_rt_dec_from_int",
         "sal_rt_dec_from_u64", "sal_rt_dec_from_scaled", "sal_rt_dec_from_str",
@@ -333,6 +341,9 @@ fn cranelift_jit_executes_registered_runtime_symbols() -> Result<(), Box<dyn std
     sig_two.returns.push(AbiParam::new(types::I64));
     let fn_push = module.declare_function("sal_rt_list_push", Linkage::Import, &sig_two)?;
     let fn_get = module.declare_function("sal_rt_list_get", Linkage::Import, &sig_two)?;
+    let fn_set_new = module.declare_function("sal_rt_set_new", Linkage::Import, &sig_new)?;
+    let fn_set_insert = module.declare_function("sal_rt_set_insert", Linkage::Import, &sig_two)?;
+    let fn_set_get_at = module.declare_function("sal_rt_set_get_at", Linkage::Import, &sig_two)?;
 
     let mut entry_sig = module.make_signature();
     entry_sig.returns.push(AbiParam::new(types::I64));
@@ -349,13 +360,21 @@ fn cranelift_jit_executes_registered_runtime_symbols() -> Result<(), Box<dyn std
     let r_new = module.declare_func_in_func(fn_new, fb.func);
     let r_push = module.declare_func_in_func(fn_push, fb.func);
     let r_get = module.declare_func_in_func(fn_get, fb.func);
+    let r_set_new = module.declare_func_in_func(fn_set_new, fb.func);
+    let r_set_insert = module.declare_func_in_func(fn_set_insert, fb.func);
+    let r_set_get_at = module.declare_func_in_func(fn_set_get_at, fb.func);
     let call_new = fb.ins().call(r_new, &[]);
     let handle = fb.inst_results(call_new)[0];
     let val = fb.ins().iconst(types::I64, 1337);
     let _ = fb.ins().call(r_push, &[handle, val]);
     let zero = fb.ins().iconst(types::I64, 0);
     let call_get = fb.ins().call(r_get, &[handle, zero]);
-    let out = fb.inst_results(call_get)[0];
+    let listed = fb.inst_results(call_get)[0];
+    let call_set_new = fb.ins().call(r_set_new, &[]);
+    let set = fb.inst_results(call_set_new)[0];
+    let _ = fb.ins().call(r_set_insert, &[set, listed]);
+    let call_set_get = fb.ins().call(r_set_get_at, &[set, zero]);
+    let out = fb.inst_results(call_set_get)[0];
     fb.ins().return_(&[out]);
     fb.finalize(frontend_config);
 

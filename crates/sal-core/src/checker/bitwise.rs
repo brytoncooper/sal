@@ -1,0 +1,154 @@
+//! Integer-only bitwise operators, shifts, and the `rotateLeft` / `rotateRight` builtins.
+
+use super::FnChecker;
+use super::binary::check_binary_operands;
+use super::const_eval::{ConstInt, fold_const_int};
+use crate::ast::{BinOp, CallArg, Expr, ParamMode, Span, TypeExpr};
+use crate::numeric::IntWidth;
+
+/// Fixed-width integer width of `ty` (`Int` = `Int64`); units and non-integers yield `None`.
+pub(super) fn integer_width(ty: &TypeExpr) -> Option<IntWidth> {
+    match ty {
+        TypeExpr::Named(name) => IntWidth::from_type_name(name),
+        _ => None,
+    }
+}
+
+/// Constant value of a count expression (`5`, `30 + 5`, `0 - 1`, `8 as UInt32`).
+// @sace-calls fold_const_int
+fn const_count(count: &Expr) -> Option<i128> {
+    let mut expr = count;
+    while let Expr::Cast { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    match fold_const_int(expr, 0) {
+        ConstInt::Value(n) => Some(n),
+        ConstInt::NotConst | ConstInt::Overflow | ConstInt::DivByZero => None,
+    }
+}
+
+/// Reject a constant shift or rotate count outside `0..bit_width` of `value_ty`.
+// @sace-calls const_count
+fn check_const_count(checker: &mut FnChecker<'_>, count: &Expr, value_ty: &TypeExpr, what: &str) {
+    let (Some(width), Some(n)) = (integer_width(value_ty), const_count(count)) else {
+        return;
+    };
+    let bits = i128::from(width.bit_width());
+    if !(0..bits).contains(&n) {
+        checker.push(
+            count.span(),
+            format!("{what} count `{n}` is out of range for `{value_ty}` (valid range 0..={})", bits - 1),
+            None,
+        );
+    }
+}
+
+/// A count operand must match the value width or be `UInt32`.
+fn count_type_ok(checker: &FnChecker<'_>, value_ty: &TypeExpr, count_ty: &TypeExpr) -> bool {
+    integer_width(count_ty).is_some()
+        && (checker.table.types_equal(value_ty, count_ty)
+            || checker.table.types_equal(count_ty, &TypeExpr::named("UInt32")))
+}
+
+pub(super) fn check_bitwise_binary(
+    checker: &mut FnChecker<'_>,
+    op: BinOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    span: Span,
+    expected: Option<&TypeExpr>,
+) -> Option<TypeExpr> {
+    // @sace-calls integer_width, check_const_count, count_type_ok, check_binary_operands
+    let hint = expected.filter(|t| integer_width(t).is_some());
+    let (lt, rt) = check_binary_operands(checker, lhs, rhs, hint)?;
+    if integer_width(&lt).is_none() || integer_width(&rt).is_none() {
+        checker.push(
+            span,
+            format!("bitwise operator `{op}` requires integer operands (`Int`, `Int8`..`UInt64`), got `{lt}` and `{rt}`"),
+            Some("bitwise operators reject `Float`, `Decimal`, `Bool`, `String`, units, and records".to_string()),
+        );
+        return None;
+    }
+    if matches!(op, BinOp::Shl | BinOp::Shr) {
+        if !count_type_ok(checker, &lt, &rt) {
+            checker.push(
+                span,
+                format!("shift count for `{lt}` must be `{lt}` or `UInt32`, got `{rt}`"),
+                None,
+            );
+            return None;
+        }
+        check_const_count(checker, rhs, &lt, "shift");
+    } else if !checker.table.types_equal(&lt, &rt) {
+        checker.push(
+            span,
+            format!("cannot apply `{op}` to mismatched types `{lt}` and `{rt}`"),
+            Some("convert widths explicitly with `as` if intended".to_string()),
+        );
+        return None;
+    }
+    Some(lt)
+}
+
+pub(super) fn check_bit_not(
+    checker: &mut FnChecker<'_>,
+    operand: &Expr,
+    span: Span,
+    expected: Option<&TypeExpr>,
+) -> Option<TypeExpr> {
+    let hint = expected.filter(|t| integer_width(t).is_some());
+    let ty = checker.check_expr_expected(operand, hint)?;
+    if integer_width(&ty).is_none() {
+        checker.push(span, format!("`~` requires an integer operand, got `{ty}`"), None);
+        return None;
+    }
+    Some(ty)
+}
+
+/// Type-check `rotateLeft(value, count)` / `rotateRight(value, count)`; an expected
+/// integer type types an untyped value literal (`let x: UInt8 = rotateLeft(1, 3)`).
+/// Returns `None` if `callee` is not a rotate builtin.
+pub(super) fn check_rotate_builtin_call(
+    checker: &mut FnChecker<'_>,
+    callee: &str,
+    args: &[CallArg],
+    span: Span,
+    expected: Option<&TypeExpr>,
+) -> Option<Option<TypeExpr>> {
+    // @sace-calls integer_width, check_const_count, count_type_ok
+    if !matches!(callee, "rotateLeft" | "rotateRight") {
+        return None;
+    }
+    if args.len() != 2 {
+        checker.push(span, format!("`{callee}` expects 2 argument(s), got {}", args.len()), None);
+        return Some(None);
+    }
+    for arg in args {
+        if arg.mode != ParamMode::Read {
+            checker.push(arg.span, format!("`{callee}` arguments are passed by `read`"), None);
+        }
+    }
+    let hint = expected.filter(|t| integer_width(t).is_some());
+    let Some(value_ty) = checker.check_expr_expected(&args[0].expr, hint) else {
+        // Still report the count's own diagnostics.
+        let _ = checker.check_expr(&args[1].expr);
+        return Some(None);
+    };
+    let Some(count_ty) = checker.check_expr_expected(&args[1].expr, Some(&value_ty)) else {
+        return Some(None);
+    };
+    if integer_width(&value_ty).is_none() {
+        checker.push(args[0].span, format!("`{callee}` requires an integer value, got `{value_ty}`"), None);
+        return Some(None);
+    }
+    if !count_type_ok(checker, &value_ty, &count_ty) {
+        checker.push(
+            args[1].span,
+            format!("`{callee}` count for `{value_ty}` must be `{value_ty}` or `UInt32`, got `{count_ty}`"),
+            None,
+        );
+        return Some(None);
+    }
+    check_const_count(checker, &args[1].expr, &value_ty, "rotate");
+    Some(Some(value_ty))
+}

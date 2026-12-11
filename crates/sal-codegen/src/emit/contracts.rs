@@ -81,6 +81,17 @@ fn collect_expr_names(expr: &Expr, names: &mut BTreeSet<String>) {
                 collect_expr_names(&arg.expr, names);
             }
         }
+        // @sace-calls collect_body_names
+        Expr::If { cond, then_body, else_body, .. } => {
+            collect_expr_names(cond, names);
+            collect_body_names(then_body, names, &mut BTreeSet::new());
+            collect_body_names(else_body, names, &mut BTreeSet::new());
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_expr_names(scrutinee, names);
+            arms.iter().for_each(|arm| collect_body_names(&arm.body, names, &mut BTreeSet::new()));
+        }
+        Expr::ArrayLit { elements, .. } => elements.iter().for_each(|e| collect_expr_names(e, names)),
     }
 }
 
@@ -110,6 +121,14 @@ fn collect_body_names(
                 collect_expr_names(cond, occupied);
                 collect_body_names(body, occupied, body_bindings);
             }
+            Stmt::ForRange { var, start, end, body, .. } => {
+                occupied.insert(var.clone());
+                body_bindings.insert(var.clone());
+                collect_expr_names(start, occupied);
+                collect_expr_names(end, occupied);
+                collect_body_names(body, occupied, body_bindings);
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Match { scrutinee, arms, .. } => {
                 collect_expr_names(scrutinee, occupied);
                 for arm in arms {
@@ -297,6 +316,14 @@ fn rewrite_ensures_expr(expr: &Expr, rw: &mut RewriteState<'_>) -> Expr {
         },
         Expr::Try { expr, span } => Expr::Try {
             expr: Box::new(rewrite_ensures_expr(expr, rw)),
+            span: *span,
+        },
+        // The emit pre-pass (`p111_contract`) hoists every clause holding a branch into a
+        // helper call whose arguments carry `result` / `old(...)`, so none reaches here; one
+        // that did would be rejected by the emitter as an unlowered branch expression.
+        Expr::If { .. } | Expr::Match { .. } => expr.clone(),
+        Expr::ArrayLit { elements, span } => Expr::ArrayLit {
+            elements: elements.iter().map(|e| rewrite_ensures_expr(e, rw)).collect(),
             span: *span,
         },
     }

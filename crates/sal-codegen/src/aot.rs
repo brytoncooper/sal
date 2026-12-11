@@ -89,7 +89,7 @@ fn collect_module_items(sal_mod: &Module) -> CollectedItems<'_> {
             }
             Item::ExternFn(sig) => extern_fns.push(sig),
             Item::Fn(f) => fns.push(f),
-            Item::Interface(_) => {}
+            Item::Interface(_) | Item::Test(_) => {}
         }
     }
     CollectedItems {
@@ -101,6 +101,8 @@ fn collect_module_items(sal_mod: &Module) -> CollectedItems<'_> {
     }
 }
 
+// @sace-calls extern_symbol
+// @sace-calls object_symbol
 fn declare_object_functions<'a>(
     obj_mod: &mut ObjectModule,
     items: &CollectedItems<'a>,
@@ -115,13 +117,13 @@ fn declare_object_functions<'a>(
             let ty = match &jty {
                 JitType::Scalar(_) if p.mode == ParamMode::Edit => ptr_ty,
                 JitType::Scalar(s) => clif_type_of(*s),
-                JitType::Record(_) | JitType::Choice(_) => ptr_ty,
+                JitType::Record(_) | JitType::Choice(_) | JitType::Array(..) => ptr_ty,
             };
             clif_sig.params.push(AbiParam::new(ty));
         }
         let ret_ty = jit_type_of(&sig.ret, &items.units, records, choices);
         match &ret_ty {
-            JitType::Record(_) | JitType::Choice(_) => {
+            JitType::Record(_) | JitType::Choice(_) | JitType::Array(..) => {
                 clif_sig.params.push(AbiParam::new(ptr_ty));
                 clif_sig.returns.push(AbiParam::new(types::I64));
             }
@@ -138,7 +140,7 @@ fn declare_object_functions<'a>(
     for ext in &items.extern_fns {
         let (sig, _) = make_sig(obj_mod, ext, true);
         let id = obj_mod
-            .declare_function(&ext.name, Linkage::Import, &sig)
+            .declare_function(extern_symbol(&ext.name), Linkage::Import, &sig)
             .map_err(|e| AotError::Module(format!("import `{}`: {e}", ext.name)))?;
         func_ids.insert(ext.name.clone(), id);
         fn_sigs.insert(ext.name.clone(), *ext);
@@ -148,13 +150,14 @@ fn declare_object_functions<'a>(
     let mut exports = Vec::with_capacity(items.fns.len());
     for f in &items.fns {
         let (sig, ret_ty) = make_sig(obj_mod, &f.sig, false);
+        let symbol = object_symbol(&f.sig.name);
         let id = obj_mod
-            .declare_function(&f.sig.name, Linkage::Export, &sig)
+            .declare_function(&symbol, Linkage::Export, &sig)
             .map_err(|e| AotError::Module(format!("declare `{}`: {e}", f.sig.name)))?;
         func_ids.insert(f.sig.name.clone(), id);
         fn_sigs.insert(f.sig.name.clone(), &f.sig);
         ordered.push((*f, id, sig, ret_ty));
-        exports.push(f.sig.name.clone());
+        exports.push(symbol);
     }
     Ok(DeclaredObjectFns {
         func_ids,
@@ -164,9 +167,35 @@ fn declare_object_functions<'a>(
     })
 }
 
+/// Prefix of mangled namespaced symbols (shared with the SAL-MIR / LLVM object backend).
+const NS_SYMBOL_PREFIX: &str = "sal_ns_";
+
+/// Object-file symbol of a SAL function: namespaced names (`bank::open`) become the C identifier
+/// `sal_ns_4bank4open` (length-prefixed segments, as in the LLVM backend); top-level names are
+/// unchanged unless they would collide with that prefix.
+#[must_use]
+pub fn object_symbol(name: &str) -> String {
+    if !name.contains("::") && !name.starts_with(NS_SYMBOL_PREFIX) {
+        return name.to_string();
+    }
+    name.split("::").fold(NS_SYMBOL_PREFIX.to_string(), |mut out, segment| {
+        out.push_str(&segment.len().to_string());
+        out.push_str(segment);
+        out
+    })
+}
+
+/// Link-time symbol of an `extern` function: its unqualified C name, even inside a namespace.
+fn extern_symbol(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
 /// Compile a checked SAL module into a standalone relocatable native object file (`.o`).
+/// Namespaces are resolved first and `test` items are skipped.
 pub fn compile_module_object(sal_mod: &Module) -> Result<AotArtifact, AotError> {
     let start = Instant::now();
+    let resolved = sal_core::checker::resolve_module(sal_mod);
+    let sal_mod = &resolved;
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", "speed")

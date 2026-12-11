@@ -1,3 +1,4 @@
+use super::stmt::{MatchArm, Stmt};
 use super::types::{ParamMode, Span, TypeExpr};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -17,6 +18,19 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+impl BinOp {
+    /// True for the integer-only bitwise and shift operators.
+    #[must_use]
+    pub const fn is_bitwise(self) -> bool {
+        matches!(self, Self::BitAnd | Self::BitOr | Self::BitXor | Self::Shl | Self::Shr)
+    }
 }
 
 impl fmt::Display for BinOp {
@@ -35,6 +49,11 @@ impl fmt::Display for BinOp {
             Self::Ge => ">=",
             Self::And => "and",
             Self::Or => "or",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::BitXor => "^",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
         };
         write!(f, "{s}")
     }
@@ -44,6 +63,7 @@ impl fmt::Display for BinOp {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +126,24 @@ pub enum Expr {
         expr: Box<Expr>,
         span: Span,
     },
+    /// Expression-valued `if`: each branch ends in a value `Stmt::Expr` or diverges.
+    If {
+        cond: Box<Expr>,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        span: Span,
+    },
+    /// Expression-valued exhaustive `match`.
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
+    /// Fixed-size array literal `[e0, e1, ...]`.
+    ArrayLit {
+        elements: Vec<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -124,7 +162,10 @@ impl Expr {
             | Self::Call { span: s, .. }
             | Self::MethodCall { span: s, .. }
             | Self::Old { span: s, .. }
-            | Self::Try { span: s, .. } => *s,
+            | Self::Try { span: s, .. }
+            | Self::If { span: s, .. }
+            | Self::Match { span: s, .. }
+            | Self::ArrayLit { span: s, .. } => *s,
         }
     }
 
@@ -133,6 +174,20 @@ impl Expr {
         match self {
             Self::Var(name, _) => Some(name.as_str()),
             Self::FieldAccess { base, .. } => base.root_var(),
+            _ => None,
+        }
+    }
+
+    /// Segments of a place expression (`bank`, `bank.low`, `a.b.c`); `None` for other expressions.
+    #[must_use]
+    pub fn place_path(&self) -> Option<Vec<&str>> {
+        match self {
+            Self::Var(name, _) => Some(vec![name.as_str()]),
+            Self::FieldAccess { base, field, .. } => {
+                let mut path = base.place_path()?;
+                path.push(field.as_str());
+                Some(path)
+            }
             _ => None,
         }
     }

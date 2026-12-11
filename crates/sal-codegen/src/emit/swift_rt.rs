@@ -63,6 +63,12 @@ pub fn swift_stmts_use_dec(stmts: &[Stmt], ctx: &EmitContext) -> bool {
         Stmt::While { cond, body, .. } => {
             swift_expr_uses_dec(cond, ctx) || swift_stmts_use_dec(body, ctx)
         }
+        Stmt::ForRange { start, end, body, .. } => {
+            swift_expr_uses_dec(start, ctx)
+                || swift_expr_uses_dec(end, ctx)
+                || swift_stmts_use_dec(body, ctx)
+        }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Match { scrutinee, arms, .. } => {
             swift_expr_uses_dec(scrutinee, ctx)
                 || arms.iter().any(|a| swift_stmts_use_dec(&a.body, ctx))
@@ -177,6 +183,7 @@ pub fn emit_swift_int_rt(out: &mut String) {
          \x20   return r.partialValue\n\
          }\n\n",
     );
+    out.push_str(super::swift_p111::SWIFT_P111_RT);
 }
 
 pub fn emit_swift_decimal_rt(out: &mut String) {

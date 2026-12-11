@@ -155,6 +155,12 @@ pub fn render_es_bridge(
     }
     for desc in fns {
         let name = &desc.decl.sig.name;
+        // Namespaced exports (`bank::open`) are not JS identifiers: quote them.
+        let (access, key) = if name.contains("::") {
+            (format!("exports[{name:?}]"), format!("{name:?}"))
+        } else {
+            (format!("exports.{name}"), name.clone())
+        };
         let mut arg_names = Vec::with_capacity(desc.decl.sig.params.len() + 1);
         let mut call_args = Vec::with_capacity(desc.decl.sig.params.len() + 1);
         for p in &desc.decl.sig.params {
@@ -171,14 +177,14 @@ pub fn render_es_bridge(
         }
         let body = if has_imports {
             if call_args.is_empty() {
-                format!("callGuarded(exports.{name})")
+                format!("callGuarded({access})")
             } else {
-                format!("callGuarded(exports.{name}, {})", call_args.join(", "))
+                format!("callGuarded({access}, {})", call_args.join(", "))
             }
         } else {
-            format!("exports.{name}({})", call_args.join(", "))
+            format!("{access}({})", call_args.join(", "))
         };
-        let _ = writeln!(out, "    {name}: ({}) => {body},", arg_names.join(", "));
+        let _ = writeln!(out, "    {key}: ({}) => {body},", arg_names.join(", "));
     }
     out.push_str("  };\n}\n");
     Ok(out)

@@ -1,15 +1,21 @@
+mod agg_eq;
+pub(crate) mod arrays;
+mod bits;
 pub(crate) mod builtins;
 mod calls;
 pub(crate) mod checked;
 pub(crate) mod checked_cast;
 pub(crate) mod choice;
+mod control;
 pub(crate) mod dec_scope;
+mod entry;
 mod expr;
 pub(crate) mod layout;
 pub(crate) mod lower;
 mod numeric;
 
 use builtins::BuiltinCache;
+pub use entry::{TestOutcomes, run_module_tests_native};
 use checked::ClifTargetMode;
 pub(crate) use choice::ChoiceLayout;
 use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
@@ -51,6 +57,8 @@ pub(crate) enum JitType {
     Scalar(ClifScalar),
     Record(String),
     Choice(String),
+    /// Fixed-size `Array<T, N>`: `N` contiguous 8-byte-aligned element slots.
+    Array(Box<JitType>, u32),
 }
 
 struct ExportedFn {
@@ -116,7 +124,7 @@ impl CompiledModule {
         }
         let matches_ty = |jt: &JitType| match jt {
             JitType::Scalar(s) => clif_type_of(*s) == expected_ty,
-            JitType::Record(_) | JitType::Choice(_) => false,
+            JitType::Record(_) | JitType::Choice(_) | JitType::Array(..) => false,
         };
         if !matches_ty(&exported.ret) || !exported.params.iter().all(matches_ty) {
             return Err(JitError::SignatureMismatch {
@@ -200,6 +208,10 @@ pub(crate) fn jit_type_of(
     choices: &BTreeMap<String, ChoiceLayout>,
 ) -> JitType {
     match unwrap_unit_type(ty, units) {
+        TypeExpr::Array { elem, size } => JitType::Array(
+            Box::new(jit_type_of(elem, units, records, choices)),
+            u32::try_from(*size).unwrap_or(u32::MAX),
+        ),
         TypeExpr::Named(n) if records.contains_key(n) => JitType::Record(n.clone()),
         TypeExpr::Named(n) if choices.contains_key(n) => JitType::Choice(n.clone()),
         other => JitType::Scalar(scalar_of_type_expr(other, units)),
@@ -236,14 +248,14 @@ impl<'a> JitBuildState<'a> {
             let clif_ty = match &jty {
                 JitType::Scalar(_) if p.mode == ParamMode::Edit => self.ptr_ty,
                 JitType::Scalar(s) => clif_type_of(*s),
-                JitType::Record(_) | JitType::Choice(_) => self.ptr_ty,
+                JitType::Record(_) | JitType::Choice(_) | JitType::Array(..) => self.ptr_ty,
             };
             clif_sig.params.push(AbiParam::new(clif_ty));
             param_tys.push(jty);
         }
         let ret_ty = jit_type_of(&sig.ret, &self.units, &self.records, &self.choices);
         match &ret_ty {
-            JitType::Record(_) | JitType::Choice(_) => {
+            JitType::Record(_) | JitType::Choice(_) | JitType::Array(..) => {
                 clif_sig.params.push(AbiParam::new(self.ptr_ty));
                 clif_sig.returns.push(AbiParam::new(types::I64));
             }
@@ -259,14 +271,15 @@ impl<'a> JitBuildState<'a> {
         let mut func_ids: BTreeMap<String, FuncId> = BTreeMap::new();
         let mut fn_sigs: BTreeMap<String, &FnSig> = BTreeMap::new();
         for sig in &self.extern_fns {
-            if !self.registered_symbols.contains(sig.name.as_str()) {
+            let symbol = sig.name.rsplit("::").next().unwrap_or(&sig.name);
+            if !self.registered_symbols.contains(symbol) {
                 return Err(JitError::Module(format!(
                     "unresolved extern function `{}` (not registered in JIT runtime)",
                     sig.name
                 )));
             }
             let (clif_sig, _, _) = self.make_sig(sig, true);
-            let id = self.jit_module.declare_function(&sig.name, Linkage::Import, &clif_sig)
+            let id = self.jit_module.declare_function(symbol, Linkage::Import, &clif_sig)
                 .map_err(|e| JitError::Module(format!("import `{}`: {e}", sig.name)))?;
             func_ids.insert(sig.name.clone(), id);
             fn_sigs.insert(sig.name.clone(), *sig);
@@ -350,7 +363,7 @@ impl<'a> JitBuildState<'a> {
                 Item::Choice(c) => { choice_decls.insert(c.name.clone(), c.clone()); }
                 Item::Fn(f) => fns.push(f),
                 Item::ExternFn(sig) => extern_fns.push(sig),
-                Item::Interface(_) => {}
+                Item::Interface(_) | Item::Test(_) => {}
             }
         }
         if let Some(roots) = entries {
@@ -369,72 +382,22 @@ impl<'a> JitBuildState<'a> {
     }
 }
 
+/// Compile every function of a checked module. Namespaced items are resolved to their
+/// qualified names (`bank::open`) and `test` items are skipped.
 pub fn compile_module_native(sal_mod: &Module) -> Result<CompiledModule, JitError> {
     let start = Instant::now();
-    JitBuildState::prepare(sal_mod)?.finish(start)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cranelift_codegen::binemit::Reloc;
-    use sal_core::{check_module, parse_module};
-
-    #[test]
-    fn jit_literals_use_long_range_relocations() -> Result<(), String> {
-        let src = "function entry() returns Int\n  effects none\ndo\n  let d: Decimal = 0.125\n  let s = \"hello-reloc\"\n  return stringLength(s) + decimalMantissa(d)\nend\n";
-        let module = parse_module(src).map_err(|e| e.to_string())?;
-        check_module(&module).map_err(|e| e.to_string())?;
-
-        let mut state = JitBuildState::prepare(&module).map_err(|e| e.to_string())?;
-        assert!(!state.jit_module.isa().flags().use_colocated_libcalls(), "colocated libcalls must be disabled");
-        if cfg!(target_arch = "x86_64") {
-            assert!(state.jit_module.isa().flags().is_pic(), "x86_64 JIT must enable PIC");
-        }
-        let mut func_ids = BTreeMap::new();
-        let mut fn_sigs = BTreeMap::new();
-        let mut declared = Vec::new();
-        for f in &state.fns {
-            let (clif_sig, _, ret_ty) = state.make_sig(&f.sig, false);
-            let id = state.jit_module.declare_function(&f.sig.name, Linkage::Export, &clif_sig).map_err(|e| e.to_string())?;
-            func_ids.insert(f.sig.name.clone(), id);
-            fn_sigs.insert(f.sig.name.clone(), &f.sig);
-            declared.push((*f, clif_sig, ret_ty));
-        }
-        let env = LowerEnv {
-            units: &state.units, records: &state.records, record_decls: &state.record_decls,
-            choice_decls: &state.choice_decls, choices: &state.choices, variants: &state.variants,
-            func_ids: &func_ids, fn_sigs: &fn_sigs, ptr_ty: state.ptr_ty,
-            frontend_config: state.frontend_config, module_uses_decimal: state.module_uses_decimal, mode: ClifTargetMode::Jit,
-        };
-        let mut cache = BuiltinCache::new(ClifTargetMode::Jit.data_linkage());
-        let mut ctx = state.jit_module.make_context();
-        let mut fn_ctx = FunctionBuilderContext::new();
-        for (f, sig, ret_ty) in declared {
-            ctx.func.signature = sig;
-            lower_function(&mut ctx.func, &mut fn_ctx, &mut state.jit_module, &env, &mut cache, f, ret_ty).map_err(|e| e.to_string())?;
-            let compiled = ctx.compile(state.jit_module.isa(), &mut cranelift_codegen::control::ControlPlane::default()).map_err(|e| format!("{e:?}"))?;
-            for reloc in compiled.buffer.relocs() {
-                assert!(
-                    !matches!(reloc.kind, Reloc::X86PCRel4 | Reloc::Aarch64AdrPrelPgHi21),
-                    "short-range reloc {:?} panics with TryFromIntError when >2 GiB apart",
-                    reloc.kind
-                );
-            }
-            state.jit_module.clear_context(&mut ctx);
-        }
-        let compiled = compile_module_native(&module).map_err(|e| e.to_string())?;
-        assert_eq!(compiled.call_i64("entry", &[]).map_err(|e| e.to_string())?, 136);
-        Ok(())
-    }
+    let resolved = sal_core::checker::resolve_module(sal_mod);
+    JitBuildState::prepare(&resolved)?.finish(start)
 }
 
 mod reach;
 
-/// Compile only the functions and externs transitively reachable from `entries`.
+/// Compile only the functions and externs transitively reachable from `entries`
+/// (qualified names such as `bank::open` for namespaced functions).
 pub fn compile_module_native_entries(sal_mod: &Module, entries: &[&str]) -> Result<CompiledModule, JitError> {
     let start = Instant::now();
-    JitBuildState::prepare_for_entries(sal_mod, Some(entries))?.finish(start)
+    let resolved = sal_core::checker::resolve_module(sal_mod);
+    JitBuildState::prepare_for_entries(&resolved, Some(entries))?.finish(start)
 }
 
 /// Compile only the functions and externs transitively reachable from a single `entry` function.

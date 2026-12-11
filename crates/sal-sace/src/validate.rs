@@ -7,18 +7,53 @@ use sace_model::{
 };
 use sal_core::checker::SymbolTable;
 use sal_core::{
-    Item, SymbolRefKind, check_symbol_against, extract_contract, extract_refs, parse_item,
+    Item, SymbolRefKind, Visibility, check_symbol_against, extract_contract, extract_refs,
+    parse_item, qualify,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Qualified names a reference written inside `namespace` may denote: the same
+/// namespace first, then the top level. Qualified references denote themselves.
+pub(crate) fn ref_candidates(namespace: &[String], name: &str) -> Vec<String> {
+    if namespace.is_empty() || name.contains("::") {
+        vec![name.to_string()]
+    } else {
+        vec![qualify(namespace, name), name.to_string()]
+    }
+}
+
+/// Qualified variant names of a choice symbol, which `ns::Red` / `case Red` references
+/// resolve to; empty for every other symbol (only choices are parsed).
+pub(crate) fn choice_variant_names(sv: &SymbolVersion) -> Vec<String> {
+    if sv.kind != "choice" {
+        return Vec::new();
+    }
+    match parse_item(&sv.body) {
+        Ok(Item::Choice(choice)) => choice.variants.iter().map(|v| qualify(&choice.namespace, &v.name)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// SACE visibility label of a SAL item.
+pub(crate) fn visibility_label(item: &Item) -> &'static str {
+    match item.visibility() {
+        Visibility::Public => "pub",
+        Visibility::Private => "private",
+    }
+}
+
 /// Resolve extracted AST symbol references into SACE dependency edges.
+// @sace-calls ref_candidates
 pub fn resolve_ref_edges(
     item: &Item,
     name_to_id: &BTreeMap<String, SymbolId>,
 ) -> BTreeSet<DependencyEdge> {
     let mut refs = BTreeSet::new();
     for r in extract_refs(item) {
-        let edge = match name_to_id.get(&r.name) {
+        let target = ref_candidates(item.namespace_path(), &r.name)
+            .iter()
+            .find_map(|candidate| name_to_id.get(candidate));
+        let edge = match target {
             Some(target_id) => DependencyEdge {
                 to: target_id.clone(),
                 kind: match r.kind {
@@ -51,7 +86,7 @@ fn collect_symbol_deps(
         }
     }
     for r in extract_refs(item) {
-        names.insert(r.name);
+        names.extend(ref_candidates(item.namespace_path(), &r.name));
     }
 }
 
@@ -89,8 +124,11 @@ fn expand_context_items(
             .collect();
 
         if !unseen_names.is_empty() {
+            // @sace-calls choice_variant_names
             for (id, sv) in overlay_snapshot.live_symbols() {
-                if sv.language != LANGUAGE || !unseen_names.contains(&sv.display_name) {
+                let named = unseen_names.contains(&sv.display_name)
+                    || choice_variant_names(sv).iter().any(|v| unseen_names.contains(v));
+                if sv.language != LANGUAGE || !named {
                     continue;
                 }
                 if !visited_ids.insert(id.clone()) {
@@ -193,12 +231,19 @@ pub fn inspect_symbol_edges(
     let contract = Contract::new(LANGUAGE, sc.surface);
 
     let mut name_to_id: BTreeMap<String, SymbolId> = BTreeMap::new();
+    let mut variant_owners: Vec<(String, SymbolId)> = Vec::new();
+    // @sace-calls choice_variant_names
     for (id, sv) in overlay_snapshot.live_symbols() {
         if sv.language == LANGUAGE {
             name_to_id.insert(sv.display_name.clone(), id.clone());
+            variant_owners.extend(choice_variant_names(sv).into_iter().map(|v| (v, id.clone())));
         }
     }
-    name_to_id.insert(item.name().to_string(), symbol.symbol_id.clone());
+    name_to_id.insert(item.qualified_name(), symbol.symbol_id.clone());
+    // A variant reference depends on its choice; real symbol names take precedence.
+    for (variant, owner) in variant_owners {
+        name_to_id.entry(variant).or_insert(owner);
+    }
 
     let refs = resolve_ref_edges(&item, &name_to_id);
     Ok((refs, contract))
@@ -212,8 +257,9 @@ pub fn decode_sal_item(body: &str) -> Result<ParsedSymbol, String> {
                 ok: true,
                 kind: Some(item.kind_name().to_string()),
                 namespace: Some(item.namespace().to_string()),
-                display_name: Some(item.name().to_string()),
-                visibility: Some("pub".to_string()),
+                display_name: Some(item.qualified_name()),
+                // @sace-calls visibility_label
+                visibility: Some(visibility_label(&item).to_string()),
                 contract: Some(Contract::new(LANGUAGE, sc.surface)),
                 doc: Some(String::new()),
                 syntax_error: None,

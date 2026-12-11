@@ -4,6 +4,11 @@ pub(crate) mod contracts;
 mod js;
 mod kotlin;
 mod order;
+mod p111_branch;
+mod p111_contract;
+mod p111_lower;
+mod p111_stmt;
+mod p111_walk;
 mod rust;
 mod st;
 mod swift;
@@ -65,15 +70,19 @@ impl fmt::Display for EmitError {
 impl std::error::Error for EmitError {}
 
 pub fn emit_c_with_options(module: &Module, opts: CEmitOptions) -> Result<String, EmitError> {
+    // @sace-calls prepare_module_for_emit
+    let prepared = p111_lower::prepare_module_for_emit(module);
     // @sace-calls canonical_items
-    let items = crate::canonical_items(module);
+    let items = crate::canonical_items(&prepared);
     let ctx = EmitContext::from_module(&items);
     c::emit_with_options(&items, &ctx, opts)
 }
 
 pub fn emit_module(module: &Module, target: EmitTarget) -> Result<String, EmitError> {
+    // @sace-calls prepare_module_for_emit
+    let prepared = p111_lower::prepare_module_for_emit(module);
     // @sace-calls canonical_items
-    let items = crate::canonical_items(module);
+    let items = crate::canonical_items(&prepared);
     let ctx = EmitContext::from_module(&items);
     match target {
         EmitTarget::C => c::emit(&items, &ctx),

@@ -77,6 +77,8 @@ pub enum StHelper {
 pub struct StModuleTracker {
     pub helpers: BTreeSet<StHelper>,
     pub ctors: BTreeSet<String>,
+    /// Phase 1.1.1 helper `FUNCTION` sources (shift / rotate / index / assert).
+    pub p111: BTreeSet<String>,
 }
 
 pub fn st_int_width(w: IntWidth) -> &'static str {
@@ -371,6 +373,8 @@ pub fn collect_st_locals(
                 collect_st_locals(else_body, ctx, locals, seen, decls)?;
             }
             Stmt::While { body, .. } => collect_st_locals(body, ctx, locals, seen, decls)?,
+            Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` loops")),
+            Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Match { arms, .. } => {
                 for arm in arms {
                     if let Pattern::Variant { name, bindings } = &arm.pattern

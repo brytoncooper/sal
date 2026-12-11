@@ -1,7 +1,7 @@
 //! Per-function LLVM IR emission: entry allocas, structured control flow, `Match` dispatch,
 //! returns through `sret`, shared trap blocks, and frame-scoped `Decimal128` release.
 
-use super::{LlvmError, ModState, by_pointer, global, llvm_ty, param_list, ret_llvm, ret_sig_llvm, scalar_bytes};
+use super::{LlvmError, ModState, by_pointer, callable_symbol, global, llvm_ty, param_list, ret_llvm, ret_sig_llvm, scalar_bytes};
 use sal_core::ast::ParamMode;
 use crate::mir::{
     MirArm, MirDecFrame, MirExpr, MirFunction, MirModule, MirPattern, MirStmt, MirType,
@@ -24,8 +24,11 @@ pub(super) struct FnEmitter<'a> {
     dec_mark: Option<String>,
     trap_blocks: BTreeMap<u8, String>,
     pub terminated: bool,
+    /// Innermost-last `(break target, continue target)` labels of enclosing loops.
+    pub loop_stack: Vec<(String, String)>,
 }
 
+// @sace-calls callable_symbol
 /// Emit `define ... { ... }` for one `SAL-MIR` function.
 pub(super) fn emit_function(mir: &MirModule, st: &mut ModState, f: &MirFunction) -> Result<String, LlvmError> {
     let mut e = FnEmitter {
@@ -42,6 +45,7 @@ pub(super) fn emit_function(mir: &MirModule, st: &mut ModState, f: &MirFunction)
         dec_mark: None,
         trap_blocks: BTreeMap::new(),
         terminated: false,
+        loop_stack: Vec::new(),
     };
     for (idx, p) in f.params.iter().enumerate() {
         let incoming = format!("%p{idx}");
@@ -71,7 +75,7 @@ pub(super) fn emit_function(mir: &MirModule, st: &mut ModState, f: &MirFunction)
         out,
         "define {} {}({}) #0 {{\nentry:",
         ret_sig_llvm(&f.ret, false),
-        global(&f.name),
+        global(&callable_symbol(&f.name, false)),
         param_list(mir, &f.params, &f.ret, true)
     );
     out.push_str(&e.allocas);
@@ -163,8 +167,13 @@ impl FnEmitter<'_> {
         Ok(())
     }
 
+    // @sace-calls emit_loop_exit
     // @sace-calls emit_match
     // @sace-calls store_value
+    // @sace-calls emit_if
+    // @sace-calls emit_while
+    // @sace-calls emit_for_range
+    // @sace-calls emit_array_set
     fn stmt(&mut self, stmt: &MirStmt) -> Result<(), LlvmError> {
         match stmt {
             MirStmt::Let { name, ty, value } => {
@@ -183,27 +192,12 @@ impl FnEmitter<'_> {
                     self.store(&ty, &v, &addr);
                 }
             }
-            MirStmt::If { cond, then_body, else_body } => {
-                let c = self.cond_i1(cond)?;
-                let (then_l, else_l, merge) = (self.label("then"), self.label("else"), self.label("endif"));
-                self.emit(&format!("br i1 {c}, label %{then_l}, label %{else_l}"));
-                let then_term = self.branch(&then_l, then_body, &merge)?;
-                let else_term = self.branch(&else_l, else_body, &merge)?;
-                if then_term && else_term {
-                    self.terminated = true;
-                } else {
-                    self.start_block(&merge);
-                }
-            }
-            MirStmt::While { cond, body } => {
-                let (head, body_l, exit) = (self.label("while"), self.label("body"), self.label("endwhile"));
-                self.emit(&format!("br label %{head}"));
-                self.start_block(&head);
-                let c = self.cond_i1(cond)?;
-                self.emit(&format!("br i1 {c}, label %{body_l}, label %{exit}"));
-                self.branch(&body_l, body, &head)?;
-                self.start_block(&exit);
-            }
+            MirStmt::If { cond, then_body, else_body } => self.emit_if(cond, then_body, else_body)?,
+            MirStmt::While { cond, body } => self.emit_while(cond, body)?,
+            MirStmt::ForRange { var, ty, start, end, body } => self.emit_for_range(var, ty, start, end, body)?,
+            MirStmt::Break => self.emit_loop_exit(true)?,
+            MirStmt::Continue => self.emit_loop_exit(false)?,
+            MirStmt::ArraySet { place, index, value } => self.emit_array_set(place, index, value)?,
             MirStmt::Match { scrutinee, arms } => self.emit_match(scrutinee, arms)?,
             MirStmt::TrapIf { cond, code } => {
                 let c = self.cond_i1(cond)?;
@@ -222,7 +216,7 @@ impl FnEmitter<'_> {
     }
 
     /// Emit `body` in block `label`, falling through to `next`; returns `true` if it terminated.
-    fn branch(&mut self, label: &str, body: &[MirStmt], next: &str) -> Result<bool, LlvmError> {
+    pub fn branch(&mut self, label: &str, body: &[MirStmt], next: &str) -> Result<bool, LlvmError> {
         self.start_block(label);
         self.stmts(body)?;
         let term = self.terminated;
@@ -345,9 +339,11 @@ impl FnEmitter<'_> {
     }
 
     /// Mark every `Decimal128` handle stored at `addr` (of type `ty`) as surviving this frame.
-    fn keep_decimals(&mut self, addr: &str, ty: &MirType) {
+    // @sace-calls keep_array_decimals
+    pub fn keep_decimals(&mut self, addr: &str, ty: &MirType) {
         let mir = self.mir;
         match ty {
+            MirType::Array(elem, len) if mir.contains_decimal(elem) => self.keep_array_decimals(addr, elem, *len),
             MirType::Decimal => {
                 let h = self.load(ty, addr);
                 self.rt_call("i64", "sal_rt_dec_keep", &[("i64", h)]);

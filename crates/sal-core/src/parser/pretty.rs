@@ -1,7 +1,7 @@
 use super::exprs::{POSTFIX_PRECEDENCE, UNARY_PRECEDENCE, binary_precedence};
 use crate::ast::{
-    BinOp, CallArg, ContractClause, Expr, FnSig, Item, Module, ParamMode, Pattern, Stmt, TypeExpr,
-    UnaryOp,
+    BinOp, CallArg, ContractClause, Expr, FnSig, Item, MatchArm, Module, ParamMode, Pattern, Stmt,
+    TypeExpr, UnaryOp, Visibility,
 };
 use std::fmt::Write as _;
 
@@ -44,9 +44,11 @@ fn needs_grouping_after_minus(expr: &Expr) -> bool {
 
 fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
     // @sace-calls needs_grouping_after_minus
+    // @sace-calls render_branch_expr
     let precedence = match expr {
         Expr::Binary { op, .. } => binary_precedence(*op),
         Expr::Unary { .. } | Expr::Try { .. } => UNARY_PRECEDENCE,
+        Expr::If { .. } | Expr::Match { .. } => 0,
         _ => POSTFIX_PRECEDENCE,
     };
     // After a bare type name in a cast, the parser reads '<' as a
@@ -71,6 +73,7 @@ fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
             UnaryOp::Neg if needs_grouping_after_minus(expr) => format!("-({})", render_expr(expr)),
             UnaryOp::Neg => format!("-{}", unary_operand(expr)),
             UnaryOp::Not => format!("not {}", unary_operand(expr)),
+            UnaryOp::BitNot => format!("~{}", unary_operand(expr)),
         },
         Expr::Binary { op, lhs, rhs, .. } => {
             // The parser reduces equal precedence on the left. On the right
@@ -95,6 +98,44 @@ fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
         }
         Expr::Old { expr, .. } => format!("old({})", render_expr(expr)),
         Expr::Try { expr, .. } => format!("try {}", unary_operand(expr)),
+        Expr::If { .. } | Expr::Match { .. } => render_branch_expr(expr),
+        Expr::ArrayLit { elements, .. } => {
+            format!("[{}]", elements.iter().map(render_expr).collect::<Vec<_>>().join(", "))
+        }
+    }
+}
+
+/// Renders an expression-valued `if`/`match` with indentation relative to column 0.
+// @sace-calls format_match_arms
+fn render_branch_expr(expr: &Expr) -> String {
+    let mut out = String::new();
+    match expr {
+        Expr::If { cond, then_body, else_body, .. } => {
+            let _ = writeln!(out, "if {}", render_expr(cond));
+            format_if_tail(&mut out, then_body, else_body, 0);
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            let _ = writeln!(out, "match {}", render_expr(scrutinee));
+            format_match_arms(&mut out, arms, 0);
+        }
+        _ => return render_expr(expr),
+    }
+    out.push_str("end");
+    out
+}
+
+fn format_match_arms(out: &mut String, arms: &[MatchArm], indent: usize) {
+    let pad = " ".repeat(indent);
+    for arm in arms {
+        if matches!(arm.pattern, Pattern::Wildcard) {
+            let _ = writeln!(out, "{pad}  else");
+        } else {
+            let pat = format_pattern(&arm.pattern);
+            let _ = writeln!(out, "{pad}  case {pat}");
+        }
+        for s in &arm.body {
+            format_stmt(out, s, indent + 4);
+        }
     }
 }
 
@@ -133,7 +174,10 @@ pub fn format_if_tail(out: &mut String, then_body: &[Stmt], else_body: &[Stmt], 
 }
 
 fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
+    // @sace-calls format_match_arms
     let pad = " ".repeat(indent);
+    // Multi-line `if`/`match` expressions continue at the statement's indentation.
+    let render_expr = |e: &Expr| render_expr(e).replace('\n', &format!("\n{pad}"));
     match stmt {
         Stmt::Let {
             mutable,
@@ -171,21 +215,24 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             }
             let _ = writeln!(out, "{pad}end");
         }
+        Stmt::ForRange { var, start, end, body, .. } => {
+            let _ = writeln!(out, "{pad}for {var} in {}..{}", render_expr(start), render_expr(end));
+            for s in body {
+                format_stmt(out, s, indent + 2);
+            }
+            let _ = writeln!(out, "{pad}end");
+        }
+        Stmt::Break(_) => {
+            let _ = writeln!(out, "{pad}break");
+        }
+        Stmt::Continue(_) => {
+            let _ = writeln!(out, "{pad}continue");
+        }
         Stmt::Match {
             scrutinee, arms, ..
         } => {
             let _ = writeln!(out, "{pad}match {}", render_expr(scrutinee));
-            for arm in arms {
-                if matches!(arm.pattern, Pattern::Wildcard) {
-                    let _ = writeln!(out, "{pad}  else");
-                } else {
-                    let pat = format_pattern(&arm.pattern);
-                    let _ = writeln!(out, "{pad}  case {pat}");
-                }
-                for s in &arm.body {
-                    format_stmt(out, s, indent + 4);
-                }
-            }
+            format_match_arms(out, arms, indent);
             let _ = writeln!(out, "{pad}end");
         }
         Stmt::Return { value, .. } => match value {
@@ -221,7 +268,21 @@ pub fn render_signature(sig: &FnSig) -> String {
     )
 }
 
+/// Renders an item with its `private` prefix and `namespace a.b ... end` wrapper, so a
+/// single printed item re-parses with the same scope.
+// @sace-calls render_item_body
 pub fn render_item(item: &Item) -> String {
+    let mut body = render_item_body(item);
+    if item.visibility() == Visibility::Private {
+        body.insert_str(0, "private ");
+    }
+    match item.namespace_path() {
+        [] => body,
+        path => format!("namespace {}\n{body}end\n", path.join(".")),
+    }
+}
+
+fn render_item_body(item: &Item) -> String {
     let mut out = String::new();
     match item {
         Item::Unit(u) => {
@@ -278,6 +339,14 @@ pub fn render_item(item: &Item) -> String {
         }
         Item::ExternFn(sig) => {
             let _ = writeln!(out, "extern {}", render_signature(sig));
+        }
+        Item::Test(t) => {
+            let _ = writeln!(out, "test {:?} effects {}", t.name, t.effects);
+            out.push_str("do\n");
+            for stmt in &t.body {
+                format_stmt(&mut out, stmt, 2);
+            }
+            out.push_str("end\n");
         }
     }
     out

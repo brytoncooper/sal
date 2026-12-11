@@ -39,6 +39,17 @@ fn collect_expr_callees<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
                 collect_expr_callees(&arg.expr, out);
             }
         }
+        // @sace-calls collect_stmts_callees
+        Expr::If { cond, then_body, else_body, .. } => {
+            collect_expr_callees(cond, out);
+            collect_stmts_callees(then_body, out);
+            collect_stmts_callees(else_body, out);
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_expr_callees(scrutinee, out);
+            arms.iter().for_each(|arm| collect_stmts_callees(&arm.body, out));
+        }
+        Expr::ArrayLit { elements, .. } => elements.iter().for_each(|e| collect_expr_callees(e, out)),
     }
 }
 
@@ -64,6 +75,12 @@ fn collect_stmts_callees<'a>(stmts: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
                 collect_expr_callees(cond, out);
                 collect_stmts_callees(body, out);
             }
+            Stmt::ForRange { start, end, body, .. } => {
+                collect_expr_callees(start, out);
+                collect_expr_callees(end, out);
+                collect_stmts_callees(body, out);
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Match {
                 scrutinee, arms, ..
             } => {

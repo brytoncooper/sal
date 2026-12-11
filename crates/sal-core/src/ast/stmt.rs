@@ -33,6 +33,16 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: Span,
     },
+    /// `for var in start..end ... end`: half-open integer range with an immutable loop variable.
+    ForRange {
+        var: String,
+        start: Expr,
+        end: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
     Match {
         scrutinee: Expr,
         arms: Vec<MatchArm>,
@@ -46,6 +56,24 @@ pub enum Stmt {
         expr: Expr,
         span: Span,
     },
+}
+
+impl Stmt {
+    #[must_use]
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Let { span, .. }
+            | Self::Assign { span, .. }
+            | Self::If { span, .. }
+            | Self::While { span, .. }
+            | Self::ForRange { span, .. }
+            | Self::Match { span, .. }
+            | Self::Return { span, .. }
+            | Self::Expr { span, .. }
+            | Self::Break(span)
+            | Self::Continue(span) => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

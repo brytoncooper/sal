@@ -1,0 +1,173 @@
+//! `for var in start..end` ranges and `break` / `continue` loop exits.
+
+use super::bitwise::integer_width;
+use super::match_stmt::check_block_local_must_leaks;
+use super::{FnChecker, LocalBinding, ScopeState};
+use crate::ast::{Expr, Span, Stmt, TypeExpr};
+use std::collections::BTreeSet;
+
+/// One enclosing loop: the first binding id created inside it and the ids already
+/// moved when it was entered.
+#[derive(Debug, Clone)]
+pub(crate) struct LoopFrame {
+    watermark: u64,
+    entry_moved: BTreeSet<u64>,
+}
+
+/// Enters a loop whose body bindings start at the next binding id.
+pub(super) fn push_loop_frame(checker: &mut FnChecker<'_>) {
+    checker.loop_stack.push(LoopFrame {
+        watermark: checker.next_binding_id,
+        entry_moved: checker.moved_ids.clone(),
+    });
+}
+
+/// Integer type shared by both range bounds; an untyped literal bound takes its sibling's type.
+fn check_range_bounds(
+    checker: &mut FnChecker<'_>,
+    start: &Expr,
+    end: &Expr,
+    span: Span,
+) -> Option<TypeExpr> {
+    let (start_ty, end_ty) = if start.is_untyped_numeric() && !end.is_untyped_numeric() {
+        let end_ty = checker.check_expr(end);
+        (checker.check_expr_expected(start, end_ty.as_ref()), end_ty)
+    } else {
+        let start_ty = checker.check_expr(start);
+        let end_ty = checker.check_expr_expected(end, start_ty.as_ref());
+        (start_ty, end_ty)
+    };
+    let (start_ty, end_ty) = (start_ty?, end_ty?);
+    if integer_width(&start_ty).is_none() || !checker.table.types_equal(&start_ty, &end_ty) {
+        checker.push(
+            span,
+            format!(
+                "`for` range bounds must share one integer type (`Int`, `Int8`..`UInt64`), got `{start_ty}` and `{end_ty}`"
+            ),
+            None,
+        );
+        return None;
+    }
+    Some(start_ty)
+}
+
+/// Loops may not consume a linear `must` value bound outside the loop.
+pub(super) fn reject_outer_must_moves(
+    checker: &mut FnChecker<'_>,
+    before: &ScopeState,
+    keyword: &str,
+    span: Span,
+) {
+    let consumed: Vec<String> = before
+        .locals
+        .iter()
+        .filter(|(_, orig)| {
+            orig.is_must
+                && !before.moved_ids.contains(&orig.id)
+                && checker.moved_ids.contains(&orig.id)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in consumed {
+        checker.push(
+            span,
+            format!("cannot consume outer linear `must` value `{name}` inside a `{keyword}` loop"),
+            None,
+        );
+    }
+}
+
+pub(super) fn check_for_stmt(
+    checker: &mut FnChecker<'_>,
+    var: &str,
+    start: &Expr,
+    end: &Expr,
+    body: &[Stmt],
+    span: Span,
+) {
+    // @sace-calls check_range_bounds, reject_outer_must_moves, check_block_local_must_leaks
+    let ty = check_range_bounds(checker, start, end, span).unwrap_or_else(|| TypeExpr::named("Int"));
+    let before = ScopeState {
+        locals: checker.locals.clone(),
+        moved_ids: checker.moved_ids.clone(),
+    };
+    if let Some(prev) = checker.locals.get(var)
+        && prev.is_must
+        && !checker.moved_ids.contains(&prev.id)
+    {
+        checker.push(
+            span,
+            format!("loop variable `{var}` cannot shadow unconsumed linear `must` value (bound at line {})", prev.span.line),
+            None,
+        );
+    }
+    let bounds_diverged = std::mem::take(&mut checker.diverged_expr);
+    // @sace-calls push_loop_frame
+    push_loop_frame(checker);
+    let id = checker.next_binding_id;
+    checker.next_binding_id += 1;
+    let binding = LocalBinding { id, ty, mutable: false, is_must: false, span };
+    checker.locals.insert(var.to_string(), binding);
+    if !checker.check_stmts(body) {
+        check_block_local_must_leaks(checker, &before, span);
+    }
+    checker.loop_stack.pop();
+    reject_outer_must_moves(checker, &before, "for", span);
+    checker.locals = before.locals;
+    checker.moved_ids = before.moved_ids;
+    checker.diverged_expr = bounds_diverged;
+}
+
+/// `break` / `continue`: only inside a loop, never abandoning a loop-local `must` value and
+/// never following the consumption of a `must` value bound outside the innermost loop.
+///
+/// `break` and `continue` leave the innermost loop through a path the loop's own
+/// end-of-body check never sees, and that loop lies inside every enclosing loop, so any
+/// `must` binding older than the innermost loop that was live at its entry and has been
+/// moved on this path would be consumed again (or twice) by the next iteration.
+// @sace-calls report_outer_must_moved_before_exit
+pub(super) fn check_loop_exit(checker: &mut FnChecker<'_>, keyword: &str, span: Span) {
+    let Some(watermark) = checker.loop_stack.last().map(|frame| frame.watermark) else {
+        checker.push(span, format!("`{keyword}` is only valid inside a `while` or `for` loop"), None);
+        return;
+    };
+    report_outer_must_moved_before_exit(checker, keyword, span);
+    let leaked: Vec<(String, TypeExpr)> = checker
+        .locals
+        .iter()
+        .filter(|(_, b)| b.is_must && b.id >= watermark && !checker.moved_ids.contains(&b.id))
+        .map(|(name, b)| (name.clone(), b.ty.clone()))
+        .collect();
+    for (name, ty) in leaked {
+        checker.push(
+            span,
+            format!("`{keyword}` cannot abandon unconsumed linear `must` value `{name}: {ty}` created inside the loop"),
+            Some(format!("consume `{name}` with `take {name}` before `{keyword}`")),
+        );
+    }
+}
+
+/// Reports outer `must` bindings, live at the innermost loop's entry, consumed before `keyword`.
+fn report_outer_must_moved_before_exit(checker: &mut FnChecker<'_>, keyword: &str, span: Span) {
+    let Some(frame) = checker.loop_stack.last() else {
+        return;
+    };
+    let consumed: Vec<String> = checker
+        .locals
+        .iter()
+        .filter(|(_, b)| {
+            b.is_must
+                && b.id < frame.watermark
+                && !frame.entry_moved.contains(&b.id)
+                && checker.moved_ids.contains(&b.id)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in consumed {
+        checker.push(
+            span,
+            format!("cannot consume outer linear `must` value `{name}` inside a loop before `{keyword}`"),
+            Some(format!("consume `{name}` outside the loop, or `return` right after consuming it")),
+        );
+    }
+}

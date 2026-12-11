@@ -5,7 +5,7 @@ use super::{
     TargetIncompatibilityReason as Why,
 };
 use crate::ast::{
-    CallArg, ChoiceDecl, ContractClause, Expr, FnSig, Item, ParamMode, Pattern, Stmt, TypeExpr,
+    ChoiceDecl, Expr, FnSig, MatchArm, ParamMode, Pattern, Stmt, TypeExpr,
 };
 use crate::builtins::lookup_builtin;
 use crate::checker::SymbolTable;
@@ -37,11 +37,14 @@ impl Node {
     // @sace-calls reject
     // @sace-calls raise
     // @sace-calls use_named_type
-    fn use_type(&mut self, ty: &TypeExpr) {
+    pub(super) fn use_type(&mut self, ty: &TypeExpr) {
         match ty {
             TypeExpr::Named(name) => self.use_named_type(name),
-            TypeExpr::Array { elem, .. } => {
-                self.reject(&[TargetId::Native, TargetId::Wasm, TargetId::Js], &Why::UsesFixedArray);
+            TypeExpr::Array { elem, size } => {
+                // WGSL has no zero-length `array<T, 0>`.
+                if *size == 0 {
+                    self.reject(&[TargetId::Wgsl], &Why::UsesFixedArray);
+                }
                 self.use_type(elem);
             }
             TypeExpr::Generic { name, args } => {
@@ -118,7 +121,7 @@ impl Node {
     // @sace-calls use_type
     // @sace-calls use_effect
     // @sace-calls use_edit_param
-    fn use_sig(&mut self, sig: &FnSig, table: &SymbolTable) {
+    pub(super) fn use_sig(&mut self, sig: &FnSig, table: &SymbolTable) {
         for effect in &sig.effects.effects {
             self.use_effect(effect);
         }
@@ -152,7 +155,7 @@ impl Node {
 
     // @sace-calls reject
     // @sace-calls use_type
-    fn use_choice(&mut self, choice: &ChoiceDecl) {
+    pub(super) fn use_choice(&mut self, choice: &ChoiceDecl) {
         self.reject(&[TargetId::Wgsl], &Why::UsesChoiceOrMatch);
         if choice.variants.iter().any(|v| !v.fields.is_empty()) {
             self.reject(DEVICE, &Why::UsesPayloadChoice);
@@ -172,7 +175,8 @@ impl Node {
     // @sace-calls use_type
     // @sace-calls use_variant
     // @sace-calls use_expr
-    fn use_stmts(&mut self, stmts: &[Stmt], table: &SymbolTable) {
+    // @sace-calls use_match
+    pub(super) fn use_stmts(&mut self, stmts: &[Stmt], table: &SymbolTable) {
         for stmt in stmts {
             match stmt {
                 Stmt::Let { ty, value, .. } => {
@@ -194,20 +198,16 @@ impl Node {
                     self.use_expr(cond, table);
                     self.use_stmts(body, table);
                 }
-                Stmt::Match { scrutinee, arms, .. } => {
-                    self.reject(&[TargetId::Wgsl], &Why::UsesChoiceOrMatch);
-                    self.use_expr(scrutinee, table);
-                    for arm in arms {
-                        if let Pattern::Variant { name, .. } = &arm.pattern {
-                            self.use_variant(name, table);
-                        }
-                        self.use_stmts(&arm.body, table);
-                    }
+                Stmt::ForRange { start, end, body, .. } => {
+                    self.use_expr(start, table);
+                    self.use_expr(end, table);
+                    self.use_stmts(body, table);
                 }
+                Stmt::Match { scrutinee, arms, .. } => self.use_match(scrutinee, arms, table),
                 Stmt::Return { value: Some(expr), .. } | Stmt::Expr { expr, .. } => {
                     self.use_expr(expr, table);
                 }
-                Stmt::Return { value: None, .. } => {}
+                Stmt::Return { value: None, .. } | Stmt::Break(_) | Stmt::Continue(_) => {}
             }
         }
     }
@@ -217,7 +217,8 @@ impl Node {
     // @sace-calls use_named_type
     // @sace-calls use_variant
     // @sace-calls use_call
-    fn use_expr(&mut self, expr: &Expr, table: &SymbolTable) {
+    // @sace-calls use_match
+    pub(super) fn use_expr(&mut self, expr: &Expr, table: &SymbolTable) {
         match expr {
             Expr::IntLit(n, _) if !(i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(n) => {
                 self.use_named_type("Int");
@@ -255,7 +256,7 @@ impl Node {
                 self.use_expr(rhs, table);
             }
             Expr::Call { callee, args, .. } => {
-                self.use_call(callee, args, table);
+                self.use_call(callee, table);
                 for arg in args {
                     self.use_expr(&arg.expr, table);
                 }
@@ -267,13 +268,38 @@ impl Node {
                     self.use_expr(&arg.expr, table);
                 }
             }
+            Expr::If { cond, then_body, else_body, .. } => {
+                self.use_expr(cond, table);
+                self.use_stmts(then_body, table);
+                self.use_stmts(else_body, table);
+            }
+            Expr::ArrayLit { elements, .. } => {
+                elements.iter().for_each(|e| self.use_expr(e, table));
+            }
+            Expr::Match { scrutinee, arms, .. } => self.use_match(scrutinee, arms, table),
+        }
+    }
+
+    // @sace-calls reject
+    // @sace-calls use_expr
+    // @sace-calls use_variant
+    // @sace-calls use_stmts
+    /// Statement and expression `match`: WGSL lowers neither.
+    fn use_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], table: &SymbolTable) {
+        self.reject(&[TargetId::Wgsl], &Why::UsesChoiceOrMatch);
+        self.use_expr(scrutinee, table);
+        for arm in arms {
+            if let Pattern::Variant { name, .. } = &arm.pattern {
+                self.use_variant(name, table);
+            }
+            self.use_stmts(&arm.body, table);
         }
     }
 
     // @sace-calls reject
     // @sace-calls use_variant
     // @sace-calls use_builtin
-    fn use_call(&mut self, callee: &str, args: &[CallArg], table: &SymbolTable) {
+    fn use_call(&mut self, callee: &str, table: &SymbolTable) {
         if table.records.contains_key(callee) {
             self.types.insert(callee.to_string());
         } else if table.variants_to_choice.contains_key(callee) {
@@ -283,12 +309,8 @@ impl Node {
         } else if matches!(callee, "Some" | "None" | "Ok" | "Err") {
             let name = if matches!(callee, "Some" | "None") { "Option" } else { "Result" };
             self.reject(&TargetId::ALL, &Why::UsesGenericType(name.to_string()));
-        } else if matches!(callee, "arrayLength" | "arrayGet") {
-            self.use_builtin(callee);
-            let literal_index = args.get(1).and_then(|a| a.expr.integer_literal());
-            if callee == "arrayGet" && literal_index.is_none() {
-                self.reject(&[TargetId::C11], &Why::UsesBuiltin(callee.to_string()));
-            }
+        } else if INTRINSICS.contains(&callee) {
+            // Lowered by every backend; operand types are checked via their declarations.
         } else if lookup_builtin(callee).is_some() {
             self.use_builtin(callee);
         } else {
@@ -371,60 +393,21 @@ impl Node {
     }
 }
 
-/// Whether a backend lowers a runtime or fixed-array builtin.
+/// Phase 1.1.1 bit, fixed-array and assertion intrinsics that every backend lowers.
+const INTRINSICS: &[&str] =
+    &["rotateLeft", "rotateRight", "arrayGet", "arraySet", "arrayLength", "assert", "assertEq"];
+
+/// Whether a backend lowers a runtime builtin.
 fn lowers_builtin(target: TargetId, name: &str) -> bool {
     let decimal = name.starts_with("decimal");
-    let array = matches!(name, "arrayLength" | "arrayGet");
     let text = matches!(
         name,
         "stringLength" | "stringEquals" | "stringConcat" | "bytesLength" | "bytesGet"
     );
     match target {
-        TargetId::Native => !array,
-        TargetId::Wasm => decimal,
-        TargetId::C11 | TargetId::Rust => decimal || array,
-        TargetId::Swift | TargetId::Kotlin => decimal || array || text,
-        TargetId::Wgsl => array,
-        TargetId::Js | TargetId::St => false,
+        TargetId::Native => true,
+        TargetId::Wasm | TargetId::C11 | TargetId::Rust => decimal,
+        TargetId::Swift | TargetId::Kotlin => decimal || text,
+        TargetId::Js | TargetId::Wgsl | TargetId::St => false,
     }
-}
-
-// @sace-calls reject
-// @sace-calls use_type
-// @sace-calls use_sig
-// @sace-calls use_choice
-// @sace-calls use_stmts
-// @sace-calls use_expr
-pub(super) fn scan_symbol(item: &Item, table: &SymbolTable) -> Node {
-    let mut node = Node::default();
-    match item {
-        Item::Unit(u) => node.use_type(&u.base),
-        Item::Record(r) => {
-            for field in &r.fields {
-                node.use_type(&field.ty);
-            }
-        }
-        Item::Choice(c) => node.use_choice(c),
-        Item::Interface(i) => {
-            node.reject(EMITTED, &Why::UsesInterface);
-            for method in &i.methods {
-                node.use_sig(method, table);
-            }
-        }
-        Item::Fn(f) => {
-            node.use_sig(&f.sig, table);
-            for clause in &f.contracts {
-                let (ContractClause::Requires(e, _) | ContractClause::Ensures(e, _)) = clause;
-                node.use_expr(e, table);
-            }
-            node.use_stmts(&f.body, table);
-        }
-        Item::ExternFn(sig) => {
-            use TargetId::{Js, Rust, St, Wgsl};
-            node.facts.uses_ffi = true;
-            node.reject(&[Rust, Js, Wgsl, St], &Why::UsesExternFn);
-            node.use_sig(sig, table);
-        }
-    }
-    node
 }

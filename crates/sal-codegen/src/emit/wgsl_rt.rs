@@ -59,8 +59,11 @@ pub enum WgslHelper {
     U32ToI32,
     F32ToI32,
     F32ToU32,
+    /// Phase 1.1.1 shift / rotate / index / assert helpers.
+    P111(super::wgsl_p111::WgslP111),
 }
 
+// @sace-calls wgsl_p111_name
 pub const fn wgsl_helper_name(h: WgslHelper) -> &'static str {
     match h {
         WgslHelper::AddI32 => "sal_add_i32",
@@ -79,6 +82,7 @@ pub const fn wgsl_helper_name(h: WgslHelper) -> &'static str {
         WgslHelper::U32ToI32 => "sal_u32_to_i32",
         WgslHelper::F32ToI32 => "sal_f32_to_i32",
         WgslHelper::F32ToU32 => "sal_f32_to_u32",
+        WgslHelper::P111(h) => super::wgsl_p111::wgsl_p111_name(h),
     }
 }
 
@@ -183,6 +187,7 @@ fn sal_neg_i32(a: i32) -> i32 {
     }
 }
 
+// @sace-calls wgsl_p111_body
 const fn wgsl_other_helper_body(helper: WgslHelper) -> &'static str {
     match helper {
         WgslHelper::AddU32 => "\
@@ -249,6 +254,7 @@ fn sal_f32_to_u32(x: f32) -> u32 {
     if ((bits & 0x7f800000u) == 0x7f800000u || x <= -1.0 || x >= 4294967296.0) { sal_fault = 1u; return 0u; }
     return u32(trunc(x));
 }\n\n",
+        WgslHelper::P111(h) => super::wgsl_p111::wgsl_p111_body(h),
         _ => "",
     }
 }

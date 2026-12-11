@@ -292,7 +292,8 @@ BIN="${CARGO_TARGET_DIR}/release/sal-burnin"
 PHASE0_RC=0 QUALITY_RC=0 BURNIN_RC=0
 echo "[bigbox] running stable Phase 0 tests (see ${OUT}/phase0_tests.log)"
 cargo test --release -p sal-burnin --no-fail-fast \
-  --test sal_interp_oracle --test lean_batch_oracle --test cross_target_parity \
+  --test sal_interp_oracle --test lean_batch_oracle --test lean_checker_oracle \
+  --test quint_trace_replay --test cross_target_parity \
   --test phase0_quality_suites --test target_validators --test heap_ast_fuzzer \
   --test wgsl_regressions --test bigbox_script \
   -- --nocapture >"${OUT}/phase0_tests.log" 2>&1 || PHASE0_RC="$?"

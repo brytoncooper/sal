@@ -38,20 +38,20 @@ pub fn emit_swift_named_ctor(
 pub fn emit_swift_builtin_call(
     callee: &str,
     args: &[CallArg],
+    expected: Option<&TypeExpr>,
     ctx: &EmitContext,
     locals: &BTreeMap<String, TypeExpr>,
 ) -> Result<Option<String>, EmitError> {
     let dec = TypeExpr::named("Decimal");
     let i64_ty = TypeExpr::named("Int");
+    // @sace-calls emit_swift_p111_call
+    if let Some(res) = super::swift_p111::emit_swift_p111_call(callee, args, expected, ctx, locals) {
+        return res.map(Some);
+    }
     let out = match (callee, args) {
         ("arrayLength", [a]) => {
             format!("Int64(({}).count)", emit_swift_expr(&a.expr, None, ctx, locals)?)
         }
-        ("arrayGet", [a, i]) => format!(
-            "({})[Int(({}))]",
-            emit_swift_expr(&a.expr, None, ctx, locals)?,
-            emit_swift_expr(&i.expr, Some(&i64_ty), ctx, locals)?
-        ),
         ("decimalFromInt", [v]) => format!(
             "salCheckDec(Decimal(({})))",
             emit_swift_expr(&v.expr, Some(&i64_ty), ctx, locals)?
@@ -121,6 +121,7 @@ pub fn emit_swift_builtin_call(
 pub fn emit_swift_call(
     callee: &str,
     args: &[CallArg],
+    expected: Option<&TypeExpr>,
     ctx: &EmitContext,
     locals: &BTreeMap<String, TypeExpr>,
 ) -> Result<String, EmitError> {
@@ -146,7 +147,7 @@ pub fn emit_swift_call(
         }
         return Ok(format!("{}({})", swift_ident(callee), rendered.join(", ")));
     }
-    if let Some(b) = emit_swift_builtin_call(callee, args, ctx, locals)? {
+    if let Some(b) = emit_swift_builtin_call(callee, args, expected, ctx, locals)? {
         return Ok(b);
     }
     Err(unsupported(TARGET, format!("call to `{callee}`")))

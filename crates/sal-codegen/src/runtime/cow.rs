@@ -46,6 +46,20 @@ pub fn cow_insert<T>(table: &mut CowTable<T>, handle: i64, data: T) -> bool {
     true
 }
 
+/// Allocate a fresh handle bound to a new `rc == 1` buffer holding `data` (`0` on exhaustion).
+pub fn cow_alloc<T>(table: &mut CowTable<T>, next_handle: &mut i64, data: T) -> i64 {
+    let handle = *next_handle;
+    let Some(next) = handle.checked_add(1) else {
+        return 0;
+    };
+    *next_handle = next;
+    if cow_insert(table, handle, data) {
+        handle
+    } else {
+        0
+    }
+}
+
 /// O(1) zero-copy alias: point a newly allocated handle at the same backing buffer and increment `rc`.
 pub fn cow_clone_handle<T>(
     table: &mut CowTable<T>,

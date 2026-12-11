@@ -4,6 +4,9 @@ mod rust_expr;
 #[path = "rust_ops.rs"]
 mod rust_ops;
 
+#[path = "rust_p111.rs"]
+mod rust_p111;
+
 #[path = "rust_runtime.rs"]
 mod rust_runtime;
 
@@ -174,6 +177,9 @@ fn emit_rs_stmt(
             }
             let _ = writeln!(out, "{pad}}}");
         }
+        Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` range without an integer type")),
+        Stmt::Break(_) => out.push_str(&format!("{pad}break;\n")),
+        Stmt::Continue(_) => out.push_str(&format!("{pad}continue;\n")),
         Stmt::While { cond, body, .. } => {
             let bt = TypeExpr::named("Bool");
             let _ = writeln!(out, "{pad}while ({}) {{", emit_rs_expr(cond, Some(&bt), ctx, st, uses)?);
@@ -315,6 +321,8 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
             Item::ExternFn(sig) => {
                 return Err(unsupported(TARGET, format!("extern function `{}`", sig.name)));
             }
+            // Tests run only in the interpreter; targets never emit them.
+            Item::Test(_) => {}
             Item::Interface(i) => return Err(unsupported(TARGET, format!("interface `{}`", i.name))),
         }
     }

@@ -2,7 +2,7 @@
 mod expr;
 
 use super::heap::Heap;
-use super::ops::type_of;
+use super::ops::{make_int, type_name, type_of};
 use super::{Eval, EvalOutcome, EvalValue, SalFault, Value, runtime};
 use sal_core::{ContractClause, Expr, FnDecl, Item, Module, Pattern, Stmt, TypeExpr};
 use std::collections::BTreeMap;
@@ -13,6 +13,8 @@ type Flow<T = Value> = Result<T, Exit>;
 enum Exit {
     Fault(SalFault),
     Return(Value),
+    Break,
+    Continue,
 }
 
 impl From<SalFault> for Exit {
@@ -26,6 +28,7 @@ impl Exit {
         match self {
             Self::Fault(fault) => fault,
             Self::Return(_) => runtime("unexpected early return in contract"),
+            Self::Break | Self::Continue => runtime("loop exit outside a loop"),
         }
     }
 }
@@ -34,7 +37,10 @@ impl Exit {
 struct Frame {
     scopes: Vec<Bindings>,
     old: Bindings,
-    old_snapshots: BTreeMap<usize, Value>,
+    /// `old(...)` values (or entry faults) captured at function entry.
+    old_snapshots: BTreeMap<usize, Eval<Value>>,
+    /// Return type of the running function, for `return` inside branch expressions.
+    ret: Option<TypeExpr>,
 }
 
 impl Frame {
@@ -151,6 +157,7 @@ impl<'a> Interpreter<'a> {
             old: params.clone(),
             scopes: vec![params],
             old_snapshots: BTreeMap::new(),
+            ret: Some(f.sig.ret.clone()),
         };
         for clause in &f.contracts {
             if let ContractClause::Requires(expr, _) = clause
@@ -170,9 +177,9 @@ impl<'a> Interpreter<'a> {
                     match node {
                         Expr::Old { expr: inner, .. } => {
                             let key = std::ptr::from_ref(node).addr();
-                            let snap = self
-                                .expr(&mut frame, inner, None)
-                                .map_err(|exit| exit.contract_fault())?;
+                            // A fault (e.g. inside an untaken `ensures` branch) is kept,
+                            // not raised: it only matters if that `old(...)` is evaluated.
+                            let snap = self.expr(&mut frame, inner, None).map_err(|exit| exit.contract_fault());
                             frame.old_snapshots.insert(key, snap);
                         }
                         Expr::UnitWrap { expr: inner, .. }
@@ -200,6 +207,16 @@ impl<'a> Interpreter<'a> {
                         | Expr::BoolLit(..)
                         | Expr::StrLit(..)
                         | Expr::Var(..) => {}
+                        // Contract branches are single value expressions.
+                        Expr::If { cond, then_body, else_body, .. } => {
+                            old_stack.push(cond);
+                            old_stack.extend(then_body.iter().chain(else_body).filter_map(stmt_value));
+                        }
+                        Expr::Match { scrutinee, arms, .. } => {
+                            old_stack.push(scrutinee);
+                            old_stack.extend(arms.iter().flat_map(|arm| &arm.body).filter_map(stmt_value));
+                        }
+                        Expr::ArrayLit { elements, .. } => old_stack.extend(elements.iter().rev()),
                     }
                 }
             }
@@ -207,10 +224,11 @@ impl<'a> Interpreter<'a> {
         // @sace-calls expr
         // @sace-calls contract_fault
         // @sace-calls block
+        // @sace-calls stmt_value
         let value = match self.block(&mut frame, &f.body, &f.sig.ret, Bindings::new()) {
             Ok(value) => value.unwrap_or(Value::Unit),
             Err(Exit::Return(value)) => value,
-            Err(Exit::Fault(fault)) => return Err(fault),
+            Err(exit) => return Err(exit.contract_fault()),
         };
         frame
             .scopes
@@ -248,6 +266,8 @@ impl<'a> Interpreter<'a> {
     ) -> Flow<Option<Value>> {
         // @sace-calls bind
         // @sace-calls place
+        // @sace-calls for_range
+        // @sace-calls loop_pass
         // @sace-calls step
         // @sace-calls block
         // @sace-calls expr
@@ -282,12 +302,19 @@ impl<'a> Interpreter<'a> {
                 }
                 Stmt::While { cond, body, .. } => {
                     while boolean(self.expr(frame, cond, None)?)? {
-                        if let Some(value) = self.block(frame, body, ret, Bindings::new())? {
-                            return Ok(Some(value));
+                        match loop_pass(self.block(frame, body, ret, Bindings::new()))? {
+                            Pass::Next => {}
+                            Pass::Stop => break,
+                            Pass::Return(value) => return Ok(Some(value)),
                         }
                     }
                     None
                 }
+                Stmt::ForRange { var, start, end, body, .. } => {
+                    self.for_range(frame, var, (start, end), body, ret)?
+                }
+                Stmt::Break(_) => return Err(Exit::Break),
+                Stmt::Continue(_) => return Err(Exit::Continue),
                 Stmt::Match {
                     scrutinee, arms, ..
                 } => {
@@ -314,6 +341,68 @@ impl<'a> Interpreter<'a> {
             }
         }
         Ok(None)
+    }
+
+    // @sace-calls loop_pass
+    // @sace-calls block
+    fn for_range(
+        &mut self,
+        frame: &mut Frame,
+        var: &str,
+        bounds: (&Expr, &Expr),
+        body: &[Stmt],
+        ret: &TypeExpr,
+    ) -> Flow<Option<Value>> {
+        let (start, end) = bounds;
+        let (first, last) = if start.is_untyped_numeric() && !end.is_untyped_numeric() {
+            let last = self.expr(frame, end, None)?;
+            (self.expr(frame, start, type_of(&last).as_ref())?, last)
+        } else {
+            let first = self.expr(frame, start, None)?;
+            let last = self.expr(frame, end, type_of(&first).as_ref())?;
+            (first, last)
+        };
+        let (Some(ty), Some(mut index), Some(stop)) = (type_of(&first), first.integer(), last.integer())
+        else {
+            return Err(runtime("`for` range bounds must be integers").into());
+        };
+        while index < stop {
+            self.step()?;
+            let value = make_int(index, type_name(&ty)).ok_or(SalFault::Overflow)?;
+            let scope = Bindings::from([(var.to_string(), value)]);
+            match loop_pass(self.block(frame, body, ret, scope))? {
+                Pass::Next => {}
+                Pass::Stop => break,
+                Pass::Return(value) => return Ok(Some(value)),
+            }
+            index += 1;
+        }
+        Ok(None)
+    }
+}
+
+/// Outcome of one loop-body pass.
+enum Pass {
+    Next,
+    Stop,
+    Return(Value),
+}
+
+/// `continue` (or falling off the body) runs the next pass; `break` stops the loop.
+fn loop_pass(result: Flow<Option<Value>>) -> Flow<Pass> {
+    match result {
+        Ok(None) | Err(Exit::Continue) => Ok(Pass::Next),
+        Err(Exit::Break) => Ok(Pass::Stop),
+        Ok(Some(value)) => Ok(Pass::Return(value)),
+        Err(exit) => Err(exit),
+    }
+}
+
+/// The value expression of an expression-statement.
+fn stmt_value(stmt: &Stmt) -> Option<&Expr> {
+    match stmt {
+        Stmt::Expr { expr, .. } => Some(expr),
+        _ => None,
     }
 }
 

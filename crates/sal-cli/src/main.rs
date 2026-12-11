@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 //! `sal` CLI — check, run (Cranelift JIT), build (native `.o` via Cranelift or LLVM release / `.wasm`),
-//! benchmark, and emit targets (including LLVM IR).
+//! benchmark, emit targets (including LLVM IR), and run `test` items natively.
 
 mod build;
+mod test_cmd;
 
 use sal_codegen::emit::{CEmitOptions, emit_c_with_options};
 use sal_codegen::jit::compile_module_native_for_entry;
+use sal_codegen::mir::retain_reachable_items;
 use sal_codegen::{EmitTarget, emit_module};
 use sal_core::{check_module, parse_module};
 use std::env;
@@ -20,8 +22,9 @@ fn usage() {
            sal check <file.sal>\n\
            sal run   <file.sal> <functionName> [intArgs...]\n\
            sal bench <file.sal> <functionName> [intArgs...]\n\
+           sal test  [--filter <substr>] <file.sal>\n\
            sal build [--target native|wasm] [--release] [--size] [--entry <fn>]... <file.sal> -o <out_path>\n\
-           sal emit  <c|rust|swift|kotlin|js|st|wgsl> [--header] [--fault=abort|flag] <file.sal>\n\
+           sal emit  <c|rust|swift|kotlin|js|st|wgsl> [--header] [--fault=abort|flag] [--entry <fn>]... <file.sal>\n\
            sal emit  llvm [--size] [--entry <fn>]... <file.sal>"
     );
 }
@@ -115,7 +118,82 @@ pub fn run_native_cmd(args: &[String], bench: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+struct EmitRequest<'a> {
+    c_opts: CEmitOptions,
+    used_c_flag: bool,
+    entries: Vec<String>,
+    input: &'a str,
+}
+
+fn parse_fault_mode(val: &str, c_opts: &mut CEmitOptions) -> Result<(), ExitCode> {
+    match val {
+        "abort" => {
+            c_opts.fault_flag = false;
+            Ok(())
+        }
+        "flag" => {
+            c_opts.fault_flag = true;
+            Ok(())
+        }
+        _ => {
+            eprintln!("unknown `--fault` mode `{val}` (expected: abort, flag)");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+// @sace-calls parse_fault_mode
+fn parse_emit_flags(target: EmitTarget, args: &[String]) -> Result<EmitRequest<'_>, ExitCode> {
+    let mut c_opts = CEmitOptions::default();
+    let mut used_c_flag = false;
+    let mut entries = Vec::new();
+    let mut input: Option<&str> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let consumed = build::parse_entry_flag(args, idx, &mut entries)?;
+        if consumed > 0 {
+            idx += consumed;
+            continue;
+        }
+        let arg = args[idx].as_str();
+        if arg == "--header" {
+            c_opts.emit_header = true;
+            used_c_flag = true;
+        } else if let Some(val) = arg.strip_prefix("--fault=") {
+            used_c_flag = true;
+            parse_fault_mode(val, &mut c_opts)?;
+        } else if arg == "--fault" {
+            idx += 1;
+            let Some(val) = args.get(idx).map(String::as_str) else {
+                eprintln!("missing value after `--fault` (expected: abort, flag)");
+                return Err(ExitCode::FAILURE);
+            };
+            used_c_flag = true;
+            parse_fault_mode(val, &mut c_opts)?;
+        } else if arg.starts_with('-') {
+            eprintln!("unknown option `{arg}`");
+            return Err(ExitCode::FAILURE);
+        } else if input.is_none() {
+            input = Some(arg);
+        } else {
+            eprintln!("unexpected argument `{arg}`");
+            return Err(ExitCode::FAILURE);
+        }
+        idx += 1;
+    }
+    if used_c_flag && target != EmitTarget::C {
+        eprintln!("error: `--header` and `--fault` are only supported for target `c`");
+        return Err(ExitCode::FAILURE);
+    }
+    let Some(input) = input else {
+        usage();
+        return Err(ExitCode::FAILURE);
+    };
+    Ok(EmitRequest { c_opts, used_c_flag, entries, input })
+}
+
 // @sace-calls cmd_emit_llvm
+// @sace-calls parse_emit_flags
 fn cmd_emit(args: &[String]) -> ExitCode {
     if args.len() < 2 {
         usage();
@@ -131,64 +209,26 @@ fn cmd_emit(args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     };
-    let mut c_opts = CEmitOptions::default();
-    let mut used_c_flag = false;
-    let mut input: Option<&str> = None;
-    let mut idx = 1;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if arg == "--header" {
-            c_opts.emit_header = true;
-            used_c_flag = true;
-        } else if let Some(val) = arg.strip_prefix("--fault=") {
-            used_c_flag = true;
-            match val {
-                "abort" => c_opts.fault_flag = false,
-                "flag" => c_opts.fault_flag = true,
-                _ => {
-                    eprintln!("unknown `--fault` mode `{val}` (expected: abort, flag)");
-                    return ExitCode::FAILURE;
-                }
-            }
-        } else if arg == "--fault" {
-            idx += 1;
-            let Some(val) = args.get(idx).map(String::as_str) else {
-                eprintln!("missing value after `--fault` (expected: abort, flag)");
+    let Ok(req) = parse_emit_flags(target, &args[1..]) else {
+        return ExitCode::FAILURE;
+    };
+    let Ok((module, _)) = load_and_check(req.input) else {
+        return ExitCode::FAILURE;
+    };
+    let module = if req.entries.is_empty() {
+        module
+    } else {
+        let roots: Vec<&str> = req.entries.iter().map(String::as_str).collect();
+        match retain_reachable_items(&module, &roots) {
+            Ok(shaken) => shaken,
+            Err(e) => {
+                eprintln!("emit error: {e}");
                 return ExitCode::FAILURE;
-            };
-            used_c_flag = true;
-            match val {
-                "abort" => c_opts.fault_flag = false,
-                "flag" => c_opts.fault_flag = true,
-                _ => {
-                    eprintln!("unknown `--fault` mode `{val}` (expected: abort, flag)");
-                    return ExitCode::FAILURE;
-                }
             }
-        } else if arg.starts_with('-') {
-            eprintln!("unknown option `{arg}`");
-            return ExitCode::FAILURE;
-        } else if input.is_none() {
-            input = Some(arg);
-        } else {
-            eprintln!("unexpected argument `{arg}`");
-            return ExitCode::FAILURE;
         }
-        idx += 1;
-    }
-    if used_c_flag && target != EmitTarget::C {
-        eprintln!("error: `--header` and `--fault` are only supported for target `c`");
-        return ExitCode::FAILURE;
-    }
-    let Some(path) = input else {
-        usage();
-        return ExitCode::FAILURE;
     };
-    let Ok((module, _)) = load_and_check(path) else {
-        return ExitCode::FAILURE;
-    };
-    let emitted = if target == EmitTarget::C && used_c_flag {
-        emit_c_with_options(&module, c_opts)
+    let emitted = if target == EmitTarget::C && req.used_c_flag {
+        emit_c_with_options(&module, req.c_opts)
     } else {
         emit_module(&module, target)
     };
@@ -226,6 +266,7 @@ fn main() -> ExitCode {
         "run" => run_native_cmd(&args[2..], false),
         "bench" => run_native_cmd(&args[2..], true),
         "build" => build::cmd_build(&args[2..]),
+        "test" => test_cmd::cmd_test(&args[2..]),
         "emit" => cmd_emit(&args[2..]),
         _ => {
             usage();

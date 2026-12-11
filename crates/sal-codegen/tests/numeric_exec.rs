@@ -217,7 +217,15 @@ end
     );
     assert!(emit_module(&dec_mod, EmitTarget::C).expect("emit C dec").contains("SalDecimal amount;"));
     assert!(emit_module(&dec_mod, EmitTarget::Rust).expect("emit Rust dec").contains("pub amount: SalDecimal"));
-    assert!(emit_module(&dec_mod, EmitTarget::Js).is_err(), "JS must reject fixed-size Array");
+    // Phase 1.1.1: JS lowers fixed-size `Array` fields (and Decimal) — emit and syntax-check it.
+    let js_dec = emit_module(&dec_mod, EmitTarget::Js).expect("JS supports fixed-size Array fields");
+    if node_available() {
+        let dir = TempDir::new("numeric_js_array_record");
+        let path = dir.path().join("frame.mjs");
+        fs::write(&path, &js_dec).expect("write JS");
+        let out = Command::new("node").arg("--check").arg(&path).output().expect("node --check");
+        assert!(out.status.success(), "invalid JS:\n{js_dec}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
     assert!(emit_module(&dec_mod, EmitTarget::St).is_err(), "ST must reject Decimal");
     assert!(emit_module(&dec_mod, EmitTarget::Wgsl).is_err(), "WGSL must reject Decimal");
 

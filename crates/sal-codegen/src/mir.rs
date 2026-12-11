@@ -10,21 +10,31 @@
 //! * `requires` / `ensures` / `old(...)` become entry [`MirStmt::TrapIf`] checks, entry `old`
 //!   snapshot `Let`s, and exit `TrapIf` checks on every return and fallthrough path;
 //! * `--entry` tree-shaking keeps only transitively reachable functions, externs, and types;
-//! * constant integer/float/bool operations are folded without ever folding an overflow.
+//! * namespaced items keep their qualified `a::b::name` (see [`mangle_symbol`] for linking);
+//! * `if` / `match` expressions, `&&` / `||` with effectful right operands, and `assert*`
+//!   become explicit preamble statements (never evaluating a short-circuited operand);
+//! * constant integer/float/bool/bitwise operations are folded without ever folding a trap.
 
 use thiserror::Error;
 
+mod branch;
 mod expr;
+mod intrinsics;
+mod layout;
 mod lower;
 mod opt;
+mod reach;
+mod refs;
 mod stmt;
+mod verify_expr;
 
 pub use opt::{fold_constants, optimize_mir};
+pub use reach::{NS_PREFIX, demangle_symbol, extern_symbol, mangle_symbol, retain_reachable_items};
 pub use verify::verify_mir;
 
-use sal_core::ast::{BinOp, Item, Module, ParamMode, UnaryOp};
+use sal_core::ast::{BinOp, Module, ParamMode, UnaryOp};
 use sal_core::numeric::IntWidth;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Trap code for checked integer overflow and runtime (`sal_rt_*`) arithmetic errors.
 pub const TRAP_OVERFLOW: u8 = 1;
@@ -66,6 +76,7 @@ pub enum MirType {
     Unit,
     Record(String),
     Choice(String),
+    /// Fixed-size by-reference array: `len` consecutive 8-byte-aligned element slots.
     Array(Box<MirType>, usize),
 }
 
@@ -81,10 +92,10 @@ pub enum ScalarRepr {
 }
 
 impl MirType {
-    /// `true` for by-reference `Record` / `Choice` aggregates.
+    /// `true` for by-reference `Record` / `Choice` / `Array` aggregates.
     #[must_use]
     pub const fn is_aggregate(&self) -> bool {
-        matches!(self, Self::Record(_) | Self::Choice(_))
+        matches!(self, Self::Record(_) | Self::Choice(_) | Self::Array(..))
     }
 
     /// Fixed-width integer width, if this is an `Int8`..`UInt64` type.
@@ -105,7 +116,7 @@ impl MirType {
             Self::Int(IntWidth::Int32 | IntWidth::UInt32) => Some(ScalarRepr::I32),
             Self::Float32 => Some(ScalarRepr::F32),
             Self::Float64 => Some(ScalarRepr::F64),
-            Self::Record(_) | Self::Choice(_) => None,
+            Self::Record(_) | Self::Choice(_) | Self::Array(..) => None,
             _ => Some(ScalarRepr::I64),
         }
     }
@@ -150,6 +161,12 @@ pub enum MirExprKind {
     Runtime { symbol: String, args: Vec<MirExpr>, check_error: bool },
     Record { name: String, fields: Vec<(String, MirExpr)> },
     Variant { choice: String, tag: i64, fields: Vec<(String, MirExpr)> },
+    /// Fixed-size array literal `[e0, e1, ...]` of type `Array(elem, len)`.
+    ArrayLit(Vec<MirExpr>),
+    /// Bounds-checked element read (`Int64` / `Int32` / `UInt32` index; traps outside `0..len`).
+    ArrayGet { array: Box<MirExpr>, index: Box<MirExpr> },
+    /// `rotateLeft` / `rotateRight`; traps when `count` is outside `0..bit_width`.
+    Rotate { left: bool, value: Box<MirExpr>, count: Box<MirExpr> },
 }
 
 impl MirExpr {
@@ -181,6 +198,14 @@ pub enum MirStmt {
     Assign { place: MirPlace, value: MirExpr },
     If { cond: MirExpr, then_body: Vec<MirStmt>, else_body: Vec<MirStmt> },
     While { cond: MirExpr, body: Vec<MirStmt> },
+    /// `for var in start..end`: bounds evaluated once; `continue` always steps `var`.
+    ForRange { var: String, ty: MirType, start: MirExpr, end: MirExpr, body: Vec<MirStmt> },
+    /// Exit the innermost `While` / `ForRange`.
+    Break,
+    /// Continue the innermost `While` (re-test) / `ForRange` (step, then re-test).
+    Continue,
+    /// Bounds-checked `arraySet(edit place, index, value)`.
+    ArraySet { place: MirPlace, index: MirExpr, value: MirExpr },
     Match { scrutinee: MirExpr, arms: Vec<MirArm> },
     /// Trap with `code` (see `TRAP_*`) when `cond` is true.
     TrapIf { cond: MirExpr, code: u8 },
@@ -296,12 +321,15 @@ impl MirModule {
         self.externs.iter().find(|f| f.name == name)
     }
 
-    /// Byte size of an aggregate (8 for every scalar slot).
+    /// Byte size of an aggregate (8 for every scalar slot; arrays are `len` element slots).
     #[must_use]
     pub fn size_of(&self, ty: &MirType) -> u32 {
         match ty {
             MirType::Record(n) => self.records.get(n).map_or(8, |r| r.size),
             MirType::Choice(n) => self.choices.get(n).map_or(8, |c| c.size),
+            MirType::Array(elem, len) => {
+                self.size_of(elem).saturating_mul(u32::try_from(*len).unwrap_or(u32::MAX)).max(8)
+            }
             _ => 8,
         }
     }
@@ -330,6 +358,7 @@ pub(crate) fn contains_decimal(
 ) -> bool {
     match ty {
         MirType::Decimal => true,
+        MirType::Array(elem, _) => contains_decimal(elem, records, choices),
         MirType::Record(n) => records
             .get(n)
             .is_some_and(|r| r.fields.iter().any(|f| contains_decimal(&f.ty, records, choices))),
@@ -361,28 +390,6 @@ pub fn lower_module_to_mir(
     verify_mir(&mir)?;
     opt::optimize_mir(&mut mir)?;
     Ok(mir)
-}
-
-/// Return a copy of `module` keeping only type items plus the functions and externs
-/// transitively reachable from `entries` (used by `--entry` on the Cranelift dev path).
-pub fn retain_reachable_items(module: &Module, entries: &[&str]) -> Result<Module, MirError> {
-    let mir = lower_module_to_mir(module, Some(entries))?;
-    let keep: BTreeSet<&str> = mir
-        .functions
-        .iter()
-        .map(|f| f.name.as_str())
-        .chain(mir.externs.iter().map(|e| e.name.as_str()))
-        .collect();
-    let items = module
-        .items
-        .iter()
-        .filter(|item| match item {
-            Item::Fn(_) | Item::ExternFn(_) => keep.contains(item.name()),
-            _ => true,
-        })
-        .cloned()
-        .collect();
-    Ok(Module { items })
 }
 
 mod verify;

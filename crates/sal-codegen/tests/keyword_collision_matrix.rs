@@ -27,7 +27,8 @@ const CROSS_TARGET_KEYWORDS: &[&str] = &[
     "default", "switch", "register", "restrict", "auto", "signed", "unsigned", "volatile", "goto",
     "sizeof", "static", "const", "self", "impl", "trait", "pub", "ref", "move", "loop", "guard",
     "defer", "protocol", "actor", "yield", "delete", "export", "import", "new", "void", "typeof",
-    "mid", "exp", "step", "dt", "val", "object", "in", "is", "class",
+    "mid", "exp", "step", "dt", "val", "object", "in", "is", "class", "vec2", "vec3", "vec4",
+    "mat4x4", "array", "atomic", "ptr", "sampler", "texture_2d",
 ];
 
 // Newly discovered unescaped target keywords tracked for Stage A emitter escaping follow-up.
@@ -359,6 +360,35 @@ function runCross(b: CrossBox) returns Int32\n  effects none\ndo\n\
             assert!(
                 out.status.success(),
                 "{target:?} failed on combined cross module:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
+}
+
+#[test]
+fn wgsl_predeclared_types_and_textures_escape_cleanly() {
+    let predeclared = [
+        "vec2", "vec3", "vec4", "vec2f", "vec3i", "vec4u", "mat2x2", "mat4x4", "mat4x4f",
+        "mat4x4h", "array", "atomic", "ptr", "sampler", "sampler_comparison", "f16", "f32",
+        "i32", "u32", "bool", "texture_1d", "texture_2d", "texture_2d_array", "texture_3d",
+        "texture_cube", "texture_storage_2d", "texture_depth_2d", "texture_external",
+    ];
+    let tools = HostToolchains::discover();
+    for kw in predeclared {
+        let src = single_keyword_probe_sal(kw);
+        let module = check_sal(&src);
+        let wgsl = emit_module(&module, EmitTarget::Wgsl)
+            .unwrap_or_else(|e| panic!("emit WGSL failed for `{kw}`: {e}"));
+        let esc = format!("sal_{kw}");
+        assert!(wgsl.contains(&format!("    {esc}: i32,")), "missing struct field `{esc}`:\n{wgsl}");
+        assert!(wgsl.contains(&format!("fn readParam({esc}: i32,")), "missing param `{esc}`:\n{wgsl}");
+        assert!(wgsl.contains(&format!("var {esc}: i32 =")), "missing local `{esc}`:\n{wgsl}");
+        if let Some(out) = compile_target(&tools, EmitTarget::Wgsl, &wgsl, kw) {
+            assert!(
+                out.status.success(),
+                "naga failed on `{kw}`:\nstdout:\n{}\nstderr:\n{}\n--- emitted ---\n{wgsl}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr),
             );

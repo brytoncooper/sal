@@ -7,6 +7,9 @@ mod swift_expr;
 #[path = "swift_rt.rs"]
 mod swift_rt;
 
+#[path = "swift_p111.rs"]
+mod swift_p111;
+
 use super::contracts::{lower_fn_contracts, stmts_always_returns};
 use super::{EmitContext, EmitError, module_uses_decimal, unsupported};
 use sal_core::ast::{Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr};
@@ -24,6 +27,8 @@ pub struct SwiftFnCtx<'a> {
     pub ensures: &'a [Expr],
     pub result_name: &'a str,
     pub tmp_seq: usize,
+    /// Enclosing loops; loop `d` is labelled `salLoop{d}` so `break` escapes a `switch`.
+    pub loop_depth: usize,
 }
 
 pub fn swift_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
@@ -240,13 +245,21 @@ pub fn emit_swift_stmt(
         Stmt::If { cond, then_body, else_body, .. } => {
             emit_swift_if(out, cond, then_body, else_body, indent, false, fc)?;
         }
+        Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` range without an integer type")),
+        Stmt::Break(_) | Stmt::Continue(_) => {
+            let depth = fc.loop_depth.checked_sub(1).ok_or_else(|| unsupported(TARGET, "`break` / `continue` outside a loop"))?;
+            let kw = if matches!(stmt, Stmt::Break(_)) { "break" } else { "continue" };
+            let _ = writeln!(out, "{pad}{kw} salLoop{depth}");
+        }
         Stmt::While { cond, body, .. } => {
             let c = swift_expr::emit_swift_expr(cond, Some(&TypeExpr::named("Bool")), fc.ctx, &fc.locals)?;
-            let _ = writeln!(out, "{pad}while {c} {{");
+            let _ = writeln!(out, "{pad}salLoop{}: while {c} {{", fc.loop_depth);
             let saved = fc.locals.clone();
+            fc.loop_depth += 1;
             for s in body {
                 emit_swift_stmt(out, s, indent + 4, fc)?;
             }
+            fc.loop_depth -= 1;
             fc.locals = saved;
             let _ = writeln!(out, "{pad}}}");
         }
@@ -279,6 +292,7 @@ pub fn emit_swift_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<
         ensures: &lc.ensures,
         result_name: &lc.result_name,
         tmp_seq: 0,
+        loop_depth: 0,
     };
     let mut params = Vec::with_capacity(f.sig.params.len());
     for p in &f.sig.params {
@@ -394,6 +408,8 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
                     params.join(", ")
                 );
             }
+            // Tests run only in the interpreter; targets never emit them.
+            Item::Test(_) => {}
             Item::Interface(i) => {
                 return Err(unsupported(TARGET, format!("interface `{}`", i.name)));
             }

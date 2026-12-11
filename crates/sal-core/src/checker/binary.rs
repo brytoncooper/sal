@@ -1,0 +1,145 @@
+//! Binary operators: arithmetic, comparison, short-circuit logic and bitwise dispatch.
+
+use super::bitwise::check_bitwise_binary;
+use super::const_eval::check_const_int_for_type;
+use super::{FnChecker, table};
+use crate::ast::{BinOp, Expr, Span, TypeExpr};
+
+pub(super) fn check_binary_operands(
+    checker: &mut FnChecker<'_>,
+    lhs: &Expr,
+    rhs: &Expr,
+    num_hint: Option<&TypeExpr>,
+) -> Option<(TypeExpr, TypeExpr)> {
+    fn hint_priority(expr: &Expr) -> u8 {
+        match expr {
+            Expr::Var(n, _) if n == "None" => 2,
+            Expr::Call { callee, .. } if matches!(callee.as_str(), "None" | "Ok" | "Err") => 2,
+            Expr::Call { callee, args, .. } if callee == "Some" => {
+                args.iter().map(|a| hint_priority(&a.expr)).max().unwrap_or(0)
+            }
+            _ if expr.is_untyped_numeric() => 1,
+            // `[1, 2]` takes its sibling's array type, like a lone untyped literal.
+            Expr::ArrayLit { elements, .. } => elements.iter().map(hint_priority).min().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    if num_hint.is_none() && hint_priority(lhs) > hint_priority(rhs) {
+        let rt = checker.check_expr(rhs)?;
+        let lt = checker.check_expr_expected(lhs, Some(&rt))?;
+        Some((lt, rt))
+    } else {
+        let lt = checker.check_expr_expected(lhs, num_hint)?;
+        let r_hint = if checker.table.is_numeric_type(&lt)
+            || matches!(&lt, TypeExpr::Array { .. })
+            || matches!(&lt, TypeExpr::Generic { name, .. } if name == "Option" || name == "Result")
+        {
+            Some(&lt)
+        } else {
+            num_hint
+        };
+        let rt = checker.check_expr_expected(rhs, r_hint)?;
+        Some((lt, rt))
+    }
+}
+
+pub(super) fn check_binary_expr(
+    checker: &mut FnChecker<'_>,
+    full_expr: &Expr,
+    op: BinOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    span: Span,
+    expected: Option<&TypeExpr>,
+) -> Option<TypeExpr> {
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+            let num_hint = expected.filter(|t| checker.table.is_numeric_type(t));
+            let (lt, rt) = check_binary_operands(checker, lhs, rhs, num_hint)?;
+            if !checker.table.types_equal(&lt, &rt) {
+                checker.push(
+                    span,
+                    format!("cannot apply `{op}` to mismatched types `{lt}` and `{rt}`"),
+                    Some("convert widths or units explicitly with `as` if intended".to_string()),
+                );
+                return None;
+            }
+            if !checker.table.is_numeric_type(&lt) {
+                checker.push(span, format!("arithmetic operator `{op}` requires numeric type, got `{lt}`"), None);
+                return None;
+            }
+            if matches!(op, BinOp::Div | BinOp::Rem)
+                && matches!(
+                    &lt,
+                    TypeExpr::Named(n)
+                        if n == "Decimal"
+                            || checker.table.units.get(n).is_some_and(|u| u.base == TypeExpr::named("Decimal"))
+                )
+            {
+                checker.push(span, format!("operator `{op}` is not supported on exact `Decimal` without explicit rounding"), None);
+                return None;
+            }
+            if !check_const_int_for_type(checker, full_expr, &lt, span) {
+                return None;
+            }
+            Some(lt)
+        }
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let (lt, rt) = check_binary_operands(checker, lhs, rhs, None)?;
+            if table::contains_secret(checker.table, &lt)
+                || table::contains_secret(checker.table, &rt)
+            {
+                checker.push(
+                    span,
+                    format!("information-flow violation: cannot compare secret-containing values `{lt}` and `{rt}` with `{op}`"),
+                    Some("declassify or verify secrets via a constant-time boundary helper".to_string()),
+                );
+                return None;
+            }
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                if checker.table.is_must_type(&lt) || checker.table.is_must_type(&rt) {
+                    checker.push(
+                        span,
+                        format!("cannot compare linear `must` values `{lt}` and `{rt}` with `{op}`"),
+                        Some("pattern-match or destructure linear `must` values instead of comparing them".to_string()),
+                    );
+                    return None;
+                }
+                if !checker.table.types_equal(&lt, &rt) {
+                    checker.push(span, format!("cannot compare `{lt}` and `{rt}` with `{op}`"), None);
+                    return None;
+                }
+            } else if !checker.table.types_equal(&lt, &rt) || !checker.table.is_numeric_type(&lt) {
+                checker.push(span, format!("ordering `{op}` requires matching numeric types, got `{lt}` and `{rt}`"), None);
+                return None;
+            }
+            Some(TypeExpr::named("Bool"))
+        }
+        BinOp::And | BinOp::Or => {
+            let lt = checker.check_expr(lhs);
+            let before_rhs = checker.moved_ids.clone();
+            // The right operand is conditional: its divergence never ends the enclosing path.
+            let lhs_diverged = std::mem::take(&mut checker.diverged_expr);
+            let rt = checker.check_expr(rhs);
+            checker.diverged_expr = lhs_diverged;
+            if checker.moved_ids != before_rhs {
+                checker.push(
+                    rhs.span(),
+                    format!("cannot move (`take`) a value inside the right-hand side of short-circuit `{op}`"),
+                    Some("move linear values outside short-circuit logical expressions".to_string()),
+                );
+                checker.moved_ids = before_rhs;
+            }
+            let (Some(lt), Some(rt)) = (lt, rt) else {
+                return None;
+            };
+            if lt != TypeExpr::named("Bool") || rt != TypeExpr::named("Bool") {
+                checker.push(span, format!("logical `{op}` requires `Bool` operands, got `{lt}` and `{rt}`"), None);
+                return None;
+            }
+            Some(TypeExpr::named("Bool"))
+        }
+        // @sace-calls check_bitwise_binary
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => check_bitwise_binary(checker, op, lhs, rhs, span, expected),
+    }
+}

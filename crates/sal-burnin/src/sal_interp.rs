@@ -13,7 +13,8 @@ mod value;
 mod eval;
 
 use eval::Interpreter;
-use sal_core::{Module, check_module, parse_module};
+use sal_core::checker::resolve_module;
+use sal_core::{Item, Module, check_module, parse_module};
 use std::collections::BTreeMap;
 use value::Value;
 
@@ -101,7 +102,9 @@ pub fn eval_checked_module_with_args(
 ) -> Result<EvalOutcome, String> {
     // @sace-calls runtime
     // @sace-calls run
-    Interpreter::run(module, entry_fn, args, fuel)
+    // @sace-calls resolve_module
+    // Namespaced entries are named by their qualified `a::b::name`.
+    Interpreter::run(&resolve_module(module), entry_fn, args, fuel)
 }
 
 /// Run a zero-argument entry of a previously checked SAL module.
@@ -114,6 +117,43 @@ pub fn eval_checked_module(
     fuel: u64,
 ) -> Result<EvalOutcome, String> {
     eval_checked_module_with_args(module, entry_fn, &[], fuel)
+}
+
+/// Parse and check source, then run every `test` item in declaration order.
+///
+/// # Errors
+/// Returns parse or checker errors.
+pub fn eval_sal_tests(src: &str, fuel: u64) -> Result<Vec<(String, EvalOutcome)>, String> {
+    let module = parse_module(src).map_err(|e| e.to_string())?;
+    check_module(&module).map_err(|e| format!("{:?}", e.diagnostics))?;
+    Ok(run_checked_tests(&module, fuel))
+}
+
+/// Run each `test` of a checked module with its own fuel budget; a failed
+/// `assert`/`assertEq` (or any trap) yields `EvalOutcome::Fault`.
+#[must_use]
+// @sace-calls as_fn
+pub fn run_checked_tests(module: &Module, fuel: u64) -> Vec<(String, EvalOutcome)> {
+    let resolved = resolve_module(module);
+    resolved
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Test(test) => Some(test),
+            _ => None,
+        })
+        .map(|test| {
+            // Tests are not callable, so the entry name cannot clash with a function.
+            let entry = format!("<test {}>", test.name);
+            let mut function = test.as_fn();
+            function.sig.name.clone_from(&entry);
+            let mut harness = resolved.clone();
+            harness.items.push(Item::Fn(function));
+            let outcome = Interpreter::run(&harness, &entry, &[], fuel)
+                .unwrap_or_else(|message| EvalOutcome::Fault(runtime(message)));
+            (test.name.clone(), outcome)
+        })
+        .collect()
 }
 
 fn runtime(message: impl Into<String>) -> SalFault {

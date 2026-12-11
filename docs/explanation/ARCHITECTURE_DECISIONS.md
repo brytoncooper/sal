@@ -23,7 +23,7 @@ Introduce a thin, backend-agnostic **structured typed middle IR (`SAL-MIR`)** in
 
 ### Zero-`#ifdef` per-target adaptation and real-app glue
 - **Entrypoint tree-shaking & capability tiers:** Compile reachable symbols from explicit `--entry` points against formal capability profiles (`core-32`, `core-64`, `alloc`), and support SACE-checked per-target overrides (`target(wgsl)`, `target(c, ...)`) behind one canonical contract in Phase 2.
-- **Real-app glue in Phase 1.1:** Land `Slice<T>`, `StrSlice`, internal `Never`, bitwise operators, real `Option`/`Result`/`try`, solid `effects [ffi]` C ABI boundaries, clean debugging/spans/DWARF info, and CI binary-size budgets (`< 2 KB` WASM, `< 1.5 KB` MCU `.text`) before scaling to flagship apps.
+- **Real-app glue in Phase 1.1:** Land `Slice<T>`, `StrSlice`, internal `Never`, bitwise operators, real `Option`/`Result`/`try` with concrete typed error wrapping (`mapErr`/`withContext`, no dynamic `Box<dyn Error>`), unique value-semantic `Own<T>` (iterative stack-safe drop), deterministic insertion-ordered `Map`/`Set` by default, safe pollable `SIGINT`/`SIGTERM` shutdown flags, POSIX IPC + deadlock-free `ChildProcess` (Windows named pipes follow Windows CI), solid `effects [ffi]` C ABI boundaries, clean debugging/spans/DWARF info, canonical `sal fmt`, and CI binary-size/10k-symbol compiler budgets (`< 2 KB` WASM, `< 1.5 KB` MCU `.text`) before scaling to flagship apps.
 - **Hardware & AI data types in Phase 3:** Skip 16-bit legacy CPUs, while supporting `Atomic<T>`, `Mmio<T>` + `flags`, SIMD vectors, `Float16`/`BFloat16`/`Float8E4M3`/`Float8E5M2`/`BlockMXFP4`/`PackedInt4`, `Int128`/`UInt128`/`Char`, and WGSL workgroup primitives.
 
 ### Effect and `may_suspend` polymorphism for higher-order functions

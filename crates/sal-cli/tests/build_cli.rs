@@ -228,3 +228,73 @@ fn cli_release_size_entry_builds_and_emit_llvm() {
     assert!(alloc.status.success(), "release alloc: {}", String::from_utf8_lossy(&alloc.stderr));
     assert!(rt_dir.0.join("libsal_rt.a").exists(), "release [alloc] object must stage libsal_rt.a");
 }
+
+#[test]
+fn cli_emit_source_targets_support_entry_tree_shaking() {
+    let tmp = new_cli_temp_dir("emit_entry");
+    let mixed_sal = tmp.0.join("mixed_tier.sal");
+    fs::write(
+        &mixed_sal,
+        "function core32Step(x: Int32) returns Int32\n  effects none\ndo\n  return x + 1\nend\n\
+         function core32Kernel(a: Int32, b: Int32) returns Int32\n  effects none\ndo\n  return core32Step(a) + b\nend\n\
+         function core32Alt(x: Int32) returns Int32\n  effects none\ndo\n  return x * 2\nend\n\
+         function decimalPrice(x: Decimal) returns Decimal\n  effects none\ndo\n  let tax: Decimal = 0.05\n  return x + tax\nend\n\
+         function formatLabel() returns Int\n  effects [alloc]\ndo\n  let joined = stringConcat(\"core\", \"32\")\n  return stringLength(joined)\nend\n",
+    )
+    .expect("write mixed_tier.sal");
+
+    let wgsl = run_sal(&["emit", "wgsl", "--entry", "core32Kernel"], &[&mixed_sal]);
+    assert!(wgsl.status.success(), "wgsl --entry failed: {}", String::from_utf8_lossy(&wgsl.stderr));
+    let wgsl_out = String::from_utf8_lossy(&wgsl.stdout);
+    assert!(wgsl_out.contains("fn core32Kernel(") && wgsl_out.contains("fn core32Step("), "{wgsl_out}");
+    assert!(
+        !wgsl_out.contains("decimalPrice") && !wgsl_out.contains("formatLabel") && !wgsl_out.contains("core32Alt"),
+        "{wgsl_out}"
+    );
+
+    let c_hdr = run_sal(&["emit", "c", "--header", "--fault=flag", "--entry", "core32Kernel"], &[&mixed_sal]);
+    assert!(c_hdr.status.success(), "c --header --fault=flag --entry failed: {}", String::from_utf8_lossy(&c_hdr.stderr));
+    let c_hdr_out = String::from_utf8_lossy(&c_hdr.stdout);
+    assert!(
+        c_hdr_out.contains("#pragma once")
+            && c_hdr_out.contains("extern int sal_fault;")
+            && c_hdr_out.contains("int32_t core32Kernel(")
+            && c_hdr_out.contains("int32_t core32Step("),
+        "{c_hdr_out}"
+    );
+    assert!(!c_hdr_out.contains("decimalPrice") && !c_hdr_out.contains("formatLabel"), "{c_hdr_out}");
+
+    let c_flag = run_sal(&["emit", "c", "--fault=flag", "--entry=core32Kernel"], &[&mixed_sal]);
+    assert!(c_flag.status.success(), "c --fault=flag --entry= failed: {}", String::from_utf8_lossy(&c_flag.stderr));
+    let c_flag_out = String::from_utf8_lossy(&c_flag.stdout);
+    assert!(c_flag_out.contains("int sal_fault = 0;") && c_flag_out.contains("core32Kernel"), "{c_flag_out}");
+    assert!(!c_flag_out.contains("decimalPrice") && !c_flag_out.contains("formatLabel"), "{c_flag_out}");
+
+    let st = run_sal(&["emit", "st", "--entry", "core32Kernel"], &[&mixed_sal]);
+    assert!(st.status.success(), "st --entry failed: {}", String::from_utf8_lossy(&st.stderr));
+    let st_out = String::from_utf8_lossy(&st.stdout);
+    assert!(st_out.contains("core32Kernel") && st_out.contains("core32Step"), "{st_out}");
+    assert!(!st_out.contains("decimalPrice") && !st_out.contains("formatLabel"), "{st_out}");
+
+    for target in ["rust", "swift", "kotlin", "js"] {
+        let out = run_sal(
+            &["emit", target, "--entry", "core32Kernel", "--entry=core32Alt"],
+            &[&mixed_sal],
+        );
+        assert!(out.status.success(), "{target} --entry failed: {}", String::from_utf8_lossy(&out.stderr));
+        let src = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            src.contains("core32Kernel") && src.contains("core32Step") && src.contains("core32Alt"),
+            "{target}:\n{src}"
+        );
+        assert!(
+            !src.contains("decimalPrice") && !src.contains("formatLabel"),
+            "{target} leaked unreachable functions:\n{src}"
+        );
+    }
+
+    let missing = run_sal(&["emit", "c", "--entry", "doesNotExist"], &[&mixed_sal]);
+    assert!(!missing.status.success(), "unknown --entry must fail");
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(missing_err.contains("doesNotExist"), "expected clear error naming missing entry, got: {missing_err}");
+}

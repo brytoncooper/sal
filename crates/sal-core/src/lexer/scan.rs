@@ -237,6 +237,9 @@ fn lex_word(cur: &mut LexCursor<'_>, start_span: Span) -> Token {
         "as" => TokenKind::As,
         "old" => TokenKind::Old,
         "try" => TokenKind::Try,
+        "for" => TokenKind::For,
+        "break" => TokenKind::Break,
+        "continue" => TokenKind::Continue,
         _ => TokenKind::Ident(word.to_string()),
     };
     Token {
@@ -245,7 +248,30 @@ fn lex_word(cur: &mut LexCursor<'_>, start_span: Span) -> Token {
     }
 }
 
-fn lex_symbol_or_error(cur: &mut LexCursor<'_>, start_span: Span) -> Result<Token, LexError> {
+/// True if `prev` ends an operand, so a following `&` is binary `BitAnd` rather than a C-style reference.
+fn ends_operand(prev: Option<&TokenKind>) -> bool {
+    matches!(
+        prev,
+        Some(
+            TokenKind::Ident(_)
+                | TokenKind::Int(_)
+                | TokenKind::Float(..)
+                | TokenKind::Str(_)
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::End
+        )
+    )
+}
+
+fn lex_symbol_or_error(
+    cur: &mut LexCursor<'_>,
+    start_span: Span,
+    prev: Option<&TokenKind>,
+) -> Result<Token, LexError> {
+    // @sace-calls ends_operand
     if let Some(three) = cur.bytes.get(cur.pos..cur.pos + 3) {
         let forbidden = match three {
             b"===" => Some("unexpected `===` (SAL uses `==` for equality, never `===`)"),
@@ -269,6 +295,10 @@ fn lex_symbol_or_error(cur: &mut LexCursor<'_>, start_span: Span) -> Result<Toke
             b"!=" => Some(TokenKind::NotEq),
             b"<=" => Some(TokenKind::LtEq),
             b">=" => Some(TokenKind::GtEq),
+            b".." => Some(TokenKind::DotDot),
+            b"::" => Some(TokenKind::ColonColon),
+            b"<<" => Some(TokenKind::Shl),
+            b">>" => Some(TokenKind::Shr),
             _ => None,
         };
         if let Some(kind) = two_kind {
@@ -278,6 +308,7 @@ fn lex_symbol_or_error(cur: &mut LexCursor<'_>, start_span: Span) -> Result<Toke
         }
     }
     let ch = cur.src.get(cur.pos..).and_then(|s| s.chars().next()).unwrap_or('\0');
+    let next_byte = cur.bytes.get(cur.pos + 1).copied();
     let single = match ch {
         '=' => Some(TokenKind::Eq),
         '<' => Some(TokenKind::Lt),
@@ -294,6 +325,10 @@ fn lex_symbol_or_error(cur: &mut LexCursor<'_>, start_span: Span) -> Result<Toke
         ',' => Some(TokenKind::Comma),
         ':' => Some(TokenKind::Colon),
         '.' => Some(TokenKind::Dot),
+        '&' if next_byte != Some(b'&') && ends_operand(prev) => Some(TokenKind::Amp),
+        '|' if next_byte != Some(b'|') => Some(TokenKind::Pipe),
+        '^' => Some(TokenKind::Caret),
+        '~' => Some(TokenKind::Tilde),
         _ => None,
     };
     if let Some(kind) = single {
@@ -301,14 +336,13 @@ fn lex_symbol_or_error(cur: &mut LexCursor<'_>, start_span: Span) -> Result<Toke
         cur.col += 1;
         return Ok(Token { kind, span: start_span });
     }
-    let next_byte = cur.bytes.get(cur.pos + 1).copied();
     let hint = match ch {
         '{' | '}' => " (SAL uses `do ... end` blocks, never `{}`)",
         ';' => " (SAL has no semicolons — end statements with a newline)",
         '&' if next_byte == Some(b'&') => " (use `and` instead of `&&`)",
         '|' if next_byte == Some(b'|') => " (use `or` instead of `||`)",
-        '!' => " (use `not` instead of `!`)",
         '&' => " (SAL uses `read` / `edit` / `take` modes instead of `&` / `&mut`)",
+        '!' => " (use `not` instead of `!`)",
         _ => "",
     };
     Err(LexError {
@@ -358,7 +392,8 @@ pub fn scan_tokens(src: &str) -> Result<Vec<Token>, LexError> {
         } else if ch.is_ascii_alphabetic() || ch == '_' {
             lex_word(&mut cur, start_span)
         } else {
-            lex_symbol_or_error(&mut cur, start_span)?
+            let prev = tokens.iter().rev().map(|t: &Token| &t.kind).find(|k| **k != TokenKind::Newline);
+            lex_symbol_or_error(&mut cur, start_span, prev)?
         };
         tokens.push(tok);
     }

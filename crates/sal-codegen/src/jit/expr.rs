@@ -45,6 +45,7 @@ fn lower_unary_expr<M: ClifModule>(
     hint: Option<ClifScalar>,
 ) -> Result<(Value, ClifScalar), JitError> {
     match op {
+        UnaryOp::BitNot => lowerer.lower_bit_not(expr, hint),
         UnaryOp::Neg => {
             if let Expr::IntLit(n, _) = expr {
                 let neg_val = n
@@ -127,6 +128,7 @@ fn lower_unary_expr<M: ClifModule>(
 }
 
 impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
+    // @sace-calls emit_scalar_binop
     fn lower_binary_op(
         &mut self,
         op: BinOp,
@@ -167,6 +169,9 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             self.builder.seal_block(merge_block);
             return Ok((result, ClifScalar::Bool));
         }
+        if op.is_bitwise() {
+            return self.lower_bitwise_op(op, lhs, rhs, hint);
+        }
         let op_hint = if matches!(
             op,
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
@@ -190,6 +195,11 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         if clif_type_of(lt) != clif_type_of(rt) {
             return self.err(format!("binary `{op}` operand type mismatch: {lt:?} vs {rt:?}"));
         }
+        self.emit_scalar_binop(op, l, r, lt)
+    }
+
+    /// Arithmetic or comparison `op` on two already-lowered operands of type `lt`.
+    pub fn emit_scalar_binop(&mut self, op: BinOp, l: Value, r: Value, lt: ClifScalar) -> Result<(Value, ClifScalar), JitError> {
         let fn_name = self.fn_name;
         let ret_clif_ty = self.ret_clif_ty();
         let map_err = |message: String| JitError::Lower {
@@ -349,7 +359,11 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 Some(_) => self.err(format!("field `.{field}` is an aggregate, not a scalar")),
                 None => self.err(format!("unsupported field access `.{field}`")),
             },
-            Expr::Call { callee, args, .. } => self.lower_fn_call(callee, args, None),
+            // @sace-calls lower_intrinsic_call
+            Expr::Call { callee, args, .. } => match self.lower_intrinsic_call(callee, args, hint)? {
+                Some(lowered) => Ok(lowered),
+                None => self.lower_fn_call(callee, args, None),
+            },
             Expr::Old { expr: inner, .. } => {
                 if let Some(slot) = self.old_slots.get(&super::contracts::old_expr_key(expr)).cloned() {
                     match slot {
@@ -362,6 +376,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                     self.err("`old(...)` is only valid inside `ensures` contracts")
                 }
             }
+            Expr::If { .. } | Expr::Match { .. } => self.lower_branch_value(expr, hint),
             _ => self.err("unsupported expression in JIT scalar lowering"),
         }
     }

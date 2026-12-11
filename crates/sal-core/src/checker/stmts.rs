@@ -1,3 +1,5 @@
+use super::branch_expr::{BranchValues, check_branch_body};
+use super::loops::{check_for_stmt, check_loop_exit, push_loop_frame, reject_outer_must_moves};
 use super::match_stmt::{check_block_local_must_leaks, check_match_stmt};
 use super::{FnChecker, LocalBinding, MAX_CHECK_DEPTH, ScopeState};
 use crate::ast::{Expr, Span, Stmt, TypeExpr};
@@ -119,23 +121,27 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    fn check_if_stmt(
+    // @sace-calls check_branch_body
+    pub(super) fn check_if_stmt(
         &mut self,
         cond: &Expr,
         then_body: &[Stmt],
         else_body: &[Stmt],
         span: Span,
+        mut values: Option<&mut BranchValues>,
     ) -> bool {
         if let Some(cty) = self.check_expr(cond)
             && cty != TypeExpr::named("Bool")
         {
             self.push(span, format!("`if` condition must be `Bool`, got `{cty}`"), None);
         }
+        // Only the (unconditional) condition may mark the whole `if` as diverging.
+        let cond_diverged = std::mem::take(&mut self.diverged_expr);
         let before = ScopeState {
             locals: self.locals.clone(),
             moved_ids: self.moved_ids.clone(),
         };
-        let then_ret = self.check_stmts(then_body);
+        let then_ret = check_branch_body(self, then_body, span, values.as_deref_mut());
         if !then_ret {
             check_block_local_must_leaks(self, &before, span);
         }
@@ -143,11 +149,12 @@ impl<'a> FnChecker<'a> {
 
         self.locals = before.locals.clone();
         self.moved_ids = before.moved_ids.clone();
-        let else_ret = self.check_stmts(else_body);
+        let else_ret = check_branch_body(self, else_body, span, values);
         if !else_ret {
             check_block_local_must_leaks(self, &before, span);
         }
         let after_else_moved = self.moved_ids.clone();
+        self.diverged_expr = cond_diverged;
 
         match (then_ret, else_ret) {
             (true, true) => return true,
@@ -195,26 +202,18 @@ impl<'a> FnChecker<'a> {
         {
             self.push(span, format!("`while` condition must be `Bool`, got `{cty}`"), None);
         }
+        let cond_diverged = std::mem::take(&mut self.diverged_expr);
+        // @sace-calls reject_outer_must_moves, push_loop_frame
+        push_loop_frame(self);
         let body_ret = self.check_stmts(body);
         if !body_ret {
             check_block_local_must_leaks(self, &before, span);
         }
-        for (name, orig) in &before.locals {
-            if orig.is_must
-                && !before.moved_ids.contains(&orig.id)
-                && self.moved_ids.contains(&orig.id)
-            {
-                self.push(
-                    span,
-                    format!(
-                        "cannot consume outer linear `must` value `{name}` inside a `while` loop"
-                    ),
-                    None,
-                );
-            }
-        }
+        self.loop_stack.pop();
+        reject_outer_must_moves(self, &before, "while", span);
         self.locals = before.locals;
         self.moved_ids = before.moved_ids;
+        self.diverged_expr = cond_diverged;
     }
 
     fn check_return_stmt(&mut self, value: Option<&Expr>, span: Span) {
@@ -252,22 +251,14 @@ impl<'a> FnChecker<'a> {
     pub fn check_stmts(&mut self, stmts: &[Stmt]) -> bool {
         if self.depth >= MAX_CHECK_DEPTH {
             if let Some(first) = stmts.first() {
-                let sp = match first {
-                    Stmt::Let { span, .. }
-                    | Stmt::Assign { span, .. }
-                    | Stmt::If { span, .. }
-                    | Stmt::While { span, .. }
-                    | Stmt::Match { span, .. }
-                    | Stmt::Return { span, .. }
-                    | Stmt::Expr { span, .. } => *span,
-                };
-                self.push(sp, format!("maximum nesting depth ({MAX_CHECK_DEPTH}) exceeded"), None);
+                self.push(first.span(), format!("maximum nesting depth ({MAX_CHECK_DEPTH}) exceeded"), None);
             }
             return false;
         }
         self.depth += 1;
         let mut returned = false;
         for stmt in stmts {
+            self.diverged_expr = false;
             match stmt {
                 Stmt::Let { mutable, name, ty, value, span } => {
                     self.check_let_stmt(*mutable, name, ty.as_ref(), value, *span);
@@ -276,7 +267,7 @@ impl<'a> FnChecker<'a> {
                     self.check_assign_stmt(target, value, *span);
                 }
                 Stmt::If { cond, then_body, else_body, span } => {
-                    if self.check_if_stmt(cond, then_body, else_body, *span) {
+                    if self.check_if_stmt(cond, then_body, else_body, *span, None) {
                         returned = true;
                         break;
                     }
@@ -284,8 +275,19 @@ impl<'a> FnChecker<'a> {
                 Stmt::While { cond, body, span } => {
                     self.check_while_stmt(cond, body, *span);
                 }
+                // @sace-calls check_for_stmt
+                // @sace-calls check_loop_exit
+                Stmt::ForRange { var, start, end, body, span } => {
+                    check_for_stmt(self, var, start, end, body, *span);
+                }
+                Stmt::Break(span) | Stmt::Continue(span) => {
+                    let keyword = if matches!(stmt, Stmt::Break(_)) { "break" } else { "continue" };
+                    check_loop_exit(self, keyword, *span);
+                    returned = true;
+                    break;
+                }
                 Stmt::Match { scrutinee, arms, span } => {
-                    if check_match_stmt(self, scrutinee, arms, *span) {
+                    if check_match_stmt(self, scrutinee, arms, *span, None) {
                         returned = true;
                         break;
                     }
@@ -299,7 +301,14 @@ impl<'a> FnChecker<'a> {
                     let _ = self.check_expr(expr);
                 }
             }
+            // A `Never`-typed `if`/`match` expression ends this path.
+            if std::mem::take(&mut self.diverged_expr) {
+                returned = true;
+                break;
+            }
         }
+        // Divergence is reported through `returned`; never leak it to the enclosing scope.
+        self.diverged_expr = false;
         self.depth = self.depth.saturating_sub(1);
         returned
     }

@@ -12,6 +12,8 @@ pub struct CUses {
     pub uses_abort: bool,
     pub uses_memcpy: bool,
     pub fault_flag: bool,
+    /// Phase 1.1.1 shift / rotate / index / assert helpers, emitted verbatim.
+    pub p111_helpers: BTreeSet<String>,
 }
 
 fn c_needs_stdlib(uses: &CUses) -> bool {
@@ -398,6 +400,10 @@ pub fn emit_c_preamble(out: &mut String, uses: &CUses) {
     }
     for &(is_f32, dst) in &uses.float_to_int {
         emit_c_float_to_int_helper(out, is_f32, dst, uses.fault_flag);
+    }
+    for helper in &uses.p111_helpers {
+        out.push_str(helper);
+        out.push('\n');
     }
     if uses.uses_decimal {
         if uses.fault_flag {

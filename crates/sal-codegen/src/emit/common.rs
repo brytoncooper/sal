@@ -1,4 +1,5 @@
 use super::EmitError;
+use super::p111_walk::is_loose;
 use sal_core::ast::{
     BinOp, CallArg, ChoiceDecl, ChoiceVariant, Expr, Field, FnSig, Item, ParamMode, RecordDecl,
     TypeExpr, UnaryOp,
@@ -51,7 +52,7 @@ impl EmitContext {
                 Item::ExternFn(sig) => {
                     ctx.functions.insert(sig.name.clone(), sig.clone());
                 }
-                Item::Interface(_) => {}
+                Item::Interface(_) | Item::Test(_) => {}
             }
         }
         ctx
@@ -112,7 +113,7 @@ impl EmitContext {
                 op: UnaryOp::Not, ..
             } => Some(TypeExpr::named("Bool")),
             Expr::Unary {
-                op: UnaryOp::Neg,
+                op: UnaryOp::Neg | UnaryOp::BitNot,
                 expr,
                 ..
             } => self.infer_expr_type(expr, locals),
@@ -125,7 +126,8 @@ impl EmitContext {
                 | BinOp::Ge
                 | BinOp::And
                 | BinOp::Or => Some(TypeExpr::named("Bool")),
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+                | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                     if lhs.is_untyped_numeric() && !rhs.is_untyped_numeric() {
                         self.infer_expr_type(rhs, locals)
                     } else {
@@ -146,6 +148,9 @@ impl EmitContext {
             }
             Expr::Call { callee, args, .. } => self.infer_call_type(callee, args, locals),
             Expr::MethodCall { .. } | Expr::Old { .. } | Expr::Try { .. } => None,
+            // @sace-calls infer_array_lit
+            Expr::ArrayLit { elements, .. } => self.infer_array_lit(elements, locals),
+            Expr::If { .. } | Expr::Match { .. } => None,
         }
     }
 
@@ -155,6 +160,10 @@ impl EmitContext {
         args: &[CallArg],
         locals: &BTreeMap<String, TypeExpr>,
     ) -> Option<TypeExpr> {
+        // @sace-calls infer_p111_call
+        if let Some(ty) = self.infer_p111_call(callee, args, locals) {
+            return Some(ty);
+        }
         if callee == "arrayLength" && args.len() == 1 {
             return Some(TypeExpr::named("Int"));
         }
@@ -190,10 +199,10 @@ impl EmitContext {
         let is_arith = matches!(
             op,
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
-        );
-        if !lhs.is_untyped_numeric() {
+        ) || op.is_bitwise();
+        if !is_loose(lhs) {
             self.infer_expr_type(lhs, locals)
-        } else if !rhs.is_untyped_numeric() {
+        } else if !is_loose(rhs) {
             self.infer_expr_type(rhs, locals)
         } else if is_arith {
             expected
@@ -367,29 +376,23 @@ pub fn classify_cast(
     CastKind::Unsupported
 }
 
+/// Field-path MVS aliasing between the arguments of one call (mirrors `sal-core`'s checker):
+/// two places conflict iff one segment path is a prefix of the other and at least one is
+/// `edit` / `take`; `take` always moves the whole root variable.
 pub fn check_call_aliasing(args: &[CallArg], target: &'static str) -> Result<(), EmitError> {
-    let mut edited: BTreeSet<&str> = BTreeSet::new();
-    let mut read_or_taken: BTreeSet<&str> = BTreeSet::new();
+    let mut seen: Vec<(Vec<&str>, ParamMode)> = Vec::with_capacity(args.len());
     for arg in args {
-        let Some(root) = arg.expr.root_var() else {
-            continue;
-        };
-        if arg.mode == ParamMode::Edit {
-            if !edited.insert(root) || read_or_taken.contains(root) {
-                return Err(unsupported(
-                    target,
-                    format!("aliased `edit` argument `{root}`"),
-                ));
-            }
-        } else {
-            if edited.contains(root) {
-                return Err(unsupported(
-                    target,
-                    format!("aliased `edit` argument `{root}`"),
-                ));
-            }
-            read_or_taken.insert(root);
+        let Some(mut path) = arg.expr.place_path() else { continue };
+        if arg.mode == ParamMode::Take {
+            path.truncate(1);
         }
+        let clash = seen.iter().any(|(prev, mode)| {
+            prev.iter().zip(&path).all(|(a, b)| a == b) && (*mode != ParamMode::Read || arg.mode != ParamMode::Read)
+        });
+        if clash {
+            return Err(unsupported(target, format!("aliased `edit` argument `{}`", path.join("."))));
+        }
+        seen.push((path, arg.mode));
     }
     Ok(())
 }
@@ -427,7 +430,7 @@ pub fn module_uses_decimal(items: &[&Item], ctx: &EmitContext) -> bool {
         Item::ExternFn(s) => {
             ty_uses_decimal(&s.ret, ctx) || s.params.iter().any(|p| ty_uses_decimal(&p.ty, ctx))
         }
-        Item::Interface(_) => false,
+        Item::Interface(_) | Item::Test(_) => false,
     })
 }
 

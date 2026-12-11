@@ -61,6 +61,19 @@ fn field_kind_and_size(
     ty: &TypeExpr,
 ) -> Result<(JitType, u32), JitError> {
     match unwrap_unit_type(ty, st.units) {
+        TypeExpr::Array { elem, size } => {
+            let (kind, elem_size) = field_kind_and_size(st, elem)?;
+            let stride = align8(elem_size, "Array")?;
+            let len = u32::try_from(*size).ok();
+            let total = len
+                .and_then(|n| stride.checked_mul(n))
+                .filter(|total| *total <= MAX_AGG_BYTES)
+                .ok_or_else(|| JitError::Lower {
+                    function: "<module>".to_string(),
+                    message: format!("array type `{ty}` exceeds maximum layout size ({MAX_AGG_BYTES} bytes)"),
+                })?;
+            Ok((JitType::Array(Box::new(kind), len.unwrap_or(0)), total.max(8)))
+        }
         TypeExpr::Named(n) if st.record_decls.contains_key(n) => {
             let size = resolve_record(st, n)?;
             Ok((JitType::Record(n.clone()), size))
@@ -189,4 +202,19 @@ pub fn build_aggregate_layouts(
         }
     }
     Ok((builder.records, builder.choices, variants))
+}
+
+/// Byte size of a value of `ty` inside an aggregate slot: 8 for scalars, the laid-out size
+/// for records and choices, and `len * size(elem)` for fixed-size arrays (all multiples of 8).
+pub(crate) fn jit_type_size(
+    ty: &JitType,
+    records: &BTreeMap<String, RecordLayout>,
+    choices: &BTreeMap<String, ChoiceLayout>,
+) -> u32 {
+    match ty {
+        JitType::Scalar(_) => 8,
+        JitType::Record(name) => records.get(name).map_or(8, |l| l.size_bytes),
+        JitType::Choice(name) => choices.get(name).map_or(8, |l| l.size_bytes),
+        JitType::Array(elem, len) => jit_type_size(elem, records, choices).saturating_mul(*len).max(8),
+    }
 }

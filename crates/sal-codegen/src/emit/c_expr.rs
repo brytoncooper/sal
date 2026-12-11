@@ -1,5 +1,6 @@
 use super::c_ops::{c_decimal_lit, c_ident, c_int_lit_typed, emit_c_call, emit_c_cast};
 use super::c_runtime::{CUses, c_width_suffix};
+use super::c_seq::{COperand, CSetup, is_pure_c_literal};
 use super::super::contracts::LoweredContracts;
 use super::super::{
     EmitContext, EmitError, choice_has_payload, format_f32_lit, parse_decimal_lit, unsupported,
@@ -18,6 +19,7 @@ pub struct CFnState<'a> {
     pub tmp_counter: usize,
     pub ensures: &'a [Expr],
     pub result_name: &'a str,
+    pub loops: super::c_p111::CLoops,
 }
 
 pub fn strip_outer_parens(mut s: &str) -> &str {
@@ -145,25 +147,29 @@ fn c_contract_trap(
     }
 }
 
+// @sace-calls flush
 pub fn emit_c_contract_checks(
     out: &mut String,
     exprs: &[Expr],
     indent: usize,
     ctx: &EmitContext,
-    st: &CFnState<'_>,
+    st: &mut CFnState<'_>,
     uses: &mut CUses,
 ) -> Result<(), EmitError> {
     let pad = " ".repeat(indent);
     let bt = TypeExpr::named("Bool");
     let trap = c_contract_trap(st.ret_ty, ctx, uses)?;
     for expr in exprs {
-        let cond = emit_c_expr(expr, Some(&bt), ctx, st, uses)?;
+        let mut setup = CSetup::default();
+        let cond = emit_c_expr(expr, Some(&bt), ctx, st, uses, &mut setup)?;
+        setup.flush(out, &pad);
         let inner = strip_outer_parens(&cond);
         let _ = writeln!(out, "{pad}if (!({inner})) {{ {trap} }}");
     }
     Ok(())
 }
 
+// @sace-calls flush
 pub fn emit_c_entry_contracts(
     out: &mut String,
     lc: &LoweredContracts,
@@ -179,7 +185,9 @@ pub fn emit_c_entry_contracts(
             .infer_expr_type(expr, &st.locals)
             .ok_or_else(|| unsupported(TARGET, format!("untyped old(...) snapshot `{name}`")))?;
         let decl = c_decl(&ty, name, ctx, uses)?;
-        let rhs = emit_c_expr(expr, Some(&ty), ctx, st, uses)?;
+        let mut setup = CSetup::default();
+        let rhs = emit_c_expr(expr, Some(&ty), ctx, st, uses, &mut setup)?;
+        setup.flush(out, "    ");
         if matches!(ctx.resolve_base(&ty), TypeExpr::Array { .. }) {
             uses.uses_memcpy = true;
             let _ = writeln!(out, "    {decl}; memcpy({name}, {rhs}, sizeof({name}));");
@@ -193,6 +201,7 @@ pub fn emit_c_entry_contracts(
     Ok(())
 }
 
+// @sace-calls flush
 pub fn emit_c_return(
     out: &mut String,
     value: Option<&Expr>,
@@ -206,7 +215,9 @@ pub fn emit_c_return(
         if let Some(e) = value
             && !matches!(e, Expr::Var(name, _) if name == "Unit")
         {
-            let v = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses)?;
+            let mut setup = CSetup::default();
+            let v = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses, &mut setup)?;
+            setup.flush(out, &pad);
             let _ = writeln!(out, "{pad}{v};");
         }
         if !st.ensures.is_empty() {
@@ -218,7 +229,10 @@ pub fn emit_c_return(
     if st.ensures.is_empty() {
         match value {
             Some(e) => {
-                let _ = writeln!(out, "{pad}return {};", emit_c_expr(e, Some(st.ret_ty), ctx, st, uses)?);
+                let mut setup = CSetup::default();
+                let val = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses, &mut setup)?;
+                setup.flush(out, &pad);
+                let _ = writeln!(out, "{pad}return {val};");
             }
             None => {
                 let _ = writeln!(out, "{pad}return;");
@@ -228,26 +242,22 @@ pub fn emit_c_return(
     }
     match value {
         Some(e) => {
-            let val = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses)?;
+            let mut setup = CSetup::default();
+            let val = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses, &mut setup)?;
             let res_name = st.result_name;
             let ret_decl = c_decl(st.ret_ty, res_name, ctx, uses)?;
             let _ = writeln!(out, "{pad}{{");
+            setup.flush(out, &format!("{pad}    "));
             let _ = writeln!(out, "{pad}    const {ret_decl} = {val};");
             let prev_local = st.locals.insert(res_name.to_string(), st.ret_ty.clone());
-            let prev_rec = st.record_ptrs.remove(res_name);
-            let prev_scalar = st.scalar_ptrs.remove(res_name);
+            let (prev_rec, prev_scalar) = (st.record_ptrs.remove(res_name), st.scalar_ptrs.remove(res_name));
             let check_res = emit_c_contract_checks(out, st.ensures, indent + 4, ctx, st, uses);
-            if let Some(prev) = prev_local {
-                st.locals.insert(res_name.to_string(), prev);
-            } else {
-                st.locals.remove(res_name);
+            match prev_local {
+                Some(prev) => { st.locals.insert(res_name.to_string(), prev); }
+                None => { st.locals.remove(res_name); }
             }
-            if prev_rec {
-                st.record_ptrs.insert(res_name);
-            }
-            if prev_scalar {
-                st.scalar_ptrs.insert(res_name);
-            }
+            if prev_rec { st.record_ptrs.insert(res_name); }
+            if prev_scalar { st.scalar_ptrs.insert(res_name); }
             check_res?;
             let _ = writeln!(out, "{pad}    return {res_name};");
             let _ = writeln!(out, "{pad}}}");
@@ -268,21 +278,24 @@ fn c_float_lit(raw: &str, expected: Option<&TypeExpr>, ctx: &EmitContext) -> Str
     }
 }
 
+// @sace-calls wrap_short_circuit sequence_operands is_pure_c_literal effect
 fn emit_c_binary(
-    op: BinOp,
-    lhs: &Expr,
-    rhs: &Expr,
+    (op, lhs, rhs): (BinOp, &Expr, &Expr),
     expected: Option<&TypeExpr>,
     ctx: &EmitContext,
-    st: &CFnState<'_>,
+    st: &mut CFnState<'_>,
     uses: &mut CUses,
+    setup: &mut CSetup,
 ) -> Result<String, EmitError> {
     if matches!(op, BinOp::And | BinOp::Or) {
         let bt = TypeExpr::named("Bool");
-        let l = emit_c_expr(lhs, Some(&bt), ctx, st, uses)?;
-        let r = emit_c_expr(rhs, Some(&bt), ctx, st, uses)?;
-        let op_s = if op == BinOp::And { "&&" } else { "||" };
-        return Ok(format!("({l} {op_s} {r})"));
+        let l = emit_c_expr(lhs, Some(&bt), ctx, st, uses, setup)?;
+        let rhs_start = setup.stmts.len();
+        let r = emit_c_expr(rhs, Some(&bt), ctx, st, uses, setup)?;
+        if setup.stmts.len() == rhs_start {
+            return Ok(format!("({l} {} {r})", if op == BinOp::And { "&&" } else { "||" }));
+        }
+        return Ok(setup.wrap_short_circuit(op == BinOp::And, &l, &r, rhs_start, st));
     }
     let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
     let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, &st.locals);
@@ -291,45 +304,49 @@ fn emit_c_binary(
     {
         return Err(unsupported(TARGET, "String equality comparison"));
     }
-    let l = emit_c_expr(lhs, op_ty.as_ref(), ctx, st, uses)?;
-    let r = emit_c_expr(rhs, op_ty.as_ref(), ctx, st, uses)?;
+    let l_ty = op_ty.clone().or_else(|| ctx.infer_expr_type(lhs, &st.locals));
+    let r_ty = op_ty.clone().or_else(|| ctx.infer_expr_type(rhs, &st.locals));
+    let (e0, s0) = (setup.effects, setup.stmts.len());
+    let l = emit_c_expr(lhs, op_ty.as_ref(), ctx, st, uses, setup)?;
+    let op0 = COperand { ty: l_ty.as_ref(), pos: setup.stmts.len(), had_effect: setup.effects > e0 || setup.stmts.len() > s0, is_literal: is_pure_c_literal(lhs), is_edit: false };
+    let (e1, s1) = (setup.effects, setup.stmts.len());
+    let r = emit_c_expr(rhs, op_ty.as_ref(), ctx, st, uses, setup)?;
+    let op1 = COperand { ty: r_ty.as_ref(), pos: setup.stmts.len(), had_effect: setup.effects > e1 || setup.stmts.len() > s1, is_literal: is_pure_c_literal(rhs), is_edit: false };
+    let mut pair = [l, r];
+    let _ = setup.sequence_operands(&mut pair, &[op0, op1], ctx, st, uses)?;
+    let [l, r] = pair;
     if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
         uses.uses_decimal = true;
-        return match op {
-            BinOp::Add => Ok(format!("sal_dec_add({l}, {r})")),
-            BinOp::Sub => Ok(format!("sal_dec_sub({l}, {r})")),
-            BinOp::Mul => Ok(format!("sal_dec_mul({l}, {r})")),
-            BinOp::Div | BinOp::Rem => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
-            BinOp::Eq => Ok(format!("sal_dec_eq({l}, {r})")),
-            BinOp::Ne => Ok(format!("(!sal_dec_eq({l}, {r}))")),
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                Ok(format!("(sal_dec_cmp({l}, {r}) {op} 0)"))
-            }
-            _ => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
+        let rendered = match op {
+            BinOp::Add => format!("sal_dec_add({l}, {r})"),
+            BinOp::Sub => format!("sal_dec_sub({l}, {r})"),
+            BinOp::Mul => format!("sal_dec_mul({l}, {r})"),
+            BinOp::Eq => format!("sal_dec_eq({l}, {r})"),
+            BinOp::Ne => format!("(!sal_dec_eq({l}, {r}))"),
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => format!("(sal_dec_cmp({l}, {r}) {op} 0)"),
+            _ => return Err(unsupported(TARGET, format!("Decimal `{op}`"))),
         };
+        return Ok(setup.effect(rendered));
     }
-    if is_arith
-        && let Some(w) = op_ty.as_ref().and_then(|t| ctx.int_width(t))
-    {
+    if is_arith && let Some(w) = op_ty.as_ref().and_then(|t| ctx.int_width(t)) {
         uses.arith_widths.insert(w);
-        let tag = match op {
-            BinOp::Add => "add",
-            BinOp::Sub => "sub",
-            BinOp::Mul => "mul",
-            BinOp::Div => "div",
-            _ => "rem",
-        };
-        return Ok(format!("sal_{tag}_{}({l}, {r})", c_width_suffix(w)));
+        let tag = match op { BinOp::Add => "add", BinOp::Sub => "sub", BinOp::Mul => "mul", BinOp::Div => "div", _ => "rem" };
+        return Ok(setup.effect(format!("sal_{tag}_{}({l}, {r})", c_width_suffix(w))));
     }
     Ok(format!("({l} {op} {r})"))
 }
 
+// @sace-calls effect
+// @sace-calls emit_c_array_lit
+// @sace-calls emit_c_bit_not
+// @sace-calls emit_c_bitwise
 pub fn emit_c_expr(
     expr: &Expr,
     expected: Option<&TypeExpr>,
     ctx: &EmitContext,
-    st: &CFnState<'_>,
+    st: &mut CFnState<'_>,
     uses: &mut CUses,
+    setup: &mut CSetup,
 ) -> Result<String, EmitError> {
     match expr {
         Expr::IntLit(n, _) => {
@@ -374,14 +391,17 @@ pub fn emit_c_expr(
                 .get(unit)
                 .ok_or_else(|| unsupported(TARGET, format!("unknown unit `{unit}`")))?;
             let _ = c_type(base, ctx, uses)?;
-            emit_c_expr(expr, Some(base), ctx, st, uses)
+            emit_c_expr(expr, Some(base), ctx, st, uses, setup)
         }
         Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
         Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
-        Expr::Cast { expr, ty, .. } => emit_c_cast(expr, ty, ctx, st, uses),
+        Expr::If { .. } | Expr::Match { .. } => Err(unsupported(TARGET, "if/match expressions")),
+        Expr::ArrayLit { elements, .. } => super::c_p111::emit_c_array_lit(elements, expected, ctx, st, uses, setup),
+        Expr::Cast { expr, ty, .. } => emit_c_cast(expr, ty, ctx, st, uses, setup),
+        Expr::Unary { op: UnaryOp::BitNot, expr, .. } => super::c_p111::emit_c_bit_not(expr, expected, ctx, st, uses, setup),
         Expr::Unary { op: UnaryOp::Not, expr, .. } => {
             let bt = TypeExpr::named("Bool");
-            Ok(format!("!({})", emit_c_expr(expr, Some(&bt), ctx, st, uses)?))
+            Ok(format!("!({})", emit_c_expr(expr, Some(&bt), ctx, st, uses, setup)?))
         }
         Expr::Unary { op: UnaryOp::Neg, expr, .. } => {
             if let Expr::IntLit(n, _) = expr.as_ref() {
@@ -401,26 +421,27 @@ pub fn emit_c_expr(
                 return Ok(format!("-({})", c_float_lit(raw, expected, ctx)));
             }
             let val_ty = ctx.infer_expr_type(expr, &st.locals).or_else(|| expected.cloned());
-            let inner = emit_c_expr(expr, val_ty.as_ref(), ctx, st, uses)?;
+            let inner = emit_c_expr(expr, val_ty.as_ref(), ctx, st, uses, setup)?;
             if val_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
                 uses.uses_decimal = true;
-                return Ok(format!("sal_dec_neg({inner})"));
+                return Ok(setup.effect(format!("sal_dec_neg({inner})")));
             }
             if let Some(w) = val_ty.as_ref().and_then(|t| ctx.int_width(t)) && w.is_signed() {
                 uses.arith_widths.insert(w);
-                return Ok(format!("sal_neg_{}({inner})", c_width_suffix(w)));
+                return Ok(setup.effect(format!("sal_neg_{}({inner})", c_width_suffix(w))));
             }
             Ok(format!("-({inner})"))
         }
-        Expr::Binary { op, lhs, rhs, .. } => emit_c_binary(*op, lhs, rhs, expected, ctx, st, uses),
+        Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => super::c_p111::emit_c_bitwise((*op, lhs, rhs), expected, ctx, st, uses, setup),
+        Expr::Binary { op, lhs, rhs, .. } => emit_c_binary((*op, lhs, rhs), expected, ctx, st, uses, setup),
         Expr::FieldAccess { base, field, .. } => {
             let cf = c_ident(field);
             if let Expr::Var(v, _) = base.as_ref() && st.record_ptrs.contains(v.as_str()) {
                 return Ok(format!("{}->{cf}", c_ident(v)));
             }
-            Ok(format!("{}.{cf}", emit_c_expr(base, None, ctx, st, uses)?))
+            Ok(format!("{}.{cf}", emit_c_expr(base, None, ctx, st, uses, setup)?))
         }
-        Expr::Call { callee, args, .. } => emit_c_call(callee, args, ctx, st, uses),
+        Expr::Call { callee, args, .. } => emit_c_call(callee, args, expected, ctx, st, uses, setup),
         Expr::MethodCall { method, .. } => {
             Err(unsupported(TARGET, format!("method call `.{method}(...)`")))
         }

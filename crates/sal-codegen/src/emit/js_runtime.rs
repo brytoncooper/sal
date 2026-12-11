@@ -147,12 +147,12 @@ function salClone(v) {
   return out;
 }
 function salAssignObj(dst, src) {
+  if (dst === src) return;
   for (const k of Object.keys(dst)) delete dst[k];
   Object.assign(dst, salClone(src));
 }
 function salEq(a, b) {
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== \"object\" || typeof b !== \"object\") return false;
+  if (a === null || b === null || typeof a !== \"object\" || typeof b !== \"object\") return a === b;
   const ka = Object.keys(a), kb = Object.keys(b);
   if (ka.length !== kb.length) return false;
   for (const k of ka) {
@@ -225,6 +225,7 @@ function salDecToFloat(d) {
 pub fn emit_js_preamble(out: &mut String, has_runtime: bool, use_decimal: bool) {
     if has_runtime {
         out.push_str(JS_INT_AND_MVS_PREAMBLE);
+        out.push_str(super::js_p111::JS_P111_PREAMBLE);
         out.push('\n');
     }
     if use_decimal {
@@ -244,7 +245,7 @@ pub fn validate_js_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<(), EmitErro
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
         TypeExpr::Generic { name, .. } => Err(unsupported(TARGET, format!("generic type `{name}`"))),
-        TypeExpr::Array { .. } => Err(unsupported(TARGET, "fixed-size Array")),
+        TypeExpr::Array { elem, .. } => validate_js_type(elem, ctx),
     }
 }
 
@@ -267,11 +268,11 @@ pub fn is_composite_ty(ty: &TypeExpr, ctx: &EmitContext) -> bool {
     matches!(
         ctx.resolve_base(ty),
         TypeExpr::Named(n) if ctx.records.contains_key(n) || ctx.choices.contains_key(n)
-    )
+    ) || matches!(ctx.resolve_base(ty), TypeExpr::Array { .. })
 }
 
 pub fn is_fresh_ctor(expr: &Expr, ctx: &EmitContext) -> bool {
-    matches!(
+    matches!(expr, Expr::ArrayLit { .. }) || matches!(
         expr,
         Expr::Call { callee, .. }
             if ctx.records.contains_key(callee) || ctx.variants.contains_key(callee)
@@ -359,6 +360,10 @@ fn stmts_use_decimal(stmts: &[Stmt], ctx: &EmitContext) -> bool {
             expr_uses_decimal(cond, ctx) || stmts_use_decimal(then_body, ctx) || stmts_use_decimal(else_body, ctx)
         }
         Stmt::While { cond, body, .. } => expr_uses_decimal(cond, ctx) || stmts_use_decimal(body, ctx),
+        Stmt::ForRange { start, end, body, .. } => {
+            expr_uses_decimal(start, ctx) || expr_uses_decimal(end, ctx) || stmts_use_decimal(body, ctx)
+        }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Match { scrutinee, arms, .. } => {
             expr_uses_decimal(scrutinee, ctx) || arms.iter().any(|a| stmts_use_decimal(&a.body, ctx))
         }

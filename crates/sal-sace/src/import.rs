@@ -1,6 +1,6 @@
 //! Importing `.sal` sources/repositories into SACE snapshots and projecting containers back to text.
 
-use crate::validate::resolve_ref_edges;
+use crate::validate::{resolve_ref_edges, visibility_label};
 use crate::{LANGUAGE, SalAdapter};
 use sace_model::{
     Container, ContainerId, Contract, ProjectedContainer, Snapshot, SymbolId, SymbolMapEntry,
@@ -8,7 +8,7 @@ use sace_model::{
 };
 use sal_core::{
     Item, Module, SymbolContract, extract_contract, extract_module_contracts, parse_item,
-    parse_module, pretty_print_item,
+    parse_module, pretty_print_item, qualify,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -22,6 +22,8 @@ pub fn load_map_snapshot(files: &BTreeMap<String, String>) -> Result<Snapshot, S
     let mut containers: BTreeMap<ContainerId, Container> = BTreeMap::new();
     let mut parsed_items: Vec<(SymbolId, Item)> = Vec::new();
     let mut name_to_id: BTreeMap<String, SymbolId> = BTreeMap::new();
+    // Choice variants resolve to their choice, so `ns::Red` / `case Red` pull it in.
+    let mut variant_owners: Vec<(String, SymbolId)> = Vec::new();
 
     for (path_meta, src) in files {
         let module = parse_module(src).map_err(|e| format!("{path_meta}: {e}"))?;
@@ -29,17 +31,22 @@ pub fn load_map_snapshot(files: &BTreeMap<String, String>) -> Result<Snapshot, S
         let mut container = Container::new(&container_id, LANGUAGE, "module", path_meta, false);
 
         for (idx, item) in module.items.into_iter().enumerate() {
-            let sym_id = format!("sal:{}:{}", item.namespace(), item.name());
+            // Namespaced symbols are identified by their qualified `a::b::name`.
+            let qualified = item.qualified_name();
+            let sym_id = format!("sal:{}:{qualified}", item.namespace());
             if let Some(existing) = symbols.get(&sym_id) {
                 return Err(format!(
                     "{path_meta}:{}: duplicate {} `{}` (`{sym_id}` already defined in `{}`)",
                     item.span().line,
                     item.kind_name(),
-                    item.name(),
+                    qualified,
                     existing.container_id,
                 ));
             }
-            name_to_id.insert(item.name().to_string(), sym_id.clone());
+            name_to_id.insert(qualified.clone(), sym_id.clone());
+            if let Item::Choice(choice) = &item {
+                variant_owners.extend(choice.variants.iter().map(|v| (qualify(&choice.namespace, &v.name), sym_id.clone())));
+            }
             container.members.push(sym_id.clone());
 
             let sc = extract_contract(&item);
@@ -49,11 +56,12 @@ pub fn load_map_snapshot(files: &BTreeMap<String, String>) -> Result<Snapshot, S
                 alive: true,
                 language: LANGUAGE.to_string(),
                 kind: item.kind_name().to_string(),
-                display_name: item.name().to_string(),
+                display_name: qualified.clone(),
                 namespace: item.namespace().to_string(),
                 container_id: container_id.clone(),
                 parent_id: None,
-                visibility: "pub".to_string(),
+                // @sace-calls visibility_label
+                visibility: visibility_label(&item).to_string(),
                 body,
                 doc: String::new(),
                 contract: Contract::new(LANGUAGE, sc.surface),
@@ -76,6 +84,9 @@ pub fn load_map_snapshot(files: &BTreeMap<String, String>) -> Result<Snapshot, S
         containers.insert(container_id, container);
     }
 
+    for (variant, owner) in variant_owners {
+        name_to_id.entry(variant).or_insert(owner);
+    }
     for (sym_id, item) in &parsed_items {
         if let Some(sv) = symbols.get_mut(sym_id) {
             sv.refs = resolve_ref_edges(item, &name_to_id);

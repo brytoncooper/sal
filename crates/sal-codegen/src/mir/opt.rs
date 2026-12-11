@@ -1,18 +1,17 @@
 //! `SAL-MIR` optimization passes: checked constant folding (never folds an overflowing,
-//! dividing-by-zero, or out-of-range constant — those keep their runtime trap) and
-//! reachable-symbol collection for `--entry` tree-shaking.
+//! dividing-by-zero, out-of-range shift / rotate, or out-of-range constant — those keep their
+//! runtime trap), constant branch / empty-loop elimination, and dead code after `return`,
+//! `break`, and `continue`.
 
+use super::refs::expr_children_mut;
 use super::verify::verify_mir;
-use super::{
-    MirArg, MirError, MirExpr, MirExprKind, MirExtern, MirFunction, MirModule, MirPattern, MirStmt,
-    MirType,
-};
+use super::{MirError, MirExpr, MirExprKind, MirModule, MirPattern, MirStmt, MirType};
 use sal_core::ast::{BinOp, UnaryOp};
-use std::collections::BTreeSet;
+use sal_core::numeric::IntWidth;
 
 fn stmt_terminates(stmt: &MirStmt) -> bool {
     match stmt {
-        MirStmt::Return(_) => true,
+        MirStmt::Return(_) | MirStmt::Break | MirStmt::Continue => true,
         MirStmt::If { then_body, else_body, .. } => block_terminates(then_body) && block_terminates(else_body),
         MirStmt::Match { arms, .. } => {
             arms.iter().any(|a| a.pattern == MirPattern::Wildcard) && arms.iter().all(|a| block_terminates(&a.body))
@@ -87,12 +86,32 @@ fn fold_stmt(stmt: MirStmt, out: &mut Vec<MirStmt>) {
                 out.push(MirStmt::TrapIf { cond, code });
             }
         }
+        MirStmt::ForRange { var, ty, mut start, mut end, mut body } => {
+            fold_expr(&mut start);
+            fold_expr(&mut end);
+            fold_constants(&mut body);
+            // Only in-range constants fold; an out-of-range bound keeps the loop (and its checks).
+            if let (MirExprKind::Int(a), MirExprKind::Int(b), MirType::Int(w)) = (&start.kind, &end.kind, &ty)
+                && w.in_range(*a)
+                && w.in_range(*b)
+                && a >= b
+            {
+                return;
+            }
+            out.push(MirStmt::ForRange { var, ty, start, end, body });
+        }
+        MirStmt::ArraySet { place, mut index, mut value } => {
+            fold_expr(&mut index);
+            fold_expr(&mut value);
+            out.push(MirStmt::ArraySet { place, index, value });
+        }
         MirStmt::Return(mut value) => {
             if let Some(v) = &mut value {
                 fold_expr(v);
             }
             out.push(MirStmt::Return(value));
         }
+        MirStmt::Break | MirStmt::Continue => out.push(stmt),
         MirStmt::Expr(mut e) => {
             fold_expr(&mut e);
             out.push(MirStmt::Expr(e));
@@ -103,30 +122,15 @@ fn fold_stmt(stmt: MirStmt, out: &mut Vec<MirStmt>) {
 // @sace-calls fold_binary
 // @sace-calls fold_cast
 // @sace-calls fold_unary
+// @sace-calls fold_bitwise
+// @sace-calls fold_rotate
+// @sace-calls expr_children_mut
 fn fold_expr(e: &mut MirExpr) {
-    match &mut e.kind {
-        MirExprKind::Field { base: inner, .. }
-        | MirExprKind::Unary { operand: inner, .. }
-        | MirExprKind::Cast(inner) => fold_expr(inner),
-        MirExprKind::Binary { lhs, rhs, .. } => {
-            fold_expr(lhs);
-            fold_expr(rhs);
-        }
-        MirExprKind::Call { args, .. } => {
-            for arg in args {
-                if let MirArg::Value(v) = arg {
-                    fold_expr(v);
-                }
-            }
-        }
-        MirExprKind::Runtime { args, .. } => args.iter_mut().for_each(fold_expr),
-        MirExprKind::Record { fields, .. } | MirExprKind::Variant { fields, .. } => {
-            fields.iter_mut().for_each(|(_, v)| fold_expr(v));
-        }
-        _ => {}
-    }
+    expr_children_mut(e).into_iter().for_each(fold_expr);
     let folded = match &e.kind {
         MirExprKind::Unary { op, operand } => fold_unary(*op, operand),
+        MirExprKind::Binary { op, lhs, rhs } if op.is_bitwise() => fold_bitwise(*op, lhs, rhs),
+        MirExprKind::Rotate { left, value, count } => fold_rotate(*left, value, count),
         MirExprKind::Binary { op, lhs, rhs } => fold_binary(*op, lhs, rhs),
         MirExprKind::Cast(inner) => fold_cast(inner, &e.ty),
         _ => None,
@@ -149,6 +153,7 @@ fn fold_unary(op: UnaryOp, operand: &MirExpr) -> Option<MirExprKind> {
             w.checked_sub(0, *n).ok().map(MirExprKind::Int)
         }
         (UnaryOp::Neg, MirExprKind::Float(f), MirType::Float32 | MirType::Float64) => Some(MirExprKind::Float(-f)),
+        (UnaryOp::BitNot, MirExprKind::Int(n), MirType::Int(w)) if w.in_range(*n) => Some(MirExprKind::Int(from_bits(!to_bits(*n, *w), *w))),
         _ => None,
     }
 }
@@ -217,117 +222,64 @@ fn fold_cast(inner: &MirExpr, dst: &MirType) -> Option<MirExprKind> {
     }
 }
 
-/// Calls and aggregate types referenced by reachable `SAL-MIR` code.
-#[derive(Debug, Default)]
-pub(super) struct TypeRefs {
-    pub calls: BTreeSet<String>,
-    types: BTreeSet<String>,
+const fn bit_mask(w: IntWidth) -> u128 {
+    (1u128 << w.bit_width()) - 1
 }
 
-fn aggregate_name(ty: &MirType) -> Option<&str> {
-    match ty {
-        MirType::Record(n) | MirType::Choice(n) => Some(n),
-        MirType::Array(elem, _) => aggregate_name(elem),
+/// Two's-complement bit pattern of an in-range `n` in the low `w.bit_width()` bits.
+#[allow(clippy::cast_sign_loss)]
+const fn to_bits(n: i128, w: IntWidth) -> u128 {
+    (n as u128) & bit_mask(w)
+}
+
+/// Value of the low `w.bit_width()` bits of `bits` as a `w` integer.
+#[allow(clippy::cast_possible_wrap)]
+const fn from_bits(bits: u128, w: IntWidth) -> i128 {
+    let b = bits & bit_mask(w);
+    if w.is_signed() && b >> (w.bit_width() - 1) == 1 { b as i128 - (1i128 << w.bit_width()) } else { b as i128 }
+}
+
+/// Shift / rotate count when it is inside `0..bit_width` (otherwise the runtime trap stays).
+fn bit_count(count: i128, w: IntWidth) -> Option<u32> {
+    u32::try_from(count).ok().filter(|n| *n < w.bit_width())
+}
+
+/// Constant integer operands `(a, b, value width)` when both are in range of their types.
+fn int_pair(l: &MirExpr, r: &MirExpr) -> Option<(i128, i128, IntWidth)> {
+    match (&l.kind, &r.kind, &l.ty, &r.ty) {
+        (MirExprKind::Int(a), MirExprKind::Int(b), MirType::Int(w), MirType::Int(cw)) if w.in_range(*a) && cw.in_range(*b) => Some((*a, *b, *w)),
         _ => None,
     }
 }
 
-impl TypeRefs {
-    fn ty(&mut self, ty: &MirType) {
-        if let Some(n) = aggregate_name(ty) {
-            self.types.insert(n.to_string());
-        }
-    }
+// @sace-calls int_pair
+// @sace-calls bit_count
+fn fold_bitwise(op: BinOp, l: &MirExpr, r: &MirExpr) -> Option<MirExprKind> {
+    let (a, b, w) = int_pair(l, r)?;
+    let bits = to_bits(a, w);
+    let value = match op {
+        BinOp::BitAnd => bits & to_bits(b, w),
+        BinOp::BitOr => bits | to_bits(b, w),
+        BinOp::BitXor => bits ^ to_bits(b, w),
+        BinOp::Shl => bits << bit_count(b, w)?,
+        BinOp::Shr if w.is_signed() => return Some(MirExprKind::Int(a >> bit_count(b, w)?)),
+        BinOp::Shr => bits >> bit_count(b, w)?,
+        _ => return None,
+    };
+    Some(MirExprKind::Int(from_bits(value, w)))
+}
 
-    // @sace-calls stmts
-    pub fn visit_function(&mut self, f: &MirFunction) {
-        f.params.iter().for_each(|p| self.ty(&p.ty));
-        self.ty(&f.ret);
-        self.stmts(&f.body);
-    }
-
-    pub fn visit_extern(&mut self, f: &MirExtern) {
-        f.params.iter().for_each(|p| self.ty(&p.ty));
-        self.ty(&f.ret);
-    }
-
-    // @sace-calls expr
-    fn stmts(&mut self, stmts: &[MirStmt]) {
-        for stmt in stmts {
-            match stmt {
-                MirStmt::Let { ty, value, .. } => {
-                    self.ty(ty);
-                    self.expr(value);
-                }
-                MirStmt::Assign { place, value } => {
-                    self.ty(&place.ty);
-                    self.expr(value);
-                }
-                MirStmt::If { cond, then_body, else_body } => {
-                    self.expr(cond);
-                    self.stmts(then_body);
-                    self.stmts(else_body);
-                }
-                MirStmt::While { cond, body } => {
-                    self.expr(cond);
-                    self.stmts(body);
-                }
-                MirStmt::Match { scrutinee, arms } => {
-                    self.expr(scrutinee);
-                    for arm in arms {
-                        if let MirPattern::Variant { bindings, .. } = &arm.pattern {
-                            bindings.iter().for_each(|b| self.ty(&b.ty));
-                        }
-                        self.stmts(&arm.body);
-                    }
-                }
-                MirStmt::TrapIf { cond: e, .. } | MirStmt::Expr(e) | MirStmt::Return(Some(e)) => self.expr(e),
-                MirStmt::Return(None) => {}
-            }
-        }
-    }
-
-    fn expr(&mut self, e: &MirExpr) {
-        self.ty(&e.ty);
-        match &e.kind {
-            MirExprKind::Field { base: inner, .. }
-            | MirExprKind::Unary { operand: inner, .. }
-            | MirExprKind::Cast(inner) => self.expr(inner),
-            MirExprKind::Binary { lhs, rhs, .. } => {
-                self.expr(lhs);
-                self.expr(rhs);
-            }
-            MirExprKind::Call { callee, args } => {
-                self.calls.insert(callee.clone());
-                for arg in args {
-                    match arg {
-                        MirArg::Value(v) => self.expr(v),
-                        MirArg::Place(p) => self.ty(&p.ty),
-                    }
-                }
-            }
-            MirExprKind::Runtime { args, .. } => args.iter().for_each(|a| self.expr(a)),
-            MirExprKind::Record { fields, .. } | MirExprKind::Variant { fields, .. } => {
-                fields.iter().for_each(|(_, v)| self.expr(v));
-            }
-            _ => {}
-        }
-    }
-
-    /// Referenced aggregate names closed transitively over record / variant field types.
-    pub fn aggregate_closure(&self, m: &MirModule) -> BTreeSet<String> {
-        let mut keep = BTreeSet::new();
-        let mut work: Vec<&str> = self.types.iter().map(String::as_str).collect();
-        while let Some(name) = work.pop() {
-            if !keep.insert(name.to_string()) {
-                continue;
-            }
-            let record_fields = m.records.get(name).into_iter().flat_map(|r| &r.fields);
-            let variant_fields = m.choices.get(name).into_iter().flat_map(|c| &c.variants).flat_map(|v| &v.fields);
-            work.extend(record_fields.chain(variant_fields).filter_map(|f| aggregate_name(&f.ty)));
-        }
-        keep
-    }
+// @sace-calls int_pair
+// @sace-calls bit_count
+fn fold_rotate(left: bool, value: &MirExpr, count: &MirExpr) -> Option<MirExprKind> {
+    let (a, b, w) = int_pair(value, count)?;
+    let (bits, n, width) = (to_bits(a, w), bit_count(b, w)?, w.bit_width());
+    let rotated = match (n, left) {
+        (0, _) => bits,
+        (_, true) => (bits << n) | (bits >> (width - n)),
+        (_, false) => (bits >> n) | (bits << (width - n)),
+    };
+    Some(MirExprKind::Int(from_bits(rotated, w)))
 }
 
 // @sace-calls fold_constants
@@ -341,44 +293,4 @@ pub fn optimize_mir(module: &mut MirModule) -> Result<(), MirError> {
         fold_constants(&mut func.body);
     }
     verify_mir(module)
-}
-
-// @sace-calls expr_uses_decimal
-pub(super) fn block_uses_decimal(stmts: &[MirStmt], m: &MirModule) -> bool {
-    stmts.iter().any(|s| match s {
-        MirStmt::Let { ty, value, .. } => m.contains_decimal(ty) || expr_uses_decimal(value, m),
-        MirStmt::Assign { value, .. } | MirStmt::Expr(value) => expr_uses_decimal(value, m),
-        MirStmt::TrapIf { cond, .. } => expr_uses_decimal(cond, m),
-        MirStmt::If { cond, then_body, else_body } => {
-            expr_uses_decimal(cond, m) || block_uses_decimal(then_body, m) || block_uses_decimal(else_body, m)
-        }
-        MirStmt::While { cond, body } => expr_uses_decimal(cond, m) || block_uses_decimal(body, m),
-        MirStmt::Match { scrutinee, arms } => {
-            expr_uses_decimal(scrutinee, m) || arms.iter().any(|a| block_uses_decimal(&a.body, m))
-        }
-        MirStmt::Return(v) => v.as_ref().is_some_and(|e| expr_uses_decimal(e, m)),
-    })
-}
-
-fn expr_uses_decimal(e: &MirExpr, m: &MirModule) -> bool {
-    if m.contains_decimal(&e.ty) {
-        return true;
-    }
-    match &e.kind {
-        MirExprKind::Unary { operand, .. }
-        | MirExprKind::Cast(operand)
-        | MirExprKind::Field { base: operand, .. } => expr_uses_decimal(operand, m),
-        MirExprKind::Binary { lhs, rhs, .. } => expr_uses_decimal(lhs, m) || expr_uses_decimal(rhs, m),
-        MirExprKind::Record { fields, .. } | MirExprKind::Variant { fields, .. } => {
-            fields.iter().any(|(_, v)| expr_uses_decimal(v, m))
-        }
-        MirExprKind::Call { args, .. } => args.iter().any(|a| match a {
-            super::MirArg::Value(v) => expr_uses_decimal(v, m),
-            super::MirArg::Place(_) => false,
-        }),
-        MirExprKind::Runtime { symbol, args, .. } => {
-            symbol.starts_with("sal_rt_dec_") || args.iter().any(|v| expr_uses_decimal(v, m))
-        }
-        _ => false,
-    }
 }

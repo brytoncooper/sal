@@ -8,6 +8,9 @@ use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+#[path = "st_p111.rs"]
+mod st_p111;
+
 pub fn st_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
     match ctx.resolve_base(ty) {
         TypeExpr::Named(n) => match n.as_str() {
@@ -300,9 +303,13 @@ impl StExprCtx<'_, '_> {
         Ok(format!("({l} {op_s} {r})"))
     }
 
-    fn emit_st_call(&mut self, callee: &str, args: &[CallArg]) -> Result<String, EmitError> {
+    // @sace-calls emit_st_p111_call
+    fn emit_st_call(&mut self, callee: &str, args: &[CallArg], expected: Option<&TypeExpr>) -> Result<String, EmitError> {
         let ctx = self.ctx;
         check_call_aliasing(args, TARGET)?;
+        if let Some(res) = self.emit_st_p111_call(callee, args, expected) {
+            return res;
+        }
         if let Some(rec) = ctx.records.get(callee) {
             self.trk.ctors.insert(callee.to_string());
             let mut ordered = vec![String::new(); rec.fields.len()];
@@ -350,6 +357,9 @@ impl StExprCtx<'_, '_> {
     }
 
     // @sace-calls emit_st_call
+    // @sace-calls emit_st_array_lit
+    // @sace-calls emit_st_bit_not
+    // @sace-calls emit_st_bitwise
     pub(super) fn emit_st_expr(
         &mut self,
         expr: &Expr,
@@ -385,6 +395,8 @@ impl StExprCtx<'_, '_> {
             }
             Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
             Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
+            Expr::If { .. } | Expr::Match { .. } => Err(unsupported(TARGET, "if/match expressions")),
+            Expr::ArrayLit { .. } => self.emit_st_array_lit(expr, expected),
             Expr::Cast { expr, ty, .. } => self.emit_st_cast(expr, ty),
             Expr::Unary {
                 op: UnaryOp::Neg,
@@ -411,6 +423,7 @@ impl StExprCtx<'_, '_> {
                 }
                 Ok(format!("-({val})"))
             }
+            Expr::Unary { op: UnaryOp::BitNot, expr: inner, .. } => self.emit_st_bit_not(inner, expected),
             Expr::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
@@ -419,13 +432,14 @@ impl StExprCtx<'_, '_> {
                 let b = TypeExpr::named("Bool");
                 Ok(format!("NOT ({})", self.emit_st_expr(inner, Some(&b))?))
             }
+            Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => self.emit_st_bitwise(*op, lhs, rhs, expected),
             Expr::Binary { op, lhs, rhs, .. } => self.emit_st_binary(*op, lhs, rhs, expected),
             Expr::FieldAccess { base, field, .. } => Ok(format!(
                 "{}.{}",
                 self.emit_st_expr(base, None)?,
                 st_ident(field)
             )),
-            Expr::Call { callee, args, .. } => self.emit_st_call(callee, args),
+            Expr::Call { callee, args, .. } => self.emit_st_call(callee, args, expected),
             Expr::MethodCall { method, .. } => {
                 Err(unsupported(TARGET, format!("method call `.{method}(...)`")))
             }

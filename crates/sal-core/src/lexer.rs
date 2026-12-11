@@ -39,6 +39,9 @@ pub enum TokenKind {
     As,
     Old,
     Try,
+    For,
+    Break,
+    Continue,
 
     // Literals & identifiers
     Ident(String),
@@ -66,6 +69,14 @@ pub enum TokenKind {
     Comma,    // ,
     Colon,    // :
     Dot,      // .
+    DotDot,     // ..
+    ColonColon, // ::
+    Amp,        // &
+    Pipe,       // |
+    Caret,      // ^
+    Tilde,      // ~
+    Shl,        // <<
+    Shr,        // >>
     Newline,
     Eof,
 }

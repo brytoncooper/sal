@@ -11,7 +11,11 @@ use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
 
 impl<'a> WasmEmitter<'a> {
+    // @sace-calls infer_compound_type
     pub fn infer_expr_type(&self, expr: &Expr) -> Option<WasmType> {
+        if let Some(ty) = self.infer_compound_type(expr) {
+            return Some(ty);
+        }
         match expr {
             Expr::Var(name, _) => match self.bindings.get(name) {
                 Some(Binding::Scalar { scalar, .. } | Binding::EditScalar { scalar, .. }) => {
@@ -335,6 +339,10 @@ impl<'a> WasmEmitter<'a> {
         expected: &AggKind,
         dst: &MemLoc,
     ) -> Result<(), WasmError> {
+        // @sace-calls emit_agg_compound
+        if self.emit_agg_compound(expr, expected, dst)? {
+            return Ok(());
+        }
         match (expected, expr) {
             (AggKind::Record(rname), Expr::Call { callee, args, .. }) if callee == rname => {
                 let Some(shape) = self.env.shapes.get(rname).cloned() else {

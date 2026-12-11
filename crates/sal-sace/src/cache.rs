@@ -9,6 +9,7 @@
 
 use crate::{LANGUAGE, validate};
 use sace_model::{Diagnostic, EdgeKind, Snapshot, SymbolId, SymbolVersion};
+use crate::validate::ref_candidates;
 use sal_core::{Item, extract_refs, parse_item};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -103,14 +104,17 @@ fn add_direct_callers(
         }
         work_set.insert(caller_id.clone());
 
+        // @sace-calls ref_candidates
+        let names_target = |item: &Item, name: &str| {
+            ref_candidates(item.namespace_path(), name).iter().any(|c| target_names.contains(c.as_str()))
+        };
         let exposes_target = sv.namespace == "type"
             || match parse_item(&sv.body) {
-                Ok(Item::Fn(f)) => extract_refs(&Item::ExternFn(f.sig))
-                    .iter()
-                    .any(|r| target_names.contains(r.name.as_str())),
-                Ok(item) => extract_refs(&item)
-                    .iter()
-                    .any(|r| target_names.contains(r.name.as_str())),
+                Ok(Item::Fn(f)) => {
+                    let sig = Item::ExternFn(f.sig);
+                    extract_refs(&sig).iter().any(|r| names_target(&sig, &r.name))
+                }
+                Ok(item) => extract_refs(&item).iter().any(|r| names_target(&item, &r.name)),
                 Err(_) => sv.refs.iter().any(|e| {
                     (e.kind == EdgeKind::TypeRef && e.to == *target_id)
                         || (e.kind == EdgeKind::Unresolved && target_names.contains(e.to.as_str()))
@@ -198,12 +202,18 @@ impl SalValidationCache {
 
         let enqueue_exposed = |dep: &SymbolVersion, ids: &mut BTreeSet<SymbolId>, names: &mut BTreeSet<String>| {
             names.insert(dep.display_name.clone());
-            let parsed = parse_item(&dep.body).ok().map(|item| match item {
-                Item::Fn(f) => extract_refs(&Item::ExternFn(f.sig)),
-                other => extract_refs(&other),
+            let parsed = parse_item(&dep.body).ok().map(|item| {
+                let item = match item {
+                    Item::Fn(f) => Item::ExternFn(f.sig),
+                    other => other,
+                };
+                extract_refs(&item)
+                    .into_iter()
+                    .flat_map(|r| ref_candidates(item.namespace_path(), &r.name))
+                    .collect::<BTreeSet<String>>()
             });
             if let Some(exposed) = &parsed {
-                names.extend(exposed.iter().map(|r| r.name.clone()));
+                names.extend(exposed.iter().cloned());
             }
             for e in &dep.refs {
                 if dep.namespace == "type" || (parsed.is_none() && e.kind != EdgeKind::Calls) {
@@ -221,7 +231,7 @@ impl SalValidationCache {
             if e.kind == EdgeKind::Unresolved { frontier_names.insert(e.to.clone()); } else { frontier_ids.insert(e.to.clone()); }
         }
         if let Ok(item) = parse_item(&sv.body) {
-            frontier_names.extend(extract_refs(&item).into_iter().map(|r| r.name));
+            frontier_names.extend(extract_refs(&item).into_iter().flat_map(|r| ref_candidates(item.namespace_path(), &r.name)));
         }
 
         while !frontier_ids.is_empty() || !frontier_names.is_empty() {

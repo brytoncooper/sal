@@ -40,6 +40,20 @@ fn resolve_wasm_field(
     if let Some(scalar) = scalar_kind_with(ty, st.units) {
         return Ok((WasmType::Scalar(scalar), 8));
     }
+    if let TypeExpr::Array { elem, size } = peel_unit_with(ty, st.units) {
+        let (elem_ty, elem_len) = resolve_wasm_field(st, owner, field_name, elem)?;
+        let total = u32::try_from(*size)
+            .ok()
+            .and_then(|n| elem_len.checked_mul(n).map(|t| (n, t)))
+            .filter(|(_, t)| *t <= STACK_INIT_BYTES as u32);
+        let Some((len, total)) = total else {
+            return Err(WasmError::Lower {
+                function: owner.to_string(),
+                message: format!("array field `{owner}.{field_name}` exceeds WebAssembly stack capacity"),
+            });
+        };
+        return Ok((WasmType::Agg(AggKind::Array(Box::new(elem_ty), len)), total.max(8)));
+    }
     if let TypeExpr::Named(name) = peel_unit_with(ty, st.units) {
         if st.record_decls.contains_key(name) {
             let len = resolve_wasm_record(st, name)?;

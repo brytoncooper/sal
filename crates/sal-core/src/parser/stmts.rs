@@ -1,5 +1,5 @@
 use super::{ParseError, Parser};
-use crate::ast::{MatchArm, Pattern, Span, Stmt};
+use crate::ast::{Expr, MatchArm, Pattern, Span, Stmt};
 use crate::lexer::TokenKind;
 
 impl Parser {
@@ -11,6 +11,8 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.advance();
+                // @sace-calls qualified_tail
+                let name = self.qualified_tail(name)?;
                 let mut bindings = Vec::new();
                 if matches!(self.peek_kind(), TokenKind::LParen) {
                     self.advance();
@@ -57,13 +59,27 @@ impl Parser {
         }
     }
 
+    /// `var name` starts a mutable binding; `var` stays an ordinary identifier elsewhere.
+    fn at_var_decl(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(word) if word == "var")
+            && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Ident(_)))
+            && matches!(
+                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                Some(TokenKind::Eq | TokenKind::Colon)
+            )
+    }
+
     fn parse_let(&mut self) -> Result<Stmt, ParseError> {
-        let span = self.consume(&TokenKind::Let, "`let`")?;
-        let mutable = if matches!(self.peek_kind(), TokenKind::Mut) {
-            self.advance();
-            true
+        // @sace-calls at_var_decl
+        let (span, mutable) = if self.at_var_decl() {
+            (self.advance().span, true)
         } else {
-            false
+            let span = self.consume(&TokenKind::Let, "`let`")?;
+            let mutable = matches!(self.peek_kind(), TokenKind::Mut);
+            if mutable {
+                self.advance();
+            }
+            (span, mutable)
         };
         let (name, _) = self.expect_ident("variable name")?;
         let ty = if matches!(self.peek_kind(), TokenKind::Colon) {
@@ -134,12 +150,46 @@ impl Parser {
         Ok(stmt)
     }
 
+    // @sace-calls branch_stmt_to_expr
+    pub(super) fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
+        let stmt = self.parse_if()?;
+        match branch_stmt_to_expr(stmt) {
+            Ok(expr) => Ok(expr),
+            Err(_) => self.err("expected an `if` expression".to_string()),
+        }
+    }
+
+    pub(super) fn parse_match_expr(&mut self) -> Result<Expr, ParseError> {
+        let stmt = self.parse_match()?;
+        match branch_stmt_to_expr(stmt) {
+            Ok(expr) => Ok(expr),
+            Err(_) => self.err("expected a `match` expression".to_string()),
+        }
+    }
+
     fn parse_while(&mut self) -> Result<Stmt, ParseError> {
         let span = self.consume(&TokenKind::While, "`while`")?;
         let cond = self.parse_expr()?;
         let body = self.parse_block(&[TokenKind::End])?;
         self.consume(&TokenKind::End, "`end`")?;
         Ok(Stmt::While { cond, body, span })
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt, ParseError> {
+        let span = self.consume(&TokenKind::For, "`for`")?;
+        let (var, _) = self.expect_ident("loop variable name")?;
+        match self.peek_kind() {
+            TokenKind::Ident(word) if word == "in" => {
+                self.advance();
+            }
+            other => return self.err(format!("expected `in` after `for {var}`, found `{other:?}`")),
+        }
+        let start = self.parse_expr()?;
+        self.consume(&TokenKind::DotDot, "`..` in `for` range")?;
+        let end = self.parse_expr()?;
+        let body = self.parse_block(&[TokenKind::End])?;
+        self.consume(&TokenKind::End, "`end`")?;
+        Ok(Stmt::ForRange { var, start, end, body, span })
     }
 
     fn parse_match(&mut self) -> Result<Stmt, ParseError> {
@@ -181,10 +231,18 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        // @sace-calls at_var_decl
+        // @sace-calls parse_for
+        if self.at_var_decl() {
+            return self.parse_let();
+        }
         match self.peek_kind() {
             TokenKind::Let => self.parse_let(),
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
+            TokenKind::For => self.parse_for(),
+            TokenKind::Break => Ok(Stmt::Break(self.advance().span)),
+            TokenKind::Continue => Ok(Stmt::Continue(self.advance().span)),
             TokenKind::Match => self.parse_match(),
             TokenKind::Return => self.parse_return(),
             _ => {
@@ -218,4 +276,53 @@ impl Parser {
         self.exit_depth();
         Ok(stmts)
     }
+}
+
+/// Converts a parsed `if`/`match` statement into its expression form, turning the
+/// trailing `if`/`match` statement of every branch into a value expression too.
+// @sace-calls value_branch
+fn branch_stmt_to_expr(stmt: Stmt) -> Result<Expr, Box<Stmt>> {
+    match stmt {
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            span,
+        } => Ok(Expr::If {
+            cond: Box::new(cond),
+            then_body: value_branch(then_body),
+            else_body: value_branch(else_body),
+            span,
+        }),
+        Stmt::Match {
+            scrutinee,
+            arms,
+            span,
+        } => Ok(Expr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms: arms
+                .into_iter()
+                .map(|arm| MatchArm {
+                    body: value_branch(arm.body),
+                    ..arm
+                })
+                .collect(),
+            span,
+        }),
+        other => Err(Box::new(other)),
+    }
+}
+
+fn value_branch(mut body: Vec<Stmt>) -> Vec<Stmt> {
+    if let Some(last) = body.pop() {
+        let tail = match branch_stmt_to_expr(last) {
+            Ok(expr) => {
+                let span = expr.span();
+                Stmt::Expr { expr, span }
+            }
+            Err(stmt) => *stmt,
+        };
+        body.push(tail);
+    }
+    body
 }

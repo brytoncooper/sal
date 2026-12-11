@@ -88,11 +88,13 @@ pub struct RawFuncBody {
 pub struct CodeBuf {
     bytes: Vec<u8>,
     calls: Vec<(usize, CallTarget)>,
+    /// Number of currently open structured blocks (`block` / `loop` / `if`).
+    depth: u32,
 }
 
 impl CodeBuf {
     pub fn new() -> Self {
-        Self { bytes: Vec::new(), calls: Vec::new() }
+        Self { bytes: Vec::new(), calls: Vec::new(), depth: 0 }
     }
 
     pub fn prepend(&mut self, mut prefix: Self) {
@@ -101,6 +103,7 @@ impl CodeBuf {
         for (pos, target) in self.calls.drain(..) {
             prefix.calls.push((pos + shift, target));
         }
+        prefix.depth = self.depth;
         *self = prefix;
     }
 
@@ -122,12 +125,14 @@ impl CodeBuf {
 
     pub fn op(&mut self, opcode: u8) { self.bytes.push(opcode); }
     pub fn unreachable(&mut self) { self.bytes.push(0x00); }
-    pub fn block_void(&mut self) { self.bytes.push(0x02); self.bytes.push(0x40); }
-    pub fn loop_void(&mut self) { self.bytes.push(0x03); self.bytes.push(0x40); }
-    pub fn if_void(&mut self) { self.bytes.push(0x04); self.bytes.push(0x40); }
-    pub fn if_i64(&mut self) { self.bytes.push(0x04); self.bytes.push(ValType::I64.byte()); }
+    pub fn block_void(&mut self) { self.depth += 1; self.bytes.push(0x02); self.bytes.push(0x40); }
+    pub fn loop_void(&mut self) { self.depth += 1; self.bytes.push(0x03); self.bytes.push(0x40); }
+    pub fn if_void(&mut self) { self.depth += 1; self.bytes.push(0x04); self.bytes.push(0x40); }
+    pub fn if_i64(&mut self) { self.depth += 1; self.bytes.push(0x04); self.bytes.push(ValType::I64.byte()); }
     pub fn else_(&mut self) { self.bytes.push(0x05); }
-    pub fn end(&mut self) { self.bytes.push(0x0B); }
+    pub fn end(&mut self) { self.depth = self.depth.saturating_sub(1); self.bytes.push(0x0B); }
+    /// Structured nesting depth; `br (depth - d)` targets the block opened at depth `d`.
+    pub const fn depth(&self) -> u32 { self.depth }
     pub fn ret(&mut self) { self.bytes.push(0x0F); }
     pub fn drop_(&mut self) { self.bytes.push(0x1A); }
 

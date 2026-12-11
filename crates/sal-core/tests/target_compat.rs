@@ -320,7 +320,7 @@ fn derived_facts_and_opt_deps_never_change_the_semantic_hash() {
 }
 
 #[test]
-fn fixed_arrays_and_option_result_reject_native() {
+fn fixed_arrays_lower_everywhere_and_option_result_reject_native() {
     let report = analyze(
         "function head(arr: Array<Int32, 4>) returns Int32\n  effects none\ndo\n  return arrayGet(arr, 0)\nend\n\
          function takeOpt(x: Option<Int32>) returns Int32\n  effects none\ndo\n  return 0\nend\n\
@@ -328,10 +328,7 @@ fn fixed_arrays_and_option_result_reject_native() {
          function peelSecret(x: Secret<Int32>) returns Int32\n  effects none\ndo\n  return 0\nend\n",
     );
     let head = function(&report, "head");
-    for target in [TargetId::Native, TargetId::Wasm, TargetId::Js] {
-        assert!(head.reasons(target).contains(&Why::UsesFixedArray), "{target:?}: {head}");
-    }
-    assert!(head.is_compatible(TargetId::Rust) && head.is_compatible(TargetId::Wgsl));
+    assert_eq!(head.facts.compatible_targets, TargetId::ALL.to_vec(), "{head}");
     for (name, ty) in [("takeOpt", "Option"), ("takeRes", "Result")] {
         let sym = function(&report, name);
         assert!(sym.facts.compatible_targets.is_empty(), "{name}: {sym}");
@@ -389,4 +386,45 @@ fn out_of_32bit_literals_flag_core64_and_reject_wgsl() {
     let edge = function(&report, "edge32");
     assert_eq!(edge.facts.capability_tier, CapabilityTier::Core32);
     assert_eq!(edge.facts.compatible_targets, TargetId::ALL.to_vec(), "{edge}");
+}
+
+const P111_32: &str = "\
+function bits(x: UInt32, n: UInt32) returns UInt32\n  effects none\ndo\n  return rotateLeft((x << 3) ^ (~x & 255), n) | (x >> 1)\nend\n\
+function loops(limit: Int32) returns Int32\n  effects none\ndo\n  var total: Int32 = 0\n  for i in 0..limit\n    if i == 2\n      continue\n    end\n    if i > 6\n      break\n    end\n    total = total + i\n  end\n  return total\nend\n\
+function arrays(k: Int32) returns Int32\n  effects none\ndo\n  var xs: Array<Int32, 3> = [k, 2, 3]\n  arraySet(edit xs, 1, k + 1)\n  assert(arrayLength(xs) == 3)\n  return arrayGet(xs, k) + arrayGet(xs, 0)\nend\n\
+function pick(c: Bool, k: Int32) returns Int32\n  effects none\ndo\n  let v: Int32 = if c\n    k\n  else\n    0\n  end\n  assertEq(v, v)\n  return v\nend\n\
+function grade(k: Int32) returns Int32\n  effects none\ndo\n  return match k\n    case 0\n      1\n    case _\n      2\n  end\nend\n";
+
+#[test]
+fn phase_111_features_are_compatible_wherever_their_scalar_tier_is() {
+    let report = analyze(P111_32);
+    for name in ["bits", "loops", "arrays", "pick"] {
+        let sym = function(&report, name);
+        assert_eq!(sym.facts.capability_tier, CapabilityTier::Core32, "{name}");
+        assert_eq!(sym.facts.compatible_targets, TargetId::ALL.to_vec(), "{name}: {sym}");
+    }
+    // WGSL lowers no `match`, statement or expression; every other target does.
+    let grade = function(&report, "grade");
+    assert_eq!(grade.reasons(TargetId::Wgsl), [Why::UsesChoiceOrMatch]);
+    assert_eq!(grade.facts.compatible_targets.len(), TargetId::ALL.len() - 1, "{grade}");
+    // The same features over `Int` are Core64: only WGSL's 32-bit tier rejects them.
+    let wide = analyze("function wide(x: Int) returns Int\n  effects none\ndo\n  var xs = [x, x << 2]\n  for i in 0..2\n    arraySet(edit xs, i, x)\n  end\n  return arrayGet(xs, 1) ^ (if x > 0\n    x\n  else\n    0\n  end)\nend\n");
+    let wide = function(&wide, "wide");
+    assert_eq!(wide.facts.capability_tier, CapabilityTier::Core64);
+    assert_eq!(wide.reasons(TargetId::Wgsl), [Why::Uses64BitScalar("Int".to_string())]);
+    assert_eq!(wide.facts.compatible_targets.len(), TargetId::ALL.len() - 1, "{wide}");
+}
+
+#[test]
+fn test_items_run_on_native_only_and_c11_still_rejects_array_returns() {
+    let report = analyze(
+        "function mk(k: Int32) returns Array<Int32, 2>\n  effects none\ndo\n  return [k, k]\nend\n\
+         test \"mk\"\n  assertEq(arrayGet(mk(1), 0), 1)\nend\n",
+    );
+    let mk = function(&report, "mk");
+    assert_eq!(mk.reasons(TargetId::C11), [Why::UsesFixedArray]);
+    assert_eq!(mk.facts.compatible_targets.len(), TargetId::ALL.len() - 1, "{mk}");
+    let test = report.tests.get("mk").expect("test report");
+    assert_eq!(test.facts.compatible_targets, [TargetId::Native], "{test}");
+    assert!(test.reasons(TargetId::Wasm).contains(&Why::PendingLowering("test items".to_string())));
 }

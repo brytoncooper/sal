@@ -80,6 +80,9 @@ fn lower_call_arg<M: ClifModule>(
             (JitType::Choice(exp), Some(LocalSlot::Choice { choice_name, addr })) if choice_name == *exp => {
                 return Ok(lowerer.record_addr_val(&addr));
             }
+            (JitType::Array(..), Some(LocalSlot::Array { ty, addr })) if ty == *param_ty => {
+                return Ok(lowerer.record_addr_val(&addr));
+            }
             _ => {}
         }
     }
@@ -97,25 +100,9 @@ fn lower_call_arg<M: ClifModule>(
     if param_mode == ParamMode::Edit {
         return lowerer.err("cannot pass non-place aggregate expression as `edit`");
     }
-    match param_ty {
-        JitType::Record(rec_name) => {
-            let Some(layout) = lowerer.env.records.get(rec_name) else {
-                return lowerer.err(format!("unknown record `{rec_name}`"));
-            };
-            let (_, addr) = lowerer.alloc_record_slot(layout.size_bytes);
-            lowerer.lower_record_into(&arg.expr, rec_name, addr)?;
-            Ok(addr)
-        }
-        JitType::Choice(choice_name) => {
-            let Some(layout) = lowerer.env.choices.get(choice_name) else {
-                return lowerer.err(format!("unknown choice `{choice_name}`"));
-            };
-            let (_, addr) = lowerer.alloc_record_slot(layout.size_bytes);
-            lowerer.lower_choice_into(&arg.expr, choice_name, addr)?;
-            Ok(addr)
-        }
-        JitType::Scalar(_) => lowerer.err("unreachable scalar in aggregate call arg"),
-    }
+    let (_, addr) = lowerer.alloc_record_slot(lowerer.agg_size(param_ty));
+    lowerer.lower_agg_into(&arg.expr, param_ty, addr)?;
+    Ok(addr)
 }
 
 impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
@@ -128,54 +115,30 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         expr: &Expr,
         base: Value,
     ) -> Result<(), JitError> {
-        match kind {
-            JitType::Scalar(scalar) => {
-                let (val, _) = self.lower_scalar_expr_hint(expr, Some(*scalar))?;
-                let actual = self.builder.func.dfg.value_type(val);
-                if actual != clif_type_of(*scalar) {
-                    return self.err(format!(
-                        "field `{owner}.{field_name}` expects {scalar:?}, got {actual}"
-                    ));
-                }
-                self.builder.ins().store(MemFlagsData::trusted(), val, base, offset);
-                Ok(())
+        if let JitType::Scalar(scalar) = kind {
+            let (val, _) = self.lower_scalar_expr_hint(expr, Some(*scalar))?;
+            let actual = self.builder.func.dfg.value_type(val);
+            if actual != clif_type_of(*scalar) {
+                return self.err(format!("field `{owner}.{field_name}` expects {scalar:?}, got {actual}"));
             }
-            JitType::Record(sub_rec) => {
-                let sub_dst = offset_ptr(self.builder, base, offset);
-                self.lower_record_into(expr, sub_rec, sub_dst)
-            }
-            JitType::Choice(sub_choice) => {
-                let sub_dst = offset_ptr(self.builder, base, offset);
-                self.lower_choice_into(expr, sub_choice, sub_dst)
-            }
+            self.builder.ins().store(MemFlagsData::trusted(), val, base, offset);
+            return Ok(());
         }
+        let sub_dst = offset_ptr(self.builder, base, offset);
+        self.lower_agg_into(expr, kind, sub_dst)
     }
 
-    /// Materialize a record/choice RHS into a fresh temp slot first, then copy to `dst`
+    /// Materialize an aggregate RHS into a fresh temp slot first, then copy to `dst`
     /// so self-aliasing (`p = P(a: p.b, b: p.a)`, `b = B(a: b.a, w: b.a.v)`) is always safe.
-    pub fn lower_agg_into_safe(
-        &mut self,
-        expr: &Expr,
-        target: &JitType,
-        dst: Value,
-    ) -> Result<(), JitError> {
-        match target {
-            JitType::Record(rec_name) => {
-                let size = self.env.records.get(rec_name).map_or(8, |l| l.size_bytes);
-                let (_, tmp) = self.alloc_record_slot(size);
-                self.lower_record_into(expr, rec_name, tmp)?;
-                copy_slot_bytes(self.builder, tmp, dst, size);
-                Ok(())
-            }
-            JitType::Choice(cname) => {
-                let size = self.env.choices.get(cname).map_or(8, |l| l.size_bytes);
-                let (_, tmp) = self.alloc_record_slot(size);
-                self.lower_choice_into(expr, cname, tmp)?;
-                copy_slot_bytes(self.builder, tmp, dst, size);
-                Ok(())
-            }
-            JitType::Scalar(_) => self.err("invalid aggregate destination type"),
+    pub fn lower_agg_into_safe(&mut self, expr: &Expr, target: &JitType, dst: Value) -> Result<(), JitError> {
+        if matches!(target, JitType::Scalar(_)) {
+            return self.err("invalid aggregate destination type");
         }
+        let size = self.agg_size(target);
+        let (_, tmp) = self.alloc_record_slot(size);
+        self.lower_agg_into(expr, target, tmp)?;
+        copy_slot_bytes(self.builder, tmp, dst, size);
+        Ok(())
     }
 
     fn resolve_record_addr(
@@ -269,6 +232,9 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         expected: &str,
         dst: Value,
     ) -> Result<(), JitError> {
+        if self.lower_agg_common(expr, &JitType::Record(expected.to_string()), dst)? {
+            return Ok(());
+        }
         match expr {
             Expr::Call { callee, args, .. } if callee == expected => {
                 let Some(layout) = self.env.records.get(callee).cloned() else {
@@ -335,6 +301,9 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         args: &[CallArg],
         sret: Option<Value>,
     ) -> Result<(Value, ClifScalar), JitError> {
+        if let Some(lowered) = self.lower_intrinsic_call(callee, args, None)? {
+            return Ok(lowered);
+        }
         if let Some(&func_id) = self.env.func_ids.get(callee) {
             let Some(&sig) = self.env.fn_sigs.get(callee) else {
                 return self.err(format!("missing signature for `{callee}`"));

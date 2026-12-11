@@ -141,6 +141,12 @@ pub fn kt_module_needs_dec(items: &[&Item], ctx: &EmitContext) -> bool {
                 expr_stack.push(cond);
                 stmt_stack.extend(body.iter());
             }
+            Stmt::ForRange { start, end, body, .. } => {
+                expr_stack.push(start);
+                expr_stack.push(end);
+                stmt_stack.extend(body.iter());
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Match { scrutinee, arms, .. } => {
                 expr_stack.push(scrutinee);
                 for arm in arms {
@@ -287,6 +293,7 @@ pub fn emit_kt_arith_rt(out: &mut String) {
          \x20   return if (v < 9223372036854775808.0) v.toLong().toULong() else (v - 9223372036854775808.0).toLong().toULong() + 9223372036854775808uL\n\
          }\n\n",
     );
+    out.push_str(super::kotlin_p111::KT_P111_RT);
 }
 
 pub fn emit_kt_decimal_rt(out: &mut String) {

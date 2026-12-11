@@ -1,0 +1,118 @@
+//! Namespace-aware entry reachability and bijective native symbol mangling.
+//!
+//! Namespaced items keep their qualified `a::b::name` inside `SAL-MIR`. For object files and C
+//! drivers, [`mangle_symbol`] maps every qualified name to plain ASCII
+//! `sal_ns_<len><segment>...` (for example `bank::open` -> `sal_ns_4bank4open`) while top-level
+//! names stay byte-for-byte unchanged, so existing C drivers and `--entry` names keep working.
+//! A top-level name that already starts with `sal_ns_` is escaped the same way, which keeps the
+//! mapping bijective ([`demangle_symbol`] inverts it). `--entry` accepts either spelling.
+
+use super::MirError;
+use sal_core::ast::{Item, Module};
+use sal_core::checker::resolve_module;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+/// Prefix of every mangled namespaced (or escaped) native symbol.
+pub const NS_PREFIX: &str = "sal_ns_";
+
+/// Native symbol for a (possibly qualified) SAL function name.
+#[must_use]
+pub fn mangle_symbol(name: &str) -> String {
+    if !name.contains("::") && !name.starts_with(NS_PREFIX) {
+        return name.to_string();
+    }
+    let mut out = NS_PREFIX.to_string();
+    for segment in name.split("::") {
+        let _ = write!(out, "{}{segment}", segment.len());
+    }
+    out
+}
+
+/// Native C symbol of an `extern` (its bare name: `ffi::puts` links as `puts`).
+#[must_use]
+pub fn extern_symbol(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+// @sace-calls mangle_symbol
+/// Inverse of [`mangle_symbol`] for mangled symbols (`None` if `symbol` is not one).
+#[must_use]
+pub fn demangle_symbol(symbol: &str) -> Option<String> {
+    let mut rest = symbol.strip_prefix(NS_PREFIX)?;
+    let mut segments = Vec::new();
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let len: usize = rest.get(..digits)?.parse().ok()?;
+        let segment = rest.get(digits..digits.checked_add(len)?)?;
+        if segment.is_empty() || segment.contains("::") {
+            return None;
+        }
+        segments.push(segment);
+        rest = rest.get(digits + len..)?;
+    }
+    let name = segments.join("::");
+    (!segments.is_empty() && mangle_symbol(&name) == symbol).then_some(name)
+}
+
+// @sace-calls demangle_symbol
+/// Resolve an `--entry` spelling (qualified or mangled) against the known function names.
+pub(super) fn resolve_entry<'k>(entry: &str, known: impl Fn(&str) -> Option<&'k str>) -> Option<&'k str> {
+    known(entry).or_else(|| demangle_symbol(entry).and_then(|name| known(&name)))
+}
+
+/// Return a namespace-resolved copy of `module` keeping only symbols (functions, externs,
+/// units, records, choices, interfaces) transitively reachable from `entries`. Tests are never
+/// entries and are dropped.
+///
+/// # Errors
+/// Returns [`MirError::EntryNotFound`] if an entry names no function.
+// @sace-calls resolve_entry
+pub fn retain_reachable_items(module: &Module, entries: &[&str]) -> Result<Module, MirError> {
+    use sal_core::{SymbolRefKind, extract_refs};
+    let module = resolve_module(module);
+    let mut by_key: BTreeMap<(&str, &str), &Item> = BTreeMap::new();
+    let mut variant_owner: BTreeMap<&str, &str> = BTreeMap::new();
+    for item in &module.items {
+        by_key.insert((item.namespace(), item.name()), item);
+        if let Item::Choice(ch) = item {
+            for v in &ch.variants {
+                variant_owner.insert(v.name.as_str(), ch.name.as_str());
+            }
+        }
+    }
+    let mut work: Vec<(&str, &str)> = Vec::new();
+    for &entry in entries {
+        let known = |name: &str| {
+            let (_, key) = *by_key.keys().find(|&&(ns, n)| ns == "value" && n == name)?;
+            matches!(by_key.get(&("value", key)), Some(Item::Fn(_))).then_some(key)
+        };
+        let Some(key) = resolve_entry(entry, known) else {
+            return Err(MirError::EntryNotFound(entry.to_string()));
+        };
+        work.push(("value", key));
+    }
+    let mut keep: BTreeSet<(&str, &str)> = BTreeSet::new();
+    while let Some(key) = work.pop() {
+        if !keep.insert(key) {
+            continue;
+        }
+        let Some(&item) = by_key.get(&key) else {
+            continue;
+        };
+        for r in extract_refs(item) {
+            let ns = match r.kind {
+                SymbolRefKind::Calls => "value",
+                SymbolRefKind::TypeRef => "type",
+            };
+            if let Some(&(k_ns, k_name)) = by_key.keys().find(|&&(a, b)| a == ns && b == r.name) {
+                work.push((k_ns, k_name));
+            }
+            if let Some(&owner) = variant_owner.get(r.name.as_str()) {
+                work.push(("type", owner));
+            }
+        }
+    }
+    let items = module.items.iter().filter(|item| keep.contains(&(item.namespace(), item.name()))).cloned().collect();
+    Ok(Module { items })
+}

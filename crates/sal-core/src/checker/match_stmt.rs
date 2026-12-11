@@ -1,3 +1,4 @@
+use super::branch_expr::{BranchValues, check_branch_body};
 use super::{FnChecker, LocalBinding, ScopeState};
 use crate::ast::{Expr, MatchArm, Pattern, Span, TypeExpr};
 use crate::numeric::IntWidth;
@@ -285,11 +286,13 @@ fn check_exhaustiveness(
     }
 }
 
+// @sace-calls check_branch_body
 pub fn check_match_stmt(
     checker: &mut FnChecker<'_>,
     scrutinee: &Expr,
     arms: &[MatchArm],
     span: Span,
+    mut values: Option<&mut BranchValues>,
 ) -> bool {
     let scr_ty = match scrutinee {
         Expr::Var(vname, vspan) => {
@@ -303,6 +306,8 @@ pub fn check_match_stmt(
         // @sace-calls check_expr_for_sink
         _ => checker.check_expr_for_sink(scrutinee, None),
     };
+    // Only the (unconditional) scrutinee may mark the whole `match` as diverging.
+    let scrutinee_diverged = std::mem::take(&mut checker.diverged_expr);
     let before = ScopeState {
         locals: checker.locals.clone(),
         moved_ids: checker.moved_ids.clone(),
@@ -340,7 +345,7 @@ pub fn check_match_stmt(
                 }
             }
         }
-        if !checker.check_stmts(&arm.body) {
+        if !check_branch_body(checker, &arm.body, arm.span, values.as_deref_mut()) {
             check_block_local_must_leaks(checker, &before, arm.span);
             non_returning_arms.push(checker.moved_ids.clone());
         }
@@ -355,6 +360,7 @@ pub fn check_match_stmt(
         has_wildcard,
         span,
     );
+    checker.diverged_expr = scrutinee_diverged;
     if exhaustive && !arms.is_empty() && non_returning_arms.is_empty() {
         return true;
     }

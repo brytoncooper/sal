@@ -1,5 +1,7 @@
+use super::arrays::{check_array_index, check_array_set};
+use super::binary::check_binary_operands;
 use super::exprs::expr_contains_try;
-use super::{FnChecker, effects_from};
+use super::{FnChecker, effects_from, table};
 use crate::ast::{CallArg, Expr, FnSig, Param, ParamMode, Span, TypeExpr};
 use crate::builtins::lookup_builtin;
 
@@ -9,6 +11,8 @@ pub fn builtin_fn_sig(name: &str) -> Option<FnSig> {
     let span = Span::default();
     Some(FnSig {
         name: spec.name.to_string(),
+        namespace: Vec::new(),
+        visibility: crate::ast::Visibility::Public,
         params: spec
             .params
             .iter()
@@ -239,6 +243,11 @@ pub(super) fn check_array_builtin_call(
     span: Span,
 ) -> Option<Option<TypeExpr>> {
     // @sace-calls expr_contains_try
+    // @sace-calls check_array_set
+    // @sace-calls check_array_index
+    if callee == "arraySet" {
+        return Some(check_array_set(checker, args, span));
+    }
     if !matches!(callee, "arrayLength" | "arrayGet") {
         return None;
     }
@@ -250,6 +259,9 @@ pub(super) fn check_array_builtin_call(
             None,
         );
         return Some(None);
+    }
+    for arg in args.iter().filter(|arg| arg.mode != ParamMode::Read) {
+        checker.push(arg.span, format!("`{callee}` arguments are `read`, got `{}`", arg.mode), None);
     }
     let Some(arr_ty) = checker.check_expr(&args[0].expr) else {
         return Some(None);
@@ -272,15 +284,52 @@ pub(super) fn check_array_builtin_call(
             None,
         );
     }
-    if let Some(idx_ty) =
-        checker.check_expr_expected(&args[1].expr, Some(&TypeExpr::named("Int")))
-        && !checker.table.types_equal(&idx_ty, &TypeExpr::named("Int"))
-    {
-        checker.push(
-            args[1].span,
-            format!("`arrayGet` index expects `Int`, got `{idx_ty}`"),
-            None,
-        );
-    }
+    check_array_index(checker, "arrayGet", &args[1]);
     Some(Some(*elem))
+}
+
+/// `assert(cond: Bool) -> Unit` and polymorphic `assertEq(lhs: T, rhs: T) -> Unit`.
+/// A failing assertion traps at run time.
+pub(super) fn check_assert_builtin_call(
+    checker: &mut FnChecker<'_>,
+    callee: &str,
+    args: &[CallArg],
+    span: Span,
+) -> Option<Option<TypeExpr>> {
+    let arity = match callee {
+        "assert" => 1,
+        "assertEq" => 2,
+        _ => return None,
+    };
+    if args.len() != arity {
+        checker.push(span, format!("`{callee}` expects {arity} argument(s), got {}", args.len()), None);
+        return Some(None);
+    }
+    for arg in args.iter().filter(|arg| arg.mode != ParamMode::Read) {
+        checker.push(arg.span, format!("`{callee}` arguments are `read`, got `{}`", arg.mode), None);
+    }
+    if let [cond] = args {
+        let bool_ty = TypeExpr::named("Bool");
+        if let Some(ty) = checker.check_expr_expected(&cond.expr, Some(&bool_ty))
+            && !checker.table.types_equal(&ty, &bool_ty)
+        {
+            checker.push(cond.span, format!("`assert` expects a `Bool` condition, got `{ty}`"), None);
+        }
+    } else if let [lhs, rhs] = args {
+        // Operands are typed exactly like `==`: an untyped literal or `None`/`Ok`/`Err`
+        // takes its sibling's type. Comparing secrets leaks them, as with `==`.
+        // @sace-calls check_binary_operands
+        if let Some((l, r)) = check_binary_operands(checker, &lhs.expr, &rhs.expr, None) {
+            if table::contains_secret(checker.table, &l) || table::contains_secret(checker.table, &r) {
+                checker.push(
+                    span,
+                    format!("information-flow violation: `assertEq` cannot compare secret-containing values `{l}` and `{r}`"),
+                    Some("declassify or verify secrets via a constant-time boundary helper".to_string()),
+                );
+            } else if !checker.table.types_equal(&l, &r) {
+                checker.push(span, format!("`assertEq` operands must have the same type, got `{l}` and `{r}`"), None);
+            }
+        }
+    }
+    Some(Some(TypeExpr::unit()))
 }

@@ -195,12 +195,7 @@ fn emit_st_stmt(
                 let _ = writeln!(out, "{pad}{lhs} := {rhs};");
             }
         }
-        Stmt::If {
-            cond,
-            then_body,
-            else_body,
-            ..
-        } => {
+        Stmt::If { cond, then_body, else_body, .. } => {
             let b = TypeExpr::named("Bool");
             let c = st.expr(out, indent, cond, Some(&b))?;
             let _ = writeln!(out, "{pad}IF {c} THEN");
@@ -215,6 +210,9 @@ fn emit_st_stmt(
             }
             let _ = writeln!(out, "{pad}END_IF;");
         }
+        Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` loop not lowered to `while`")),
+        Stmt::Break(_) => { let _ = writeln!(out, "{pad}EXIT;"); }
+        Stmt::Continue(_) => { let _ = writeln!(out, "{pad}CONTINUE;"); }
         Stmt::While { cond, body, .. } => {
             let b = TypeExpr::named("Bool");
             let mut setup = String::new();
@@ -423,6 +421,7 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     let mut trk = StModuleTracker {
         helpers: BTreeSet::new(),
         ctors: BTreeSet::new(),
+        p111: BTreeSet::new(),
     };
     let mut fn_buf = String::new();
     let mut seen_fns = BTreeSet::new();
@@ -436,6 +435,7 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
 
     emit_st_checked_helpers(&mut out, &trk.helpers);
     emit_st_record_ctors(&mut out, &trk.ctors, ctx)?;
+    trk.p111.iter().for_each(|helper| out.push_str(helper));
     out.push_str(&fn_buf);
     Ok(out)
 }

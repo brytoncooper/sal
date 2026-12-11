@@ -94,7 +94,8 @@ fn collect_local_names(body: &[Stmt], occupied: &mut BTreeSet<String>) {
 }
 
 // @sace-calls register_record_ctor
-// @sace-calls capture_operand
+// @sace-calls sequence_wgsl_operands
+// @sace-calls is_pure_wgsl_literal
 pub(super) fn emit_record_ctor(
     callee: &str,
     args: &[CallArg],
@@ -114,7 +115,7 @@ pub(super) fn emit_record_ctor(
     let named = args.iter().any(|arg| arg.name.is_some());
     let mut order = Vec::with_capacity(args.len());
     let mut values = Vec::with_capacity(args.len());
-    let mut reads = Vec::with_capacity(args.len());
+    let mut ops = Vec::with_capacity(args.len());
     for (index, arg) in args.iter().enumerate() {
         let position = match arg.name.as_deref() {
             Some(name) => record
@@ -126,15 +127,18 @@ pub(super) fn emit_record_ctor(
             None => return Err(unsupported(TARGET, format!("mixed record args on {callee}"))),
         };
         order.push(position);
+        let (c0, u0) = (setup.calls, setup.user_calls);
         values.push(emit_wgsl_expr(&arg.expr, Some(&record.fields[position].ty), ctx, st, helpers, setup)?);
-        reads.push((&record.fields[position].ty, setup.statements.len()));
+        ops.push(super::wgsl_edit::WgslOperand {
+            ty: Some(&record.fields[position].ty),
+            pos: setup.statements.len(),
+            had_call: setup.calls > c0,
+            had_user_call: setup.user_calls > u0,
+            is_literal: super::wgsl_edit::is_pure_wgsl_literal(&arg.expr),
+            is_edit: false,
+        });
     }
-    let end = setup.statements.len();
-    for (index, (ty, position)) in reads.into_iter().enumerate().rev() {
-        if position < end {
-            setup.capture_operand(&mut values[index], Some(ty), position, ctx, st)?;
-        }
-    }
+    super::wgsl_edit::sequence_wgsl_operands(setup, &mut values, &ops, ctx, st)?;
     let target = if order.iter().copied().eq(0..args.len()) {
         wgsl_ident(callee)
     } else {
@@ -341,7 +345,8 @@ pub(super) fn emit_wgsl_return(
     helpers: &mut BTreeSet<WgslHelper>,
     setup: &mut WgslSetup,
 ) -> Result<(), EmitError> {
-    let Some(expr) = value else {
+    let unit_fn = ctx.resolve_base(st.ret_ty) == &TypeExpr::named("Unit");
+    let Some(expr) = value.filter(|v| !(unit_fn && matches!(v, Expr::Var(n, _) if n == "Unit"))) else {
         emit_ensures_checks(out, None, pad, ctx, st, helpers, setup)?;
         let _ = writeln!(out, "{pad}return;");
         return Ok(());
@@ -391,5 +396,8 @@ where
         Expr::MethodCall { receiver, method, args, span } => Expr::MethodCall { receiver: Box::new(map_expr(receiver, f)?), method: method.clone(), args: map_args(args, f)?, span: *span },
         Expr::Old { expr, span } => Expr::Old { expr: Box::new(map_expr(expr, f)?), span: *span },
         Expr::Try { expr, span } => Expr::Try { expr: Box::new(map_expr(expr, f)?), span: *span },
+        // Hoisted into `p111_contract` helper calls before emission (fail-closed if not).
+        Expr::If { .. } | Expr::Match { .. } => expr.clone(),
+        Expr::ArrayLit { elements, span } => Expr::ArrayLit { elements: elements.iter().map(|e| map_expr(e, f)).collect::<Result<_, _>>()?, span: *span },
     })
 }
