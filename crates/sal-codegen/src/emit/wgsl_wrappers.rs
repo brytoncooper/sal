@@ -392,7 +392,7 @@ where
         Expr::Unary { op, expr, span } => Expr::Unary { op: *op, expr: Box::new(map_expr(expr, f)?), span: *span },
         Expr::Binary { op, lhs, rhs, span } => Expr::Binary { op: *op, lhs: Box::new(map_expr(lhs, f)?), rhs: Box::new(map_expr(rhs, f)?), span: *span },
         Expr::FieldAccess { base, field, span } => Expr::FieldAccess { base: Box::new(map_expr(base, f)?), field: field.clone(), span: *span },
-        Expr::Call { callee, args, span } => Expr::Call { callee: callee.clone(), args: map_args(args, f)?, span: *span },
+        Expr::Call { callee, args, span, type_args } => Expr::Call { callee: callee.clone(), args: map_args(args, f)?, span: *span, type_args: type_args.clone() },
         Expr::MethodCall { receiver, method, args, span } => Expr::MethodCall { receiver: Box::new(map_expr(receiver, f)?), method: method.clone(), args: map_args(args, f)?, span: *span },
         Expr::Old { expr, span } => Expr::Old { expr: Box::new(map_expr(expr, f)?), span: *span },
         Expr::Try { expr, span } => Expr::Try { expr: Box::new(map_expr(expr, f)?), span: *span },

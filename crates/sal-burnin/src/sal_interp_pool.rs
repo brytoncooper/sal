@@ -5,7 +5,7 @@ const MAX_GENERATION: u32 = 0x7fff_ffff;
 
 struct Slot {
     generation: u32,
-    value: Option<i64>,
+    value: Option<Value>,
 }
 
 pub(super) struct Pool {
@@ -33,7 +33,7 @@ impl Pool {
         self.capacity
     }
 
-    pub(super) fn allocate(&mut self, pool_id: i64, value: i64) -> Eval {
+    pub(super) fn allocate(&mut self, pool_id: i64, value: Value) -> Eval {
         let pool_id = u64::try_from(pool_id).map_err(|_| SalFault::StaleHandle)?;
         if let Some(index) = self.free.pop() {
             let slot = usize::try_from(index).map_err(|_| SalFault::Bounds)?;
@@ -62,7 +62,7 @@ impl Pool {
         })
     }
 
-    pub(super) fn get(&self, pool_id: i64, id: &Value) -> Eval<Option<i64>> {
+    pub(super) fn get(&self, pool_id: i64, id: &Value) -> Eval<Option<&Value>> {
         let Some((index, generation)) = decode(pool_id, id)? else {
             return Ok(None);
         };
@@ -73,10 +73,10 @@ impl Pool {
         if slot.generation != generation {
             return Err(SalFault::StaleHandle);
         }
-        slot.value.map(Some).ok_or(SalFault::StaleHandle)
+        slot.value.as_ref().map(Some).ok_or(SalFault::StaleHandle)
     }
 
-    pub(super) fn update(&mut self, pool_id: i64, id: &Value, value: Option<i64>) -> Eval<bool> {
+    pub(super) fn update(&mut self, pool_id: i64, id: &Value, value: Option<Value>) -> Eval<bool> {
         let Some((index, generation)) = decode(pool_id, id)? else {
             return Ok(false);
         };
@@ -85,8 +85,9 @@ impl Pool {
             .get_mut(usize::try_from(index).map_err(|_| SalFault::StaleHandle)?)
             .filter(|slot| slot.generation == generation && slot.value.is_some())
             .ok_or(SalFault::StaleHandle)?;
+        let freed = value.is_none();
         slot.value = value;
-        if value.is_none() {
+        if freed {
             self.live -= 1;
             slot.generation += 1;
             if generation < MAX_GENERATION {

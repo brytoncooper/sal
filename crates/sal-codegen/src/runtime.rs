@@ -16,7 +16,7 @@ pub use collections::{
 pub use decimal::{
     live_decimal_bytes_allocations, sal_rt_bytes_drop, sal_rt_bytes_get, sal_rt_bytes_len,
     sal_rt_bytes_new, sal_rt_bytes_push, sal_rt_bytes_set, sal_rt_dec_add, sal_rt_dec_cmp,
-    sal_rt_dec_drop, sal_rt_dec_eq, sal_rt_dec_from_f64, sal_rt_dec_from_int,
+    sal_rt_dec_drop, sal_rt_dec_eq, sal_rt_dec_from_f64, sal_rt_dec_hash, sal_rt_dec_from_int,
     sal_rt_dec_from_scaled, sal_rt_dec_from_str, sal_rt_dec_from_u64, sal_rt_dec_keep,
     sal_rt_dec_lt, sal_rt_dec_mantissa, sal_rt_dec_mark, sal_rt_dec_mul, sal_rt_dec_neg,
     sal_rt_dec_release_from, sal_rt_dec_scale, sal_rt_dec_sub, sal_rt_dec_to_f64,
@@ -327,6 +327,7 @@ pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("sal_rt_dec_eq", sal_rt_dec_eq as *const u8),
         ("sal_rt_dec_lt", sal_rt_dec_lt as *const u8),
         ("sal_rt_dec_cmp", sal_rt_dec_cmp as *const u8),
+        ("sal_rt_dec_hash", sal_rt_dec_hash as *const u8),
         ("sal_rt_dec_mantissa", sal_rt_dec_mantissa as *const u8),
         ("sal_rt_dec_scale", sal_rt_dec_scale as *const u8),
         ("sal_rt_dec_to_int", sal_rt_dec_to_int as *const u8),

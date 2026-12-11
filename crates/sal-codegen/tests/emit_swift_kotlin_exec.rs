@@ -252,6 +252,7 @@ fn swift_and_kotlin_fail_closed_on_unsupported_constructs() {
     let wrap = |expr: Expr| Module {
         items: vec![Item::Fn(FnDecl {
             sig: FnSig {
+                type_params: Vec::new(),
                 namespace: Vec::new(),
                 visibility: sal_core::Visibility::Public,
                 name: "f".to_string(),
@@ -275,15 +276,15 @@ fn swift_and_kotlin_fail_closed_on_unsupported_constructs() {
     let alias_arg = CallArg { mode: ParamMode::Edit, name: None, expr: Expr::Var("a".to_string(), span), span };
     let mut rec_alias = parse_module("record A\n  v: Int\nend\nfunction two(edit x: A, edit y: A) returns Int\n  effects none\ndo\n  return x.v + y.v\nend\n").expect("parse");
     rec_alias.items.push(Item::Fn(FnDecl {
-        sig: FnSig { namespace: Vec::new(), visibility: sal_core::Visibility::Public, name: "bad".to_string(), params: Vec::new(), ret: TypeExpr::named("Int"), effects: Default::default(), span },
+        sig: FnSig { type_params: Vec::new(), namespace: Vec::new(), visibility: sal_core::Visibility::Public, name: "bad".to_string(), params: Vec::new(), ret: TypeExpr::named("Int"), effects: Default::default(), span },
         contracts: Vec::new(),
         body: vec![
             Stmt::Let {
                 mutable: true, name: "a".to_string(), ty: Some(TypeExpr::named("A")),
-                value: Expr::Call { callee: "A".to_string(), args: vec![CallArg { mode: ParamMode::Read, name: Some("v".to_string()), expr: Expr::IntLit(1, span), span }], span },
+                value: Expr::Call { callee: "A".to_string(), args: vec![CallArg { mode: ParamMode::Read, name: Some("v".to_string()), expr: Expr::IntLit(1, span), span }], span, type_args: Vec::new() },
                 span,
             },
-            Stmt::Return { value: Some(Expr::Call { callee: "two".to_string(), args: vec![alias_arg.clone(), alias_arg], span }), span },
+            Stmt::Return { value: Some(Expr::Call { callee: "two".to_string(), args: vec![alias_arg.clone(), alias_arg], span, type_args: Vec::new() }), span },
         ],
     }));
     for target in [EmitTarget::Swift, EmitTarget::Kotlin] {

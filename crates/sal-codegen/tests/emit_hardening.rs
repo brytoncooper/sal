@@ -138,13 +138,24 @@ fn unsupported_generics_must_interfaces_payload_choices_and_builtins_fail_closed
         ("List", "record R\n  xs: List<Int>\nend\n"),
         ("Map", "record R\n  m: Map<Int, Int>\nend\n"),
         ("Secret", "record R\n  k: Secret<Int>\nend\n"),
-        ("Option", "record R\n  o: Option<Int>\nend\n"),
     ];
     for (name, src) in generic_cases {
         let m = check_sal(src);
         for (target, tname) in ALL_TARGETS {
             assert_emit_unsupported(&m, target, tname, name);
         }
+    }
+    // Monomorphization lowers `Option<Int>` to a payload choice: the host targets emit it, while
+    // WGSL / Structured Text still reject payload choices.
+    let option_mod = check_sal("record R\n  o: Option<Int>\nend\n");
+    for (target, _) in ALL_TARGETS.into_iter().filter(|(_, t)| !matches!(*t, "wgsl" | "st")) {
+        emit_module(&option_mod, target).unwrap_or_else(|e| panic!("{target:?} must emit `Option<Int>` fields: {e}"));
+    }
+    for (target, tname) in [(EmitTarget::Wgsl, "wgsl"), (EmitTarget::St, "st")] {
+        let Err(EmitError::Unsupported { target: t, .. }) = emit_module(&option_mod, target) else {
+            panic!("{tname} must reject `Option<Int>` payload choices");
+        };
+        assert_eq!(t, tname);
     }
 
     let must_mod = check_sal("must record Ticket\n  id: Int\nend\n");
@@ -195,6 +206,7 @@ fn try_and_old_expressions_fail_closed() {
     let single_int_fn = |name: &str, expr: Expr| Module {
         items: vec![Item::Fn(FnDecl {
             sig: FnSig {
+                type_params: Vec::new(),
                 namespace: Vec::new(),
                 visibility: sal_core::Visibility::Public,
                 name: name.to_string(),
@@ -247,6 +259,7 @@ fn aliased_and_scalar_edit_params_fail_closed() {
         items: vec![
             Item::Fn(FnDecl {
                 sig: FnSig {
+                    type_params: Vec::new(),
                     namespace: Vec::new(),
                     visibility: sal_core::Visibility::Public,
                     name: "swap".to_string(),
@@ -260,6 +273,7 @@ fn aliased_and_scalar_edit_params_fail_closed() {
             }),
             Item::Fn(FnDecl {
                 sig: FnSig {
+                    type_params: Vec::new(),
                     namespace: Vec::new(),
                     visibility: sal_core::Visibility::Public,
                     name: "caller".to_string(),
@@ -282,6 +296,7 @@ fn aliased_and_scalar_edit_params_fail_closed() {
                             callee: "swap".to_string(),
                             args: vec![edit_x(), edit_x()],
                             span,
+                            type_args: Vec::new(),
                         }),
                         span,
                     },

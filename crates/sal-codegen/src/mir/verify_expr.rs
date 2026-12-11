@@ -4,6 +4,7 @@
 
 use super::intrinsics::{count_ok, is_index_type};
 use super::verify::{FnCtx, verify_place, verify_type, verr};
+use super::verify_own::verify_own_expr;
 use super::{MirArg, MirError, MirExpr, MirExprKind, MirField, MirType, ScalarRepr};
 use sal_core::ast::{BinOp, ParamMode, UnaryOp};
 use sal_core::builtins::BUILTIN_SPECS;
@@ -15,6 +16,7 @@ use std::collections::BTreeSet;
 // @sace-calls verify_call
 // @sace-calls verify_fields
 // @sace-calls verify_array
+// @sace-calls verify_own_expr
 pub(super) fn verify_expr(ctx: &FnCtx<'_>, expr: &MirExpr) -> Result<(), MirError> {
     let scope = &ctx.func.name;
     verify_type(ctx.module, &expr.ty, scope)?;
@@ -45,6 +47,7 @@ pub(super) fn verify_expr(ctx: &FnCtx<'_>, expr: &MirExpr) -> Result<(), MirErro
         MirExprKind::Unary { .. } | MirExprKind::Binary { .. } | MirExprKind::Cast(_) => verify_ops(ctx, expr),
         MirExprKind::ArrayLit(_) | MirExprKind::ArrayGet { .. } | MirExprKind::Rotate { .. } => verify_array(ctx, expr),
         MirExprKind::Call { callee, args } => verify_call(ctx, callee, args, &expr.ty),
+        MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) | MirExprKind::View { .. } => verify_own_expr(ctx, expr),
         MirExprKind::Runtime { symbol, args, .. } => {
             let Some(spec) = BUILTIN_SPECS.iter().find(|s| s.rt_symbol == symbol) else {
                 return Err(verr(scope, format!("unknown runtime builtin `{symbol}`")));
@@ -54,8 +57,8 @@ pub(super) fn verify_expr(ctx: &FnCtx<'_>, expr: &MirExpr) -> Result<(), MirErro
             }
             for a in args {
                 verify_expr(ctx, a)?;
-                if !matches!(a.ty.scalar_repr(), Some(ScalarRepr::I8 | ScalarRepr::I16 | ScalarRepr::I32 | ScalarRepr::I64)) {
-                    return Err(verr(scope, format!("builtin `{symbol}` expects integer/handle arg, got {:?}", a.ty)));
+                if a.ty.is_aggregate() {
+                    return Err(verr(scope, format!("builtin `{symbol}` expects a word-sized arg, got {:?}", a.ty)));
                 }
             }
             Ok(())

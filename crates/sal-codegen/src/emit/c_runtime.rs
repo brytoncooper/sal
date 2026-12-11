@@ -14,6 +14,8 @@ pub struct CUses {
     pub fault_flag: bool,
     /// Phase 1.1.1 shift / rotate / index / assert helpers, emitted verbatim.
     pub p111_helpers: BTreeSet<String>,
+    /// `Slice<T>` view typedefs, which the `--header` output needs as well.
+    pub slice_typedefs: BTreeSet<String>,
 }
 
 fn c_needs_stdlib(uses: &CUses) -> bool {
@@ -400,6 +402,10 @@ pub fn emit_c_preamble(out: &mut String, uses: &CUses) {
     }
     for &(is_f32, dst) in &uses.float_to_int {
         emit_c_float_to_int_helper(out, is_f32, dst, uses.fault_flag);
+    }
+    for typedef in &uses.slice_typedefs {
+        out.push_str(typedef);
+        out.push('\n');
     }
     for helper in &uses.p111_helpers {
         out.push_str(helper);

@@ -42,7 +42,7 @@ fn place_path_lists_variable_and_field_segments() {
     assert_eq!(bank.place_path(), Some(vec!["bank"]));
     assert_eq!(balance.place_path(), Some(vec!["bank", "low", "balance"]));
     assert_eq!(Expr::IntLit(1, span).place_path(), None);
-    let call = Expr::Call { callee: "f".to_string(), args: Vec::new(), span };
+    let call = Expr::Call { callee: "f".to_string(), args: Vec::new(), span, type_args: Vec::new() };
     assert_eq!(Expr::FieldAccess { base: Box::new(call), field: "x".to_string(), span }.place_path(), None);
 }
 

@@ -2,8 +2,10 @@
 //! `If` / `While` / `ForRange` with `Break` / `Continue`, and `Match` arms with variant payload
 //! bindings. Expression preambles (`if` / `match` expressions, lazy `&&` / `||`, `assert*`,
 //! `arraySet`) are flushed in evaluation order right before the statement that uses them.
+//! Scope exits (`break` / `continue` / block ends) release owned locals (see `scope`).
 
 use super::lower::{FnLower, not};
+use super::scope::var_uses;
 use super::opt::block_terminates;
 use super::{MirArm, MirBinding, MirChoice, MirError, MirExpr, MirExprKind, MirModule, MirPattern, MirStmt, MirType, ScalarRepr};
 use sal_core::ast::{Expr, MatchArm, Pattern, Stmt};
@@ -29,29 +31,40 @@ pub(super) fn choice_of<'x>(tys: &'x MirModule, ty: &MirType) -> Option<&'x MirC
 }
 
 impl FnLower<'_, '_> {
+    // @sace-calls lower_stmts_into
+    // @sace-calls close_scope
+    /// Lower a nested block in its own scope (its owned locals are dropped at its end).
     pub(super) fn lower_block(&mut self, stmts: &[Stmt]) -> Result<Vec<MirStmt>, MirError> {
         self.scopes.push(BTreeMap::new());
         let mut out = Vec::new();
         let res = self.lower_stmts_into(stmts, &mut out);
-        self.scopes.pop();
+        self.close_scope(&mut out);
         res.map(|()| out)
     }
 
-    /// Move pending expression preamble statements into `out`.
+    /// Move pending owned-temporary declarations, then the expression preamble, into `out`.
     pub(super) fn flush(&mut self, out: &mut Vec<MirStmt>) {
+        out.append(&mut self.hoisted);
         out.append(&mut self.pre);
     }
 
     // @sace-calls lowered_ends
     // @sace-calls lower_stmt
+    /// Lower `stmts` into `out` (pending outer temporary declarations stay with their statement).
     pub(super) fn lower_stmts_into(&mut self, stmts: &[Stmt], out: &mut Vec<MirStmt>) -> Result<(), MirError> {
+        let outer = std::mem::take(&mut self.hoisted);
+        let mut res = Ok(());
         for stmt in stmts {
             if lowered_ends(out) {
                 break;
             }
-            self.lower_stmt(stmt, out)?;
+            res = self.lower_stmt(stmt, out);
+            if res.is_err() {
+                break;
+            }
         }
-        Ok(())
+        self.hoisted = outer;
+        res
     }
 
     // @sace-calls lowered_ends
@@ -59,6 +72,11 @@ impl FnLower<'_, '_> {
     // @sace-calls lower_cond
     // @sace-calls lower_match
     // @sace-calls lower_loop
+    // @sace-calls owned_value
+    // @sace-calls own_local
+    // @sace-calls lower_assign
+    // @sace-calls read_value
+    // @sace-calls drops_above
     fn lower_stmt(&mut self, stmt: &Stmt, out: &mut Vec<MirStmt>) -> Result<(), MirError> {
         match stmt {
             Stmt::Let { name, ty, value, .. } => {
@@ -73,20 +91,15 @@ impl FnLower<'_, '_> {
                     }
                     _ => v.ty.clone(),
                 };
+                let v = self.owned_value(v);
                 self.flush(out);
                 if !lowered_ends(out) {
                     let name = self.bind(name, ty.clone());
+                    self.own_local(&name, &ty);
                     out.push(MirStmt::Let { name, ty, value: v });
                 }
             }
-            Stmt::Assign { target, value, .. } => {
-                let place = self.lower_place(target)?;
-                let value = self.typed(value, &place.ty.clone(), "assignment")?;
-                self.flush(out);
-                if !lowered_ends(out) {
-                    out.push(MirStmt::Assign { place, value });
-                }
-            }
+            Stmt::Assign { target, value, .. } => self.lower_assign(target, value, out)?,
             Stmt::If { cond, then_body, else_body, .. } => {
                 let cond = self.lower_cond(cond)?;
                 self.flush(out);
@@ -98,14 +111,19 @@ impl FnLower<'_, '_> {
                 out.push(MirStmt::If { cond, then_body, else_body });
             }
             Stmt::While { .. } | Stmt::ForRange { .. } => self.lower_loop(stmt, out)?,
-            Stmt::Break(_) => out.push(MirStmt::Break),
-            Stmt::Continue(_) => out.push(MirStmt::Continue),
+            Stmt::Break(_) | Stmt::Continue(_) => {
+                if let Some(&base) = self.loop_depths.last() {
+                    out.extend(self.drops_above(base));
+                }
+                out.push(if matches!(stmt, Stmt::Break(_)) { MirStmt::Break } else { MirStmt::Continue });
+            }
             Stmt::Match { scrutinee, arms, .. } => self.lower_match(scrutinee, arms, out)?,
             Stmt::Return { value, .. } => self.lower_return(value.as_ref(), out)?,
             Stmt::Expr { expr, .. } => {
                 let e = self.lower_expr(expr, None)?;
+                let e = self.read_value(e);
                 self.flush(out);
-                if !lowered_ends(out) && !matches!(e.kind, MirExprKind::Zero) {
+                if !lowered_ends(out) && !matches!(e.kind, MirExprKind::Zero | MirExprKind::Local(_)) {
                     out.push(MirStmt::Expr(e));
                 }
             }
@@ -113,33 +131,23 @@ impl FnLower<'_, '_> {
         Ok(())
     }
 
-    // @sace-calls lower_cond
     // @sace-calls spill_at
     // @sace-calls flush
-    // @sace-calls not
-    // @sace-calls lower_block
     // @sace-calls lower_stmts_into
+    // @sace-calls lower_while
+    // @sace-calls discard_scope
+    // @sace-calls close_scope
     /// `While` (a condition preamble is re-run every iteration inside the body) and `ForRange`
     /// (bounds typed like the checker: an untyped literal bound takes its sibling's type). A
     /// condition or bound that always diverges runs once and the dead loop is dropped.
     fn lower_loop(&mut self, stmt: &Stmt, out: &mut Vec<MirStmt>) -> Result<(), MirError> {
         if let Stmt::While { cond, body, .. } = stmt {
-            let cond = self.lower_cond(cond)?;
-            if lowered_ends(&self.pre) {
-                self.flush(out);
-                return Ok(());
-            }
-            let cond_pre = std::mem::take(&mut self.pre);
-            let body = self.lower_block(body)?;
-            if cond_pre.is_empty() {
-                out.push(MirStmt::While { cond, body });
-            } else {
-                let mut full = cond_pre;
-                full.push(MirStmt::If { cond: not(cond), then_body: vec![MirStmt::Break], else_body: Vec::new() });
-                full.extend(body);
-                out.push(MirStmt::While { cond: MirExpr::new(MirType::Bool, MirExprKind::Bool(true)), body: full });
-            }
-            return Ok(());
+            self.loop_depths.push(self.scopes.len());
+            self.scopes.push(BTreeMap::new());
+            let res = self.lower_while(cond, body, out);
+            self.discard_scope();
+            self.loop_depths.pop();
+            return res;
         }
         let Stmt::ForRange { var, start, end, body, .. } = stmt else {
             return self.err("expected a loop statement");
@@ -164,13 +172,85 @@ impl FnLower<'_, '_> {
             return self.err(format!("`for` range bounds must share one integer type, got {ty:?} and {:?}", end.ty));
         }
         self.flush(out);
+        self.loop_depths.push(self.scopes.len());
         self.scopes.push(BTreeMap::new());
         let var = self.bind(var, ty.clone());
         let mut lowered = Vec::new();
         let res = self.lower_stmts_into(body, &mut lowered);
-        self.scopes.pop();
+        self.close_scope(&mut lowered);
+        self.loop_depths.pop();
         res?;
         out.push(MirStmt::ForRange { var, ty, start, end, body: lowered });
+        Ok(())
+    }
+
+    // @sace-calls lower_cond
+    // @sace-calls lowered_ends
+    // @sace-calls flush
+    // @sace-calls lower_block
+    // @sace-calls drops_above
+    // @sace-calls not
+    /// `while cond body` inside its own (already pushed) condition scope: owned condition
+    /// temporaries are dropped before the exit `break` and at the end of every iteration.
+    fn lower_while(&mut self, cond: &Expr, body: &[Stmt], out: &mut Vec<MirStmt>) -> Result<(), MirError> {
+        let cond = self.lower_cond(cond)?;
+        if lowered_ends(&self.pre) {
+            self.flush(out);
+            return Ok(());
+        }
+        let mut cond_pre = std::mem::take(&mut self.hoisted);
+        cond_pre.append(&mut self.pre);
+        let mut body = self.lower_block(body)?;
+        if cond_pre.is_empty() {
+            out.push(MirStmt::While { cond, body });
+            return Ok(());
+        }
+        let cond_drops = self.drops_above(self.scopes.len().saturating_sub(1));
+        let mut exit = cond_drops.clone();
+        exit.push(MirStmt::Break);
+        let mut full = cond_pre;
+        full.push(MirStmt::If { cond: not(cond), then_body: exit, else_body: Vec::new() });
+        let ends = lowered_ends(&body);
+        full.append(&mut body);
+        if !ends {
+            full.extend(cond_drops);
+        }
+        out.push(MirStmt::While { cond: MirExpr::new(MirType::Bool, MirExprKind::Bool(true)), body: full });
+        Ok(())
+    }
+
+    // @sace-calls lower_place
+    // @sace-calls var_uses
+    // @sace-calls typed
+    // @sace-calls owned_value
+    // @sace-calls flush
+    // @sace-calls lowered_ends
+    /// `target = value`. Overwriting an owning place computes the new value first, then drops
+    /// the old one; the target's single read inside `value` is its last use (a move).
+    fn lower_assign(&mut self, target: &Expr, value: &Expr, out: &mut Vec<MirStmt>) -> Result<(), MirError> {
+        let place = self.lower_place(target)?;
+        if let Expr::Var(name, _) = target
+            && var_uses(value, name) == 1
+        {
+            self.move_candidate = Some(place.local.clone());
+        }
+        let res = self.typed(value, &place.ty.clone(), "assignment");
+        let value = res.map(|v| self.owned_value(v));
+        self.move_candidate = None;
+        let value = value?;
+        self.flush(out);
+        if lowered_ends(out) {
+            return Ok(());
+        }
+        if !self.owning(&place.ty) {
+            out.push(MirStmt::Assign { place, value });
+            return Ok(());
+        }
+        let staged = self.fresh("$new");
+        let ty = place.ty.clone();
+        out.push(MirStmt::Let { name: staged.clone(), ty: ty.clone(), value });
+        out.push(MirStmt::Drop(place.clone()));
+        out.push(MirStmt::Assign { place, value: MirExpr::new(ty, MirExprKind::Local(staged)) });
         Ok(())
     }
 
@@ -191,8 +271,10 @@ impl FnLower<'_, '_> {
     // @sace-calls choice_of
     // @sace-calls flush
     // @sace-calls lower_arm
+    // @sace-calls read_value
     fn lower_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], out: &mut Vec<MirStmt>) -> Result<(), MirError> {
         let scrutinee = self.lower_expr(scrutinee, None)?;
+        let scrutinee = self.read_value(scrutinee);
         self.flush(out);
         if lowered_ends(out) {
             return Ok(());

@@ -92,14 +92,6 @@ pub fn emit_swift_builtin_call(
         ("decimalScale", [v]) => {
             format!("salDecScale(({}))", emit_swift_expr(&v.expr, Some(&dec), ctx, locals)?)
         }
-        ("stringLength", [s]) => {
-            format!("Int64(({}).utf8.count)", emit_swift_expr(&s.expr, None, ctx, locals)?)
-        }
-        ("stringEquals", [a, b]) => format!(
-            "(({}) == ({}))",
-            emit_swift_expr(&a.expr, None, ctx, locals)?,
-            emit_swift_expr(&b.expr, None, ctx, locals)?
-        ),
         ("stringConcat", [a, b]) => format!(
             "(({}) + ({}))",
             emit_swift_expr(&a.expr, None, ctx, locals)?,

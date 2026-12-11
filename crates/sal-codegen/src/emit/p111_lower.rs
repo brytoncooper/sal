@@ -223,7 +223,8 @@ impl EmitContext {
         match (callee, args) {
             ("arraySet" | "assert" | "assertEq", _) => Some(TypeExpr::unit()),
             ("rotateLeft" | "rotateRight", [value, _]) => self.infer_expr_type(&value.expr, locals),
-            _ => None,
+            // @sace-calls infer_view_call
+            _ => self.infer_view_call(callee, args, locals),
         }
     }
 
@@ -257,15 +258,17 @@ impl EmitContext {
     }
 }
 
-/// Resolves namespaces, strips `test` items, mangles qualified names, hoists branchy
+/// Resolves namespaces and monomorphizes generics / `Option` / `Result` / `try` / structural
+/// `Eq` / `Ord` / `Hash` ([`crate::mono`]), strips `test` items, mangles qualified names, hoists branchy
 /// contract clauses and lowers branch expressions and `for` ranges, yielding a module
 /// every emitter can consume.
 // @sace-calls mangle_item
 // @sace-calls lower_fn
 // @sace-calls hoist_contract_branches
 // @sace-calls function_names
-pub(crate) fn prepare_module_for_emit(module: &Module) -> Module {
-    let resolved = sal_core::checker::resolve_module(module);
+// @sace-calls monomorphize_module
+pub(crate) fn prepare_module_for_emit(module: &Module) -> Result<Module, crate::MonoError> {
+    let resolved = crate::mono::monomorphize_module(module)?;
     let mut items: Vec<Item> = resolved
         .items
         .into_iter()
@@ -289,7 +292,7 @@ pub(crate) fn prepare_module_for_emit(module: &Module) -> Module {
         lowered.extend(helpers.iter().map(|helper| Item::Fn(lower_fn(helper, &ctx))));
         lowered.push(Item::Fn(lower_fn(&function, &ctx)));
     }
-    Module { items: lowered }
+    Ok(Module { items: lowered })
 }
 
 #[cfg(test)]

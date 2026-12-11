@@ -1,6 +1,16 @@
 mod builtins;
 mod calls;
 mod const_eval;
+mod ctors;
+mod decls;
+mod generic_calls;
+mod handles;
+mod containers;
+mod generics;
+mod slices;
+mod traits;
+mod typeprops;
+mod wellformed;
 mod exprs;
 mod match_stmt;
 mod stmts;
@@ -15,6 +25,7 @@ mod resolve;
 pub mod targets;
 
 pub use builtins::builtin_fn_sig;
+pub use generic_calls::{POLY_BUILTINS, poly_builtin_sig};
 pub use resolve::{NameIndex, resolve_module};
 pub use table::SymbolTable;
 
@@ -79,81 +90,22 @@ pub fn check_symbol_against(item: &Item, table: &SymbolTable) -> Result<(), Chec
                 ));
             }
         }
-        Item::Record(r) => {
-            let mut seen = BTreeSet::new();
-            for f in &r.fields {
-                if !seen.insert(&f.name) {
-                    diags.push(diag(
-                        &r.name,
-                        f.span,
-                        format!("duplicate field `{}` in record `{}`", f.name, r.name),
-                        None,
-                    ));
-                }
-                if !table.is_valid_type(&f.ty) {
-                    diags.push(table::unknown_type_diag(
-                        &r.name,
-                        f.span,
-                        format!("unknown type `{}` on field `{}`", f.ty, f.name),
-                        &f.ty,
-                    ));
-                } else if !r.is_must && table.is_must_type(&f.ty) {
-                    diags.push(diag(
-                        &r.name,
-                        f.span,
-                        format!(
-                            "non-linear record `{}` cannot contain linear `must` field `{}: {}`",
-                            r.name, f.name, f.ty
-                        ),
-                        Some(format!("declare `{}` as `must record {}`", r.name, r.name)),
-                    ));
-                }
-            }
-        }
-        Item::Choice(c) => {
-            let mut seen = BTreeSet::new();
-            for v in &c.variants {
-                if !seen.insert(&v.name) {
-                    diags.push(diag(
-                        &c.name,
-                        v.span,
-                        format!("duplicate variant `{}` in choice `{}`", v.name, c.name),
-                        None,
-                    ));
-                }
-                let mut seen_fields = BTreeSet::new();
-                for f in &v.fields {
-                    if !seen_fields.insert(&f.name) {
-                        diags.push(diag(
-                            &c.name,
-                            f.span,
-                            format!(
-                                "duplicate field `{}` in variant `{}` of choice `{}`",
-                                f.name, v.name, c.name
-                            ),
-                            None,
-                        ));
-                    }
-                    if !table.is_valid_type(&f.ty) {
-                        diags.push(table::unknown_type_diag(
-                            &c.name,
-                            f.span,
-                            format!("unknown type `{}` on variant field `{}`", f.ty, f.name),
-                            &f.ty,
-                        ));
-                    }
-                }
-            }
-        }
+        // @sace-calls check_record_decl
+        Item::Record(r) => decls::check_record_decl(r, table, &mut diags),
+        // @sace-calls check_choice_decl
+        Item::Choice(c) => decls::check_choice_decl(c, table, &mut diags),
         Item::Interface(i) => {
             for m in &i.methods {
+                reject_generic_sig(&i.name, m, "interface methods", &mut diags);
                 check_sig(&i.name, m, table, &mut diags);
             }
         }
         Item::Fn(f) => {
             check_fn(f, table, &mut diags);
         }
+        // @sace-calls reject_generic_sig
         Item::ExternFn(sig) => {
+            reject_generic_sig(&sig.name, sig, "`extern` functions", &mut diags);
             check_sig(&sig.name, sig, table, &mut diags);
         }
         // A test is checked as a parameterless function returning `Unit`.
@@ -168,7 +120,27 @@ pub fn check_symbol_against(item: &Item, table: &SymbolTable) -> Result<(), Chec
     }
 }
 
+/// Foreign and interface signatures have no per-instantiation body: no type parameters.
+fn reject_generic_sig(owner: &str, sig: &FnSig, what: &str, diags: &mut Vec<Diagnostic>) {
+    if !sig.type_params.is_empty() {
+        diags.push(diag(
+            owner,
+            sig.span,
+            format!("{what} cannot be generic (type parameters `{}`)", sig.type_params.join(", ")),
+            Some("use concrete types in the signature".to_string()),
+        ));
+    }
+}
+
 fn check_sig(owner: &str, sig: &FnSig, table: &SymbolTable, diags: &mut Vec<Diagnostic>) {
+    let scoped;
+    let table = if sig.type_params.is_empty() {
+        table
+    } else {
+        // @sace-calls scoped_for_sig
+        scoped = table.scoped_for_sig(sig);
+        &scoped
+    };
     let mut seen = BTreeSet::new();
     for p in &sig.params {
         if !seen.insert(&p.name) {
@@ -196,6 +168,12 @@ fn check_sig(owner: &str, sig: &FnSig, table: &SymbolTable, diags: &mut Vec<Diag
             &sig.ret,
         ));
     }
+    // @sace-calls sig_violations
+    if sig.params.iter().all(|p| table.is_valid_type(&p.ty)) && table.is_valid_type(&sig.ret) {
+        for (what, why) in table.sig_violations(sig) {
+            diags.push(diag(owner, sig.span, format!("`{}` {what}: {why}", sig.name), None));
+        }
+    }
     for eff in &sig.effects.effects {
         if !EffectSet::is_valid_effect(eff) {
             diags.push(diag(
@@ -215,6 +193,8 @@ pub(super) struct LocalBinding {
     pub(super) mutable: bool,
     pub(super) is_must: bool,
     pub(super) span: Span,
+    /// Block nesting depth the binding lives in (parameters are 0); deeper bindings die first.
+    pub(super) scope: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -238,6 +218,12 @@ pub(super) struct FnChecker<'a> {
     pub(super) loop_stack: Vec<loops::LoopFrame>,
     /// Set when the last checked expression diverged on every path (type `Never`).
     pub(super) diverged_expr: bool,
+    /// Live local `Slice` / `StrSlice` views by binding id, with the storage they borrow.
+    pub(super) slice_borrows: BTreeMap<u64, slices::SliceBorrow>,
+    /// Bindings sharing one heap handle (`let ys = xs` over a `List`), by binding id.
+    pub(super) handle_aliases: BTreeMap<u64, BTreeSet<u64>>,
+    /// Storage borrowed by slice temporaries in the arguments of the calls being checked.
+    pub(super) temp_borrows: Vec<(String, u64)>,
 }
 
 impl<'a> FnChecker<'a> {
@@ -246,8 +232,17 @@ impl<'a> FnChecker<'a> {
     }
 }
 
+// @sace-calls scoped_for_sig
 fn check_fn(f: &FnDecl, table: &SymbolTable, diags: &mut Vec<Diagnostic>) {
     check_sig(&f.sig.name, &f.sig, table, diags);
+    // Opaque type parameters are in scope (and possibly linear) throughout a generic body.
+    let scoped;
+    let table = if f.sig.type_params.is_empty() {
+        table
+    } else {
+        scoped = table.scoped_for_sig(&f.sig);
+        &scoped
+    };
     let mut locals = BTreeMap::new();
     let mut next_binding_id = 0_u64;
     for p in &f.sig.params {
@@ -259,6 +254,7 @@ fn check_fn(f: &FnDecl, table: &SymbolTable, diags: &mut Vec<Diagnostic>) {
                 mutable: matches!(p.mode, ParamMode::Edit | ParamMode::Take),
                 is_must: table.is_must_type(&p.ty) && p.mode == ParamMode::Take,
                 span: p.span,
+                scope: 0,
             },
         );
         next_binding_id += 1;
@@ -277,7 +273,12 @@ fn check_fn(f: &FnDecl, table: &SymbolTable, diags: &mut Vec<Diagnostic>) {
         depth: 0,
         loop_stack: Vec::new(),
         diverged_expr: false,
+        slice_borrows: BTreeMap::new(),
+        handle_aliases: BTreeMap::new(),
+        temp_borrows: Vec::new(),
     };
+    // @sace-calls link_handle_params
+    checker.link_handle_params();
 
     // Check contracts (`requires` / `ensures`) on an immutable snapshot of locals
     checker.in_contract = true;
@@ -310,6 +311,7 @@ fn check_fn(f: &FnDecl, table: &SymbolTable, diags: &mut Vec<Diagnostic>) {
                         mutable: false,
                         is_must: false,
                         span: *span,
+                        scope: 0,
                     },
                 );
                 if let Some(ty) = checker.check_expr(expr)

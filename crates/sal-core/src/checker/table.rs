@@ -6,7 +6,10 @@ use crate::ast::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn unknown_type_diag(symbol: &str, span: Span, label: String, ty: &TypeExpr) -> Diagnostic {
-    let hint = SymbolTable::legacy_type_hint(ty);
+    let hint = SymbolTable::legacy_type_hint(ty).or_else(|| {
+        ty.has_type_param()
+            .then(|| "lowercase names are type parameters: declare them, e.g. `function f<a>(...)` or `record Box<a>`".to_string())
+    });
     let message = match &hint {
         Some(h) => format!("{label} ({h})"),
         None => label,
@@ -37,41 +40,9 @@ pub fn is_primitive_numeric_type(ty: &TypeExpr) -> bool {
     )
 }
 
+/// `Secret<T>` taint reachable from `ty` (generic instantiations substituted).
 pub fn contains_secret(table: &SymbolTable, ty: &TypeExpr) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![ty];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            TypeExpr::Named(n) => {
-                if !visited.insert(n.as_str()) {
-                    continue;
-                }
-                if let Some(u) = table.units.get(n) {
-                    stack.push(&u.base);
-                } else if let Some(r) = table.records.get(n) {
-                    for f in &r.fields {
-                        stack.push(&f.ty);
-                    }
-                } else if let Some(c) = table.choices.get(n) {
-                    for v in &c.variants {
-                        for f in &v.fields {
-                            stack.push(&f.ty);
-                        }
-                    }
-                }
-            }
-            TypeExpr::Generic { name, args } => {
-                if name == "Secret" {
-                    return true;
-                }
-                for a in args {
-                    stack.push(a);
-                }
-            }
-            TypeExpr::Array { elem, .. } => stack.push(elem),
-        }
-    }
-    false
+    table.contains_secret(ty)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -84,6 +55,10 @@ pub struct SymbolTable {
     pub variants_to_choice: BTreeMap<String, String>,
     /// Namespace and visibility of every declaration, by qualified name.
     pub index: NameIndex,
+    /// Opaque type parameters in scope while checking one generic declaration.
+    pub scope_params: Vec<String>,
+    /// In-scope type parameters that may be instantiated with a linear `must` type.
+    pub linear_params: BTreeSet<String>,
 }
 
 impl SymbolTable {
@@ -218,88 +193,11 @@ impl SymbolTable {
         }
     }
 
+    /// Known type whose lowercase names are type parameters in scope and whose generic
+    /// constructors have the declared arity.
+    // @sace-calls is_valid_type_in
     pub fn is_valid_type(&self, ty: &TypeExpr) -> bool {
-        match ty {
-            TypeExpr::Named(n) => {
-                matches!(
-                    n.as_str(),
-                    "Int"
-                        | "Int8"
-                        | "Int16"
-                        | "Int32"
-                        | "Int64"
-                        | "UInt8"
-                        | "UInt16"
-                        | "UInt32"
-                        | "UInt64"
-                        | "Float"
-                        | "Float32"
-                        | "Float64"
-                        | "Decimal"
-                        | "Bool"
-                        | "Unit"
-                        | "String"
-                        | "Bytes"
-                ) || self.units.contains_key(n)
-                    || self.records.contains_key(n)
-                    || self.choices.contains_key(n)
-                    || self.interfaces.contains_key(n)
-            }
-            TypeExpr::Generic { name, args } => {
-                matches!(
-                    name.as_str(),
-                    "Secret"
-                        | "Option"
-                        | "Result"
-                        | "Pool"
-                        | "Id"
-                        | "List"
-                        | "Map"
-                        | "Array"
-                        | "Set"
-                        | "Queue"
-                        | "Bytes"
-                ) && args.iter().all(|a| self.is_valid_type(a))
-            }
-            TypeExpr::Array { elem, size } => *size != 0 && self.is_valid_type(elem),
-        }
-    }
-
-    pub fn is_must_type(&self, ty: &TypeExpr) -> bool {
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![ty];
-        while let Some(cur) = stack.pop() {
-            match cur {
-                TypeExpr::Named(n) => {
-                    if !visited.insert(n.as_str()) {
-                        continue;
-                    }
-                    if let Some(r) = self.records.get(n) {
-                        if r.is_must {
-                            return true;
-                        }
-                        for f in &r.fields {
-                            stack.push(&f.ty);
-                        }
-                    } else if let Some(c) = self.choices.get(n) {
-                        for v in &c.variants {
-                            for f in &v.fields {
-                                stack.push(&f.ty);
-                            }
-                        }
-                    } else if let Some(u) = self.units.get(n) {
-                        stack.push(&u.base);
-                    }
-                }
-                TypeExpr::Generic { args, .. } => {
-                    for a in args {
-                        stack.push(a);
-                    }
-                }
-                TypeExpr::Array { elem, .. } => stack.push(elem),
-            }
-        }
-        false
+        self.is_valid_type_in(ty, &self.scope_params)
     }
 
     pub fn is_numeric_type(&self, ty: &TypeExpr) -> bool {

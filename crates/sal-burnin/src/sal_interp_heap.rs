@@ -1,17 +1,31 @@
 #[path = "sal_interp_pool.rs"]
 mod pool;
 
+#[path = "sal_interp_ordered.rs"]
+mod ordered;
+
 use super::{Eval, SalFault, Value, runtime};
 use pool::Pool;
-use std::{collections::BTreeMap, rc::Rc};
+use sal_core::TypeExpr;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+
+/// One family of copy-on-write handle tables (`lists`, `maps`, ...).
+type Table<T> = fn(&mut Heap) -> &mut BTreeMap<i64, Rc<T>>;
 
 #[derive(Default)]
 pub(super) struct Heap {
     next: i64,
     bytes: BTreeMap<i64, Vec<u8>>,
-    lists: BTreeMap<i64, Rc<Vec<i64>>>,
-    maps: BTreeMap<i64, Rc<BTreeMap<i64, i64>>>,
+    lists: BTreeMap<i64, Rc<Vec<Value>>>,
+    /// Insertion-ordered entries: overwriting keeps a key's first position.
+    maps: BTreeMap<i64, Rc<Vec<(Value, Value)>>>,
+    sets: BTreeMap<i64, Rc<Vec<Value>>>,
+    queues: BTreeMap<i64, Rc<VecDeque<Value>>>,
     pools: BTreeMap<i64, Pool>,
+    /// Type arguments of typed containers (`List<Int32>` -> `[Int32]`). Legacy `Int`-handle
+    /// containers have none and keep storing plain `Int` words.
+    types: BTreeMap<i64, Vec<TypeExpr>>,
 }
 
 impl Heap {
@@ -31,10 +45,69 @@ impl Heap {
         self.bytes.get(&handle).cloned().unwrap_or_default()
     }
 
+    /// Type arguments recorded for a typed container handle.
+    pub(super) fn container_types(&self, handle: i64) -> Option<&[TypeExpr]> {
+        self.types.get(&handle).map(Vec::as_slice)
+    }
+
+    /// Mark `handle` as a typed container over `args`.
+    pub(super) fn set_container_types(&mut self, handle: i64, args: Vec<TypeExpr>) {
+        self.types.insert(handle, args);
+    }
+
+    /// Elements of a typed `List` handle (for `asSlice`).
+    pub(super) fn list_items(&self, handle: i64) -> Eval<Vec<Value>> {
+        self.lists.get(&handle).map(|items| items.to_vec()).ok_or(SalFault::StaleHandle)
+    }
+
+    /// The stored form of an element or key: typed containers keep the value itself, legacy
+    /// containers its `Int` word (pool ids pack to their ABI integer).
+    fn store(&self, handle: i64, value: &Value) -> Eval {
+        if self.types.contains_key(&handle) {
+            Ok(value.clone())
+        } else {
+            int_argument(value).map(Value::Int)
+        }
+    }
+
+    // @sace-calls handle
+    /// `New` / `Clone` / `Drop` / `RefCount` of one copy-on-write container family; a clone
+    /// is an O(1) alias that keeps the element types.
+    fn lifecycle<T: Default>(&mut self, table: Table<T>, op: &str, args: &[Value]) -> Option<Value> {
+        Some(match (op, args) {
+            ("New", []) => {
+                let handle = self.handle();
+                table(self).insert(handle, Rc::default());
+                Value::Int(handle)
+            }
+            ("Clone", [Value::Int(handle)]) => {
+                let Some(data) = table(self).get(handle).cloned() else {
+                    return Some(Value::Int(0));
+                };
+                let alias = self.handle();
+                table(self).insert(alias, data);
+                if let Some(types) = self.types.get(handle).cloned() {
+                    self.types.insert(alias, types);
+                }
+                Value::Int(alias)
+            }
+            ("Drop", [Value::Int(handle)]) => {
+                self.types.remove(handle);
+                Value::Bool(table(self).remove(handle).is_some())
+            }
+            ("RefCount", [Value::Int(handle)]) => {
+                length(table(self).get(handle).map_or(0, Rc::strong_count))
+            }
+            _ => return None,
+        })
+    }
+
     pub(super) fn heap_call(&mut self, name: &str, args: &[Value]) -> Eval {
         // @sace-calls bytes_call
         // @sace-calls list_call
         // @sace-calls map_call
+        // @sace-calls set_call
+        // @sace-calls queue_call
         // @sace-calls pool_call
         match name {
             name if name.starts_with("string") => string_call(name, args),
@@ -43,6 +116,8 @@ impl Heap {
             }
             name if name.starts_with("list") => self.list_call(name, args),
             name if name.starts_with("map") => self.map_call(name, args),
+            name if name.starts_with("set") => self.set_call(name, args),
+            name if name.starts_with("queue") => self.queue_call(name, args),
             name if name.starts_with("pool") || name.starts_with("sal_rt_pool_") => {
                 self.pool_call(name, args)
             }
@@ -93,36 +168,23 @@ impl Heap {
         Ok(value)
     }
 
+    // @sace-calls lifecycle
+    // @sace-calls store
     fn list_call(&mut self, name: &str, args: &[Value]) -> Eval {
-        // @sace-calls handle
-        let value = match (name, args) {
-            ("listNew", []) => {
-                let handle = self.handle();
-                self.lists.insert(handle, Rc::default());
-                Value::Int(handle)
-            }
-            ("listClone", [Value::Int(handle)]) => {
-                let Some(data) = self.lists.get(handle).cloned() else {
-                    return Ok(Value::Int(0));
-                };
-                let handle = self.handle();
-                self.lists.insert(handle, data);
-                Value::Int(handle)
-            }
-            ("listDrop", [Value::Int(handle)]) => Value::Bool(self.lists.remove(handle).is_some()),
-            ("listLength", [Value::Int(handle)]) => {
+        let op = name.strip_prefix("list").unwrap_or_default();
+        if let Some(value) = self.lifecycle(|heap| &mut heap.lists, op, args) {
+            return Ok(value);
+        }
+        let value = match (op, args) {
+            ("Length", [Value::Int(handle)]) => {
                 length(self.lists.get(handle).map_or(0, |list| list.len()))
             }
-            ("listRefCount", [Value::Int(handle)]) => {
-                length(self.lists.get(handle).map_or(0, Rc::strong_count))
-            }
-            ("listGet", [Value::Int(handle), Value::Int(index)]) => {
+            ("Get", [Value::Int(handle), Value::Int(index)]) => {
                 let list = self.lists.get(handle).ok_or(SalFault::StaleHandle)?;
-                let item = list.get(as_index(*index)).ok_or(SalFault::Bounds)?;
-                Value::Int(*item)
+                list.get(as_index(*index)).ok_or(SalFault::Bounds)?.clone()
             }
-            ("listPush", [Value::Int(handle), value]) => {
-                let input = int_argument(value)?;
+            ("Push", [Value::Int(handle), value]) => {
+                let input = self.store(*handle, value)?;
                 let Some(list) = self.lists.get_mut(handle) else {
                     return Ok(Value::Int(0));
                 };
@@ -130,16 +192,16 @@ impl Heap {
                 list.push(input);
                 length(list.len())
             }
-            ("listPop", [Value::Int(handle)]) => {
+            ("Pop", [Value::Int(handle)]) => {
                 let value = self
                     .lists
                     .get_mut(handle)
                     .filter(|list| !list.is_empty())
                     .and_then(|list| Rc::make_mut(list).pop());
-                Value::Int(value.unwrap_or(0))
+                value.unwrap_or(Value::Int(0))
             }
-            ("listSet", [Value::Int(handle), Value::Int(index), value]) => {
-                let input = int_argument(value)?;
+            ("Set", [Value::Int(handle), Value::Int(index), value]) => {
+                let input = self.store(*handle, value)?;
                 let index = as_index(*index);
                 let Some(list) = self.lists.get_mut(handle).filter(|list| index < list.len())
                 else {
@@ -153,67 +215,9 @@ impl Heap {
         Ok(value)
     }
 
-    fn map_call(&mut self, name: &str, args: &[Value]) -> Eval {
-        // @sace-calls handle
-        let value = match (name, args) {
-            ("mapNew", []) => {
-                let handle = self.handle();
-                self.maps.insert(handle, Rc::default());
-                Value::Int(handle)
-            }
-            ("mapClone", [Value::Int(handle)]) => {
-                let Some(data) = self.maps.get(handle).cloned() else {
-                    return Ok(Value::Int(0));
-                };
-                let handle = self.handle();
-                self.maps.insert(handle, data);
-                Value::Int(handle)
-            }
-            ("mapDrop", [Value::Int(handle)]) => Value::Bool(self.maps.remove(handle).is_some()),
-            ("mapLength", [Value::Int(handle)]) => {
-                length(self.maps.get(handle).map_or(0, |map| map.len()))
-            }
-            ("mapRefCount", [Value::Int(handle)]) => {
-                length(self.maps.get(handle).map_or(0, Rc::strong_count))
-            }
-            ("mapGet", [Value::Int(handle), key]) => {
-                let key = int_argument(key)?;
-                let map = self.maps.get(handle).ok_or(SalFault::StaleHandle)?;
-                let item = map.get(&key).ok_or(SalFault::Bounds)?;
-                Value::Int(*item)
-            }
-            ("mapHas", [Value::Int(handle), key]) => {
-                let key = int_argument(key)?;
-                Value::Bool(
-                    self.maps
-                        .get(handle)
-                        .is_some_and(|map| map.contains_key(&key)),
-                )
-            }
-            ("mapSet" | "mapInsert", [Value::Int(handle), key, value]) => {
-                let (key, value) = (int_argument(key)?, int_argument(value)?);
-                let Some(map) = self.maps.get_mut(handle) else {
-                    return Ok(Value::Int(0));
-                };
-                Rc::make_mut(map).insert(key, value);
-                Value::Int(1)
-            }
-            ("mapRemove", [Value::Int(handle), key]) => {
-                let key = int_argument(key)?;
-                let removed = self
-                    .maps
-                    .get_mut(handle)
-                    .filter(|map| map.contains_key(&key))
-                    .and_then(|map| Rc::make_mut(map).remove(&key));
-                Value::Bool(removed.is_some())
-            }
-            _ => return Err(runtime(format!("unbound map operation {name}"))),
-        };
-        Ok(value)
-    }
-
     fn pool_call(&mut self, name: &str, args: &[Value]) -> Eval {
         // @sace-calls handle
+        // @sace-calls store
         // @sace-calls allocate
         // @sace-calls capacity
         // @sace-calls live_count
@@ -233,7 +237,7 @@ impl Heap {
                 Value::Int(handle)
             }
             ("poolAlloc", [Value::Int(handle), value]) => {
-                let value = int_argument(value)?;
+                let value = self.store(*handle, value)?;
                 return self
                     .pools
                     .get_mut(handle)
@@ -241,8 +245,7 @@ impl Heap {
             }
             ("poolGet", [Value::Int(handle), id]) => {
                 let pool = self.pools.get(handle).ok_or(SalFault::StaleHandle)?;
-                let val = pool.get(*handle, id)?.ok_or(SalFault::StaleHandle)?;
-                Value::Int(val)
+                pool.get(*handle, id)?.ok_or(SalFault::StaleHandle)?.clone()
             }
             ("poolIsLive", [Value::Int(handle), id]) => Value::Bool(
                 self.pools
@@ -250,8 +253,9 @@ impl Heap {
                     .is_some_and(|pool| pool.get(*handle, id).is_ok_and(|val| val.is_some())),
             ),
             ("poolSet", [Value::Int(handle), id, value]) => {
+                let value = self.store(*handle, value)?;
                 let pool = self.pools.get_mut(handle).ok_or(SalFault::StaleHandle)?;
-                Value::Bool(pool.update(*handle, id, Some(int_argument(value)?))?)
+                Value::Bool(pool.update(*handle, id, Some(value))?)
             }
             ("poolFree", [Value::Int(handle), id]) => {
                 let pool = self.pools.get_mut(handle).ok_or(SalFault::StaleHandle)?;
@@ -267,6 +271,7 @@ impl Heap {
             // function. An aggregate argument cannot name a runtime pool.
             ("sal_rt_pool_capacity", [Value::Record(..)]) => Value::Int(0),
             ("sal_rt_pool_drop", [Value::Int(handle)]) => {
+                self.types.remove(handle);
                 Value::Int(i64::from(self.pools.remove(handle).is_some()))
             }
             _ => return Err(runtime(format!("unbound pool operation {name}"))),

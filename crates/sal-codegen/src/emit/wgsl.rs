@@ -79,6 +79,18 @@ impl WgslSetup {
     }
 }
 
+/// A rejected type's source spelling (monomorphization canonicalizes `Int64` / `Float64` and
+/// lowers `Option` / `Result` to synthesized choices).
+fn described(n: &str) -> String {
+    match n {
+        "Int" | "Float" => format!("`{n}` (64-bit `{n}64`)"),
+        _ if n.starts_with("__sal_opt_") => format!("`{n}` (a monomorphized `Option`)"),
+        _ if n.starts_with("__sal_res_") => format!("`{n}` (a monomorphized `Result`)"),
+        _ => format!("`{n}`"),
+    }
+}
+
+// @sace-calls described
 fn wgsl_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
     if let TypeExpr::Named(n) = ty && ctx.units.contains_key(n) {
         return match ctx.resolve_base(ty) {
@@ -94,8 +106,8 @@ fn wgsl_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
                 "Unit" => Err(unsupported(TARGET, "Unit value type")),
                 other => match ctx.records.get(other) {
                     Some(_) => Ok(wgsl_ident(other)),
-                    None if ctx.choices.contains_key(other) => Err(unsupported(TARGET, format!("choice `{other}`"))),
-                    None => Err(unsupported(TARGET, format!("type `{other}`"))),
+                    None if ctx.choices.contains_key(other) => Err(unsupported(TARGET, format!("choice {}", described(other)))),
+                    None => Err(unsupported(TARGET, format!("type {}", described(other)))),
                 },
             }
         }
@@ -392,12 +404,13 @@ fn emit_wgsl_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext, helpers: &mut B
 }
 
 // @sace-calls for_module
+// @sace-calls described
 pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     // @sace-calls functions_in_dependency_order
     let functions = functions_in_dependency_order(items, TARGET)?;
     for &item in items {
         match item {
-            Item::Choice(c) => return Err(unsupported(TARGET, format!("choice `{}`", c.name))),
+            Item::Choice(c) => return Err(unsupported(TARGET, format!("choice {}", described(&c.name)))),
             Item::Interface(i) => return Err(unsupported(TARGET, format!("interface `{}`", i.name))),
             Item::ExternFn(sig) => return Err(unsupported(TARGET, format!("extern function `{}`", sig.name))),
             _ => {}

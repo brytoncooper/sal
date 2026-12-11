@@ -210,6 +210,10 @@ impl<'a> WasmEmitter<'a> {
         if let Some(scalar) = self.emit_intrinsic_call(callee, args, None)? {
             return Ok(Some(scalar));
         }
+        // @sace-calls emit_hash_builtin
+        if let Some(scalar) = self.emit_hash_builtin(callee, args)? {
+            return Ok(Some(scalar));
+        }
         if let Some(target) = self.env.fns.get(callee).cloned() {
             let writebacks = self.emit_call_args(callee, &target.decl.sig.params, args, false)?;
             if let Some(dst) = sret {

@@ -1,0 +1,143 @@
+//! Structural type properties (`must` linearity, `Secret` taint, floats, opaque type
+//! parameters, borrowed slices) computed over the types a value physically contains.
+//!
+//! Generic `record` / `choice` instantiations are expanded by substituting their concrete
+//! type arguments into the declared fields, so `Box<AuthToken>` is linear `must` and
+//! `Box<Secret<Int>>` is tainted. A `seen` set over whole type expressions guards
+//! recursive (`Own<T>`-indirected) declarations.
+
+use super::SymbolTable;
+use crate::ast::{TypeExpr, is_type_param_name};
+use std::collections::BTreeSet;
+
+/// Upper bound on distinct types expanded for one query; non-regular recursion
+/// (`record R<a> { next: Own<R<List<a>>> }`) is cut off here and answered conservatively.
+const MAX_EXPANDED_TYPES: usize = 1024;
+
+/// Whether the walk found a match, or gave up at [`MAX_EXPANDED_TYPES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    Found,
+    NotFound,
+    Truncated,
+}
+
+impl SymbolTable {
+    /// Types directly contained in a value of type `ty`, with generic arguments substituted.
+    // @sace-calls choice_instance
+    // @sace-calls record_instance
+    pub(super) fn contained_types(&self, ty: &TypeExpr) -> Vec<TypeExpr> {
+        match ty {
+            TypeExpr::Named(n) => {
+                if let Some(u) = self.units.get(n) {
+                    vec![u.base.clone()]
+                } else if let Some((_, fields)) = self.record_instance(ty) {
+                    fields.into_iter().map(|f| f.ty).collect()
+                } else if let Some((_, variants)) = self.choice_instance(ty) {
+                    variants.into_iter().flat_map(|v| v.fields.into_iter().map(|f| f.ty)).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            TypeExpr::Generic { args, .. } => {
+                if let Some((_, fields)) = self.record_instance(ty) {
+                    fields.into_iter().map(|f| f.ty).collect()
+                } else if let Some((_, variants)) = self.choice_instance(ty) {
+                    variants.into_iter().flat_map(|v| v.fields.into_iter().map(|f| f.ty)).collect()
+                } else {
+                    args.clone()
+                }
+            }
+            TypeExpr::Array { elem, .. } => vec![elem.as_ref().clone()],
+        }
+    }
+
+    // @sace-calls contained_types
+    fn walk_types(&self, ty: &TypeExpr, hit: impl Fn(&Self, &TypeExpr) -> bool) -> Walk {
+        let mut seen: BTreeSet<TypeExpr> = BTreeSet::new();
+        let mut stack = vec![ty.clone()];
+        while let Some(cur) = stack.pop() {
+            if seen.contains(&cur) {
+                continue;
+            }
+            if hit(self, &cur) {
+                return Walk::Found;
+            }
+            if seen.len() >= MAX_EXPANDED_TYPES {
+                return Walk::Truncated;
+            }
+            stack.extend(self.contained_types(&cur));
+            seen.insert(cur);
+        }
+        Walk::NotFound
+    }
+
+    /// Linear: a `must record` (possibly generic) or a linear opaque type parameter is
+    /// reachable. Truncated walks are conservatively linear.
+    // @sace-calls walk_types
+    pub fn is_must_type(&self, ty: &TypeExpr) -> bool {
+        self.walk_types(ty, |table, cur| match cur {
+            TypeExpr::Named(n) if is_type_param_name(n) => table.linear_params.contains(n),
+            TypeExpr::Named(n) | TypeExpr::Generic { name: n, .. } => table.records.get(n).is_some_and(|r| r.is_must),
+            TypeExpr::Array { .. } => false,
+        }) != Walk::NotFound
+    }
+
+    /// Tainted: a `Secret<T>` is reachable. Truncated walks are conservatively tainted.
+    // @sace-calls walk_types
+    pub fn contains_secret(&self, ty: &TypeExpr) -> bool {
+        self.walk_types(ty, |_, cur| matches!(cur, TypeExpr::Generic { name, .. } if name == "Secret"))
+            != Walk::NotFound
+    }
+
+    /// A `Float32` / `Float64` (or a unit over one) is reachable.
+    // @sace-calls walk_types
+    pub fn contains_float(&self, ty: &TypeExpr) -> bool {
+        self.walk_types(ty, |_, cur| {
+            matches!(cur, TypeExpr::Named(n) if matches!(n.as_str(), "Float" | "Float32" | "Float64"))
+        }) != Walk::NotFound
+    }
+
+    /// An opaque lowercase type parameter is reachable.
+    // @sace-calls walk_types
+    pub fn contains_type_param(&self, ty: &TypeExpr) -> bool {
+        self.walk_types(ty, |_, cur| cur.is_type_param()) != Walk::NotFound
+    }
+
+    /// A value of `ty` physically contains a value of the type named `name` (phantom
+    /// parameters such as `record Tag<a> { id: Int }` contain no `a`). Truncated walks are
+    /// conservatively `false`.
+    // @sace-calls walk_types
+    pub(super) fn physically_contains(&self, ty: &TypeExpr, name: &str) -> bool {
+        self.walk_types(ty, |_, cur| matches!(cur, TypeExpr::Named(n) if n == name)) == Walk::Found
+    }
+
+    /// A shared heap handle (`String`, `Bytes`, a container or `Own<T>`) is reachable, so a
+    /// copy of the value aliases the same storage. Truncated walks conservatively hold one.
+    // @sace-calls walk_types
+    pub(super) fn holds_heap_handle(&self, ty: &TypeExpr) -> bool {
+        self.walk_types(ty, |_, cur| match cur {
+            TypeExpr::Named(n) => matches!(n.as_str(), "String" | "Bytes"),
+            TypeExpr::Generic { name, .. } => matches!(name.as_str(), "List" | "Map" | "Set" | "Queue" | "Pool" | "Own"),
+            TypeExpr::Array { .. } => false,
+        }) != Walk::NotFound
+    }
+
+    /// A borrowed `Slice<T>` or `StrSlice` occurs anywhere in `ty`.
+    #[must_use]
+    pub fn contains_slice(ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Named(n) => n == "StrSlice",
+            TypeExpr::Generic { name, args } => name == "Slice" || args.iter().any(Self::contains_slice),
+            TypeExpr::Array { elem, .. } => Self::contains_slice(elem),
+        }
+    }
+
+    /// Default-deny escape analysis: values of this type may be returned, stored in
+    /// records, choices, containers or `Own<T>`, and outlive the borrowed storage they view.
+    /// `Slice<T>` and `StrSlice` (and anything containing them) never escape.
+    #[must_use]
+    pub fn type_may_escape(&self, ty: &TypeExpr) -> bool {
+        !Self::contains_slice(ty)
+    }
+}

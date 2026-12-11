@@ -244,7 +244,10 @@ pub fn validate_js_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<(), EmitErro
             other if ctx.records.contains_key(other) || ctx.choices.contains_key(other) => Ok(()),
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
-        TypeExpr::Generic { name, .. } => Err(unsupported(TARGET, format!("generic type `{name}`"))),
+        TypeExpr::Generic { name, args } => match (name.as_str(), args.as_slice()) {
+            ("Slice", [elem]) => validate_js_type(elem, ctx),
+            _ => Err(unsupported(TARGET, format!("generic type `{name}`"))),
+        },
         TypeExpr::Array { elem, .. } => validate_js_type(elem, ctx),
     }
 }

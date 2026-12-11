@@ -50,7 +50,13 @@ pub struct SymbolContract {
     pub opt_deps: Vec<String>,
 }
 
+/// `<a,b>` for a generic declaration; empty (and hash-neutral) for non-generic ones.
+fn type_param_list(params: &[String]) -> String {
+    if params.is_empty() { String::new() } else { format!("<{}>", params.join(",")) }
+}
+
 /// Extract the canonical signature/contract of a SAL symbol (strictly excluding function body).
+// @sace-calls type_param_list
 pub fn extract_contract(item: &Item) -> SymbolContract {
     let surface = match item {
         Item::Unit(u) => format!("unit {}:{}", u.name, u.base),
@@ -61,7 +67,7 @@ pub fn extract_contract(item: &Item) -> SymbolContract {
                 .iter()
                 .map(|f| format!("{}:{}", f.name, f.ty))
                 .collect();
-            format!("{k} {}({})", r.name, fields.join(","))
+            format!("{k} {}{}({})", r.name, type_param_list(&r.type_params), fields.join(","))
         }
         Item::Choice(c) => {
             let variants: Vec<String> = c
@@ -76,7 +82,7 @@ pub fn extract_contract(item: &Item) -> SymbolContract {
                     format!("{}({})", v.name, fs.join(","))
                 })
                 .collect();
-            format!("choice {}[{}]", c.name, variants.join("|"))
+            format!("choice {}{}[{}]", c.name, type_param_list(&c.type_params), variants.join("|"))
         }
         Item::Interface(i) => {
             let ms: Vec<String> = i.methods.iter().map(format_fn_sig).collect();
@@ -224,11 +230,16 @@ fn is_builtin_type(name: &str) -> bool {
             | "Array"
             | "Set"
             | "Queue"
+            | "Own"
+            | "Slice"
+            | "StrSlice"
     )
 }
 
 fn collect_type_refs(ty: &TypeExpr, out: &mut BTreeSet<SymbolRef>) {
     match ty {
+        // Lowercase opaque type parameters are bound by the declaration, never symbols.
+        TypeExpr::Named(_) if ty.is_type_param() => {}
         TypeExpr::Named(n) => {
             if !is_builtin_type(n) {
                 out.insert(SymbolRef {
@@ -361,7 +372,8 @@ fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<SymbolRef>) {
             collect_expr_refs(rhs, out);
         }
         Expr::FieldAccess { base, .. } => collect_expr_refs(base, out),
-        Expr::Call { callee, args, .. } => {
+        Expr::Call { callee, args, type_args, .. } => {
+            type_args.iter().for_each(|ty| collect_type_refs(ty, out));
             // `ns::Record(...)` constructs a type; classify by the last path segment.
             let kind = if callee
                 .rsplit("::")

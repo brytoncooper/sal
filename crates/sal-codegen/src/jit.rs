@@ -13,11 +13,18 @@ mod expr;
 pub(crate) mod layout;
 pub(crate) mod lower;
 mod numeric;
+mod containers;
+mod own;
+mod own_scope;
+mod own_scan;
+mod slices;
+pub(crate) mod src_types;
 
 use builtins::BuiltinCache;
 pub use entry::{TestOutcomes, run_module_tests_native};
 use checked::ClifTargetMode;
 pub(crate) use choice::ChoiceLayout;
+pub(crate) use own_scan::module_uses_own;
 use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_codegen::settings::{self, Configurable};
@@ -201,6 +208,7 @@ pub(crate) fn unwrap_unit_type<'a>(
     cur
 }
 
+// @sace-calls is_view_type
 pub(crate) fn jit_type_of(
     ty: &TypeExpr,
     units: &BTreeMap<String, TypeExpr>,
@@ -212,6 +220,7 @@ pub(crate) fn jit_type_of(
             Box::new(jit_type_of(elem, units, records, choices)),
             u32::try_from(*size).unwrap_or(u32::MAX),
         ),
+        other if slices::is_view_type(other) => JitType::Record(slices::SLICE_RECORD.to_string()),
         TypeExpr::Named(n) if records.contains_key(n) => JitType::Record(n.clone()),
         TypeExpr::Named(n) if choices.contains_key(n) => JitType::Choice(n.clone()),
         other => JitType::Scalar(scalar_of_type_expr(other, units)),
@@ -231,6 +240,7 @@ struct JitBuildState<'a> {
     choices: BTreeMap<String, ChoiceLayout>,
     variants: BTreeMap<String, (String, usize)>,
     module_uses_decimal: bool,
+    uses_own: bool,
     fns: Vec<&'a FnDecl>,
     extern_fns: Vec<&'a FnSig>,
 }
@@ -306,6 +316,7 @@ impl<'a> JitBuildState<'a> {
             choice_decls: &self.choice_decls, choices: &self.choices, variants: &self.variants,
             func_ids: &func_ids, fn_sigs: &fn_sigs, ptr_ty: self.ptr_ty,
             frontend_config: self.frontend_config, module_uses_decimal: self.module_uses_decimal, mode: ClifTargetMode::Jit,
+            uses_own: self.uses_own,
         };
         let mut builtin_cache = BuiltinCache::new(ClifTargetMode::Jit.data_linkage());
         let mut ctx = self.jit_module.make_context();
@@ -326,6 +337,7 @@ impl<'a> JitBuildState<'a> {
             target_triple: self.target_triple,
         })
     }
+    // @sace-calls module_uses_own
     pub fn prepare_for_entries(
         sal_mod: &'a Module,
         entries: Option<&[&str]>,
@@ -377,17 +389,30 @@ impl<'a> JitBuildState<'a> {
         Ok(Self {
             jit_module: JITModule::new(builder), target_triple, ptr_ty, frontend_config,
             registered_symbols, units, record_decls, choice_decls, records, choices, variants,
-            module_uses_decimal: dec_scope::module_uses_decimal(sal_mod), fns, extern_fns,
+            module_uses_decimal: dec_scope::module_uses_decimal(sal_mod), uses_own: own_scan::module_uses_own(sal_mod),
+            fns, extern_fns,
         })
     }
 }
 
 /// Compile every function of a checked module. Namespaced items are resolved to their
-/// qualified names (`bank::open`) and `test` items are skipped.
+/// qualified names (`bank::open`), generics are monomorphized and `test` items are skipped.
+// @sace-calls monomorphize
 pub fn compile_module_native(sal_mod: &Module) -> Result<CompiledModule, JitError> {
     let start = Instant::now();
-    let resolved = sal_core::checker::resolve_module(sal_mod);
-    JitBuildState::prepare(&resolved)?.finish(start)
+    let concrete = monomorphize(sal_mod)?;
+    JitBuildState::prepare(&concrete)?.finish(start)
+}
+
+/// Namespace resolution plus whole-program monomorphization (generics, `Option` / `Result`,
+/// `try`, structural `Eq` / `Ord` / `Hash`), with [`crate::MonoError`] mapped to [`JitError`].
+pub(crate) fn monomorphize(sal_mod: &Module) -> Result<Module, JitError> {
+    crate::mono::monomorphize_module(sal_mod).map_err(|e| match e {
+        crate::MonoError::Type { symbol, message } | crate::MonoError::Limit { symbol, message } => {
+            JitError::Lower { function: symbol, message: format!("monomorphization: {message}") }
+        }
+        crate::MonoError::Module(message) => JitError::Module(format!("monomorphization: {message}")),
+    })
 }
 
 mod reach;
@@ -396,8 +421,9 @@ mod reach;
 /// (qualified names such as `bank::open` for namespaced functions).
 pub fn compile_module_native_entries(sal_mod: &Module, entries: &[&str]) -> Result<CompiledModule, JitError> {
     let start = Instant::now();
-    let resolved = sal_core::checker::resolve_module(sal_mod);
-    JitBuildState::prepare_for_entries(&resolved, Some(entries))?.finish(start)
+    // @sace-calls monomorphize
+    let concrete = monomorphize(sal_mod)?;
+    JitBuildState::prepare_for_entries(&concrete, Some(entries))?.finish(start)
 }
 
 /// Compile only the functions and externs transitively reachable from a single `entry` function.

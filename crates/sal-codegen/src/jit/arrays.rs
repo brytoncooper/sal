@@ -50,10 +50,17 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     /// Aggregate forms shared by every aggregate kind: `if` / `match` expressions and
     /// `arrayGet` of an aggregate element. Returns `false` when `expr` is none of them.
     // @sace-calls array_elem_addr
+    // @sace-calls is_view_ctor
     // @sace-calls lower_branch_into
+    // @sace-calls lower_unbox_into
+    // @sace-calls lower_view_into
     pub fn lower_agg_common(&mut self, expr: &Expr, target: &JitType, dst: Value) -> Result<bool, JitError> {
         match expr {
             Expr::If { .. } | Expr::Match { .. } => self.lower_branch_into(expr, target, dst)?,
+            Expr::Call { callee, args, .. } if callee == "unbox" && self.is_intrinsic(callee) => self.lower_unbox_into(args, target, dst)?,
+            Expr::Call { callee, args, .. } if super::slices::is_view_ctor(callee) && self.is_intrinsic(callee) => {
+                self.lower_view_into(callee, args, dst)?;
+            }
             Expr::Call { callee, args, .. } if callee == "arrayGet" && self.is_intrinsic(callee) => {
                 let (addr, kind) = self.array_elem_addr(args, true)?;
                 if kind != *target {
@@ -87,7 +94,8 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
                     else {
                         return self.err("array element offset overflow");
                     };
-                    self.store_field_value("Array", "element", off, elem, element, dst)?;
+                    let arg = CallArg { mode: sal_core::ast::ParamMode::Read, name: None, expr: element.clone(), span: element.span() };
+                    self.store_field_value("Array", "element", off, elem, &arg, dst)?;
                 }
                 return Ok(());
             }
@@ -110,7 +118,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     /// Base address and `Array` type of an array place (or, with `allow_temp`, of any array value).
     // @sace-calls array_elem_addr
     // @sace-calls lower_array_into
-    fn array_base(&mut self, expr: &Expr, allow_temp: bool) -> Result<(Value, JitType), JitError> {
+    pub(crate) fn array_base(&mut self, expr: &Expr, allow_temp: bool) -> Result<(Value, JitType), JitError> {
         match expr {
             Expr::Var(name, _) => {
                 if let Some(LocalSlot::Array { ty, addr }) = self.locals.get(name).cloned() {
@@ -236,6 +244,8 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     /// Aggregate kind of array literals, aggregate `arrayGet` elements and `if` / `match`
     /// expressions (from their first value branch); `None` for every other expression.
     // @sace-calls body_tail_kind
+    // @sace-calls infer_type
+    // @sace-calls is_view_ctor
     // @sace-calls peek_scalar
     pub fn compound_aggregate_kind(&self, expr: &Expr) -> Option<JitType> {
         match expr {
@@ -253,6 +263,13 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
                     JitType::Array(elem, _) if !matches!(*elem, JitType::Scalar(_)) => Some(*elem),
                     _ => None,
                 }
+            }
+            Expr::Call { callee, .. } if super::slices::is_view_ctor(callee) && self.is_intrinsic(callee) => {
+                Some(JitType::Record(super::slices::SLICE_RECORD.to_string()))
+            }
+            Expr::Call { callee, .. } if callee == "unbox" && self.is_intrinsic(callee) => {
+                let ty = self.infer_type(expr)?;
+                Some(jit_type_of(&ty, self.env.units, self.env.records, self.env.choices)).filter(|k| !matches!(k, JitType::Scalar(_)))
             }
             Expr::If { then_body, else_body, .. } => {
                 self.body_tail_kind(then_body, &[]).or_else(|| self.body_tail_kind(else_body, &[]))

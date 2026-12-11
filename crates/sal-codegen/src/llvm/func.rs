@@ -29,6 +29,7 @@ pub(super) struct FnEmitter<'a> {
 }
 
 // @sace-calls callable_symbol
+// @sace-calls body_slices_arrays
 /// Emit `define ... { ... }` for one `SAL-MIR` function.
 pub(super) fn emit_function(mir: &MirModule, st: &mut ModState, f: &MirFunction) -> Result<String, LlvmError> {
     let mut e = FnEmitter {
@@ -76,7 +77,7 @@ pub(super) fn emit_function(mir: &MirModule, st: &mut ModState, f: &MirFunction)
         "define {} {}({}) #0 {{\nentry:",
         ret_sig_llvm(&f.ret, false),
         global(&callable_symbol(&f.name, false)),
-        param_list(mir, &f.params, &f.ret, true)
+        param_list(mir, &f.params, &f.ret, true, crate::mir::body_slices_arrays(&f.body))
     );
     out.push_str(&e.allocas);
     out.push_str(&e.code);
@@ -174,6 +175,7 @@ impl FnEmitter<'_> {
     // @sace-calls emit_while
     // @sace-calls emit_for_range
     // @sace-calls emit_array_set
+    // @sace-calls emit_drop
     fn stmt(&mut self, stmt: &MirStmt) -> Result<(), LlvmError> {
         match stmt {
             MirStmt::Let { name, ty, value } => {
@@ -211,6 +213,7 @@ impl FnEmitter<'_> {
             MirStmt::Expr(e) => {
                 self.scalar(e)?;
             }
+            MirStmt::Drop(place) => self.emit_drop(place)?,
         }
         Ok(())
     }
@@ -340,6 +343,7 @@ impl FnEmitter<'_> {
 
     /// Mark every `Decimal128` handle stored at `addr` (of type `ty`) as surviving this frame.
     // @sace-calls keep_array_decimals
+    // @sace-calls contains_decimal
     pub fn keep_decimals(&mut self, addr: &str, ty: &MirType) {
         let mir = self.mir;
         match ty {

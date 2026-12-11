@@ -46,6 +46,8 @@ pub(super) fn check_branch_body(
         values.failed = true;
         return false;
     };
+    // Bindings from here on die with the branch.
+    let watermark = checker.next_binding_id;
     if checker.check_stmts(init) {
         return true;
     }
@@ -57,7 +59,11 @@ pub(super) fn check_branch_body(
             return true;
         }
         match ty {
-            Some(ty) => values.types.push((ty, *span)),
+            Some(ty) => {
+                // @sace-calls check_branch_view_result
+                checker.check_branch_view_result(expr, &ty, watermark, *span);
+                values.types.push((ty, *span));
+            }
             None => values.failed = true,
         }
         return false;

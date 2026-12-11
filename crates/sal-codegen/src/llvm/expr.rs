@@ -3,7 +3,7 @@
 
 use super::func::FnEmitter;
 use super::{LlvmError, by_pointer, callable_symbol, global, llvm_ty, ret_llvm, ret_sig_llvm, scalar_param_llvm};
-use crate::mir::{MirArg, MirExpr, MirExprKind, MirPlace, MirType, ScalarRepr, TRAP_OVERFLOW};
+use crate::mir::{MirArg, MirExpr, MirExprKind, MirPlace, MirType, ScalarRepr, TRAP_OVERFLOW, ViewOp};
 
 /// Integer constant text for `n` in the storage width of `ty` (two's-complement wrapped).
 #[allow(clippy::cast_possible_truncation)]
@@ -32,6 +32,8 @@ impl FnEmitter<'_> {
     // @sace-calls rotate
     // @sace-calls array_get_addr
     // @sace-calls bytes_literal
+    // @sace-calls own_scalar
+    // @sace-calls view_scalar
     /// Emit a scalar expression and return its SSA operand.
     pub fn scalar(&mut self, e: &MirExpr) -> Result<String, LlvmError> {
         match &e.kind {
@@ -85,6 +87,8 @@ impl FnEmitter<'_> {
                 }
                 Ok(self.narrow_i64(&raw, &e.ty))
             }
+            MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => self.own_scalar(e),
+            MirExprKind::View { .. } => self.view_scalar(e),
             MirExprKind::Record { .. } | MirExprKind::Variant { .. } | MirExprKind::ArrayLit(_) => {
                 self.err("aggregate constructor used as a scalar")
             }
@@ -104,22 +108,33 @@ impl FnEmitter<'_> {
         self.trap_if(&c, TRAP_OVERFLOW);
     }
 
-    /// Sign- or zero-extend an integer operand of type `ty` to a 64-bit runtime word.
+    /// A scalar of type `ty` as one 64-bit runtime word: integers are sign- / zero-extended,
+    /// floats are bit-cast (`Float32` through its zero-extended 32 bits).
     pub fn widen_i64(&mut self, v: &str, ty: &MirType) -> String {
         match ty {
             MirType::Int(w) if w.bit_width() < 64 => {
                 let ext = if w.is_signed() { "sext" } else { "zext" };
                 self.assign(&format!("{ext} {} {v} to i64", llvm_ty(ty)))
             }
+            MirType::Float64 => self.assign(&format!("bitcast double {v} to i64")),
+            MirType::Float32 => {
+                let bits = self.assign(&format!("bitcast float {v} to i32"));
+                self.assign(&format!("zext i32 {bits} to i64"))
+            }
             _ => v.to_string(),
         }
     }
 
-    /// Truncate a 64-bit runtime word to the storage width of `ty`.
+    /// A 64-bit runtime word as a scalar of type `ty` (the inverse of [`Self::widen_i64`]).
     pub fn narrow_i64(&mut self, v: &str, ty: &MirType) -> String {
         match ty.scalar_repr() {
             Some(ScalarRepr::I8 | ScalarRepr::I16 | ScalarRepr::I32) => {
                 self.assign(&format!("trunc i64 {v} to {}", llvm_ty(ty)))
+            }
+            Some(ScalarRepr::F64) => self.assign(&format!("bitcast i64 {v} to double")),
+            Some(ScalarRepr::F32) => {
+                let bits = self.assign(&format!("trunc i64 {v} to i32"));
+                self.assign(&format!("bitcast i32 {bits} to float"))
             }
             _ => v.to_string(),
         }
@@ -170,6 +185,7 @@ impl FnEmitter<'_> {
     }
 
     // @sace-calls array_get_addr
+    // @sace-calls slice_get_addr
     /// Address of an aggregate value (an existing place when possible, else a fresh temporary).
     pub fn agg_ptr(&mut self, e: &MirExpr) -> Result<String, LlvmError> {
         match &e.kind {
@@ -179,6 +195,7 @@ impl FnEmitter<'_> {
             },
             MirExprKind::Field { base, field } => self.field_addr(base, field),
             MirExprKind::ArrayGet { array, index } => self.array_get_addr(array, index),
+            MirExprKind::View { op: ViewOp::SliceGet, .. } => self.slice_get_addr(e),
             _ => {
                 let tmp = self.alloca(&e.ty);
                 self.agg_into(e, &tmp)?;
@@ -189,6 +206,8 @@ impl FnEmitter<'_> {
 
     // @sace-calls array_lit_into
     // @sace-calls zero_into
+    // @sace-calls own_agg_into
+    // @sace-calls view_agg_into
     /// Materialize aggregate expression `e` into the memory at `dst`.
     pub fn agg_into(&mut self, e: &MirExpr, dst: &str) -> Result<(), LlvmError> {
         let mir = self.mir;
@@ -226,6 +245,8 @@ impl FnEmitter<'_> {
                 self.memcpy(dst, &src, mir.size_of(&e.ty));
                 Ok(())
             }
+            MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => self.own_agg_into(e, dst),
+            MirExprKind::View { .. } => self.view_agg_into(e, dst),
             _ => self.err(format!("expression does not produce aggregate {:?}", e.ty)),
         }
     }
@@ -277,6 +298,11 @@ impl FnEmitter<'_> {
                         | "sal_rt_pool_get"
                         | "sal_rt_str_byte_at"
                         | "sal_rt_str_slice"
+                        | "sal_rt_map_key_at"
+                        | "sal_rt_map_val_at"
+                        | "sal_rt_set_get_at"
+                        | "sal_rt_queue_pop"
+                        | "sal_rt_queue_peek"
                 ))
         {
             self.check_rt_error();

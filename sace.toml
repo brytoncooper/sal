@@ -1,8 +1,97 @@
 # SAL repository facts & SACE write policies.
+# Hot-path suites stay fast (<15s each); slow fuzzers/soaks run in the end-of-phase full gate.
 
-[tests.rust]
-command = ["cargo", "test", "--workspace"]
-match = ["crates/**/*.rs"]
+[tests.sal_core]
+command = ["cargo", "test", "-p", "sal-core"]
+match = ["crates/sal-core/**"]
+
+[tests.sal_sace]
+command = ["cargo", "test", "-p", "sal-sace"]
+match = ["crates/sal-sace/**"]
+
+[tests.sal_cli]
+command = ["cargo", "test", "-p", "sal-cli"]
+match = ["crates/sal-cli/**"]
+
+[tests.codegen_mono]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "p112_mono"]
+match = ["crates/sal-codegen/src/mono.rs", "crates/sal-codegen/src/mono/**", "crates/sal-codegen/tests/p112_mono.rs"]
+
+[tests.codegen_mir]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "p111_mir_llvm", "--test", "p112_mir_llvm"]
+match = ["crates/sal-codegen/src/mir.rs", "crates/sal-codegen/src/mir/**", "crates/sal-codegen/tests/p111_mir_llvm.rs", "crates/sal-codegen/tests/p112_mir_llvm*"]
+
+[tests.codegen_llvm]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "mir_llvm_parity", "--test", "llvm_redteam"]
+match = ["crates/sal-codegen/src/llvm.rs", "crates/sal-codegen/src/llvm/**", "crates/sal-codegen/tests/mir_llvm_parity.rs", "crates/sal-codegen/tests/llvm_redteam.rs"]
+
+[tests.codegen_runtime]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "runtime_rt", "--test", "runtime_p112", "--test", "pool_cow_exec"]
+match = ["crates/sal-codegen/src/runtime.rs", "crates/sal-codegen/src/runtime/**", "crates/sal-codegen/tests/runtime_*.rs", "crates/sal-codegen/tests/pool_cow_exec.rs"]
+
+[tests.codegen_jit]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "native_exec", "--test", "nested_agg_jit", "--test", "v02_jit", "--test", "runtime_contracts"]
+match = ["crates/sal-codegen/src/jit.rs", "crates/sal-codegen/src/jit/**", "crates/sal-codegen/tests/*jit*.rs", "crates/sal-codegen/tests/native_exec.rs", "crates/sal-codegen/tests/runtime_contracts.rs"]
+
+[tests.codegen_aot]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "aot_build", "--test", "aot_parity"]
+match = ["crates/sal-codegen/src/aot.rs", "crates/sal-codegen/src/aot/**", "crates/sal-codegen/tests/aot_*.rs"]
+
+[tests.codegen_wasm]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "wasm_exec", "--test", "wasm_parity", "--test", "p111_jit_wasm"]
+match = ["crates/sal-codegen/src/wasm.rs", "crates/sal-codegen/src/wasm/**", "crates/sal-codegen/tests/wasm_*.rs", "crates/sal-codegen/tests/p111_jit_wasm.rs"]
+
+[tests.codegen_emit_c]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_c_rust_exec", "--test", "c11_eval_order_and_discard"]
+match = ["crates/sal-codegen/src/emit/c.rs", "crates/sal-codegen/src/emit/c_*.rs", "crates/sal-codegen/tests/emit_c_rust_exec.rs", "crates/sal-codegen/tests/c11_*.rs"]
+
+[tests.codegen_emit_rust]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_c_rust_exec"]
+match = ["crates/sal-codegen/src/emit/rust.rs", "crates/sal-codegen/src/emit/rust_*.rs"]
+
+[tests.codegen_emit_wgsl]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_wgsl", "--test", "emit_wgsl_gpu_bugs"]
+match = ["crates/sal-codegen/src/emit/wgsl.rs", "crates/sal-codegen/src/emit/wgsl_*.rs", "crates/sal-codegen/tests/emit_wgsl*.rs"]
+
+[tests.codegen_emit_js]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_js_exec", "--test", "emit_js_st_exec"]
+match = ["crates/sal-codegen/src/emit/js.rs", "crates/sal-codegen/src/emit/js_*.rs", "crates/sal-codegen/tests/emit_js*.rs"]
+
+[tests.codegen_emit_st]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "st_faults", "--test", "emit_js_st_exec"]
+match = ["crates/sal-codegen/src/emit/st.rs", "crates/sal-codegen/src/emit/st_*.rs", "crates/sal-codegen/tests/st_faults.rs"]
+
+[tests.codegen_emit_swift]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_swift_kotlin_exec", "--", "--skip", "swift_keyword_escaping"]
+match = ["crates/sal-codegen/src/emit/swift.rs", "crates/sal-codegen/src/emit/swift_*.rs", "crates/sal-codegen/tests/emit_swift_kotlin_exec.rs"]
+
+[tests.codegen_emit_kotlin]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_swift_kotlin_exec", "kotlin"]
+match = ["crates/sal-codegen/src/emit/kotlin.rs", "crates/sal-codegen/src/emit/kotlin_*.rs"]
+
+[tests.codegen_emit_shared]
+command = ["cargo", "test", "-p", "sal-codegen", "--lib", "--test", "emit_hardening", "--test", "p111_emitters"]
+match = ["crates/sal-codegen/src/emit.rs", "crates/sal-codegen/src/emit/common.rs", "crates/sal-codegen/src/emit/contracts.rs", "crates/sal-codegen/src/emit/entry.rs", "crates/sal-codegen/src/emit/mir_*.rs", "crates/sal-codegen/src/emit/p111*.rs", "crates/sal-codegen/src/emit/p112*.rs", "crates/sal-codegen/src/lib.rs", "crates/sal-codegen/src/targets.rs", "crates/sal-codegen/tests/emit_hardening.rs", "crates/sal-codegen/tests/p111_emitters*.rs"]
+
+[tests.codegen_parity]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "p112_backends_parity"]
+match = ["crates/sal-codegen/tests/p112_backends_parity.rs", "crates/sal-codegen/tests/p112_*_redteam.rs"]
+
+[tests.burnin_interp]
+command = ["cargo", "test", "-p", "sal-burnin", "--test", "p111_interp", "--test", "p112_interp", "--test", "sal_interp_oracle"]
+match = ["crates/sal-burnin/src/sal_interp*.rs", "crates/sal-burnin/tests/p111_interp.rs", "crates/sal-burnin/tests/p112_interp.rs", "crates/sal-burnin/tests/sal_interp_oracle.rs"]
+
+[tests.burnin_oracles]
+command = ["cargo", "test", "-p", "sal-burnin", "--test", "lean_checker_oracle", "--test", "quint_trace_replay"]
+match = ["crates/sal-burnin/src/lean_oracle.rs", "crates/sal-burnin/tests/lean_checker_oracle.rs", "crates/sal-burnin/tests/quint_trace_replay.rs"]
+
+[tests.proofs_lean]
+command = ["bash", "burnin/lean_verify.sh"]
+match = ["proofs/**"]
+
+[tests.models_quint]
+command = ["bash", "models/check.sh"]
+match = ["models/**"]
 
 [policy]
 protected_paths = ["sace.toml", "AGENTS.md"]

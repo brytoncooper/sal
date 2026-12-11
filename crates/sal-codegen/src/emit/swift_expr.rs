@@ -163,6 +163,7 @@ fn emit_swift_checked_int(width: IntWidth, operation: &str) -> String {
 }
 
 // @sace-calls emit_swift_checked_int
+// @sace-calls swift_value_compare
 pub fn emit_swift_binary(
     op: BinOp,
     lhs: &Expr,
@@ -214,6 +215,9 @@ pub fn emit_swift_binary(
         if let Some(method) = method {
             return Ok(emit_swift_checked_int(width, &format!("({l}).{method}")));
         }
+    }
+    if let Some(cmp) = super::swift_p111::swift_value_compare(op, op_ty.as_ref(), &l, &r, ctx) {
+        return Ok(cmp);
     }
     let tok = match op {
         BinOp::Add => "+",

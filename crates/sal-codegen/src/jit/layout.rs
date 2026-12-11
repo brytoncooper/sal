@@ -176,6 +176,7 @@ fn resolve_choice(st: &mut LayoutBuilder<'_>, name: &str) -> Result<u32, JitErro
     Ok(size_bytes)
 }
 
+// @sace-calls slice_layout
 pub fn build_aggregate_layouts(
     units: &BTreeMap<String, TypeExpr>,
     record_decls: &BTreeMap<String, RecordDecl>,
@@ -195,6 +196,7 @@ pub fn build_aggregate_layouts(
     for name in choice_decls.keys() {
         let _ = resolve_choice(&mut builder, name)?;
     }
+    builder.records.insert(super::slices::SLICE_RECORD.to_string(), super::slices::slice_layout());
     let mut variants = BTreeMap::new();
     for (choice_name, layout) in &builder.choices {
         for (idx, v) in layout.variants.iter().enumerate() {

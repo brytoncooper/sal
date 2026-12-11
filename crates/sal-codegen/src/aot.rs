@@ -191,10 +191,14 @@ fn extern_symbol(name: &str) -> &str {
 }
 
 /// Compile a checked SAL module into a standalone relocatable native object file (`.o`).
-/// Namespaces are resolved first and `test` items are skipped.
+/// Namespaces are resolved and generics monomorphized first; `test` items are skipped.
+// @sace-calls monomorphize
 pub fn compile_module_object(sal_mod: &Module) -> Result<AotArtifact, AotError> {
     let start = Instant::now();
-    let resolved = sal_core::checker::resolve_module(sal_mod);
+    let resolved = crate::jit::monomorphize(sal_mod).map_err(|e| match e {
+        JitError::Lower { function, message } => AotError::Lower { function, message },
+        other => AotError::Module(other.to_string()),
+    })?;
     let sal_mod = &resolved;
     let mut flag_builder = settings::builder();
     flag_builder
@@ -242,6 +246,7 @@ pub fn compile_module_object(sal_mod: &Module) -> Result<AotArtifact, AotError> 
         frontend_config,
         module_uses_decimal: module_uses_decimal(sal_mod),
         mode: ClifTargetMode::Aot,
+        uses_own: crate::jit::module_uses_own(sal_mod),
     };
     let mut builtins = BuiltinCache::new(ClifTargetMode::Aot.data_linkage());
     let mut clif_ctx = obj_mod.make_context();

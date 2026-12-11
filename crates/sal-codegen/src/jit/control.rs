@@ -29,28 +29,38 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     /// Lowers one branch body. In value form the trailing `Stmt::Expr` is delivered to `sink`
     /// and the branch jumps to `merge` itself, leaving `terminated` set; diverging branches
     /// (`return`, `break`, `continue`) never reach `merge`.
+    // Each body is its own `Own` scope: its values are dropped before control leaves it.
+    // @sace-calls infer_type
     // @sace-calls lower_agg_into
+    // @sace-calls own_agg_sink
+    // @sace-calls own_return_mode
+    // @sace-calls own_scalar_sink
+    // @sace-calls own_scope_pop
+    // @sace-calls own_scope_push
     pub fn lower_arm_body(&mut self, body: &[Stmt], merge: Block, sink: &mut BranchSink) -> Result<(), JitError> {
         let (init, tail) = match (sink.is_value(), body.split_last()) {
             (true, Some((Stmt::Expr { expr, .. }, init))) => (init, Some(expr)),
             _ => (body, None),
         };
+        self.own_scope_push();
         self.lower_stmts(init)?;
         let Some(tail) = tail else {
-            return Ok(());
+            return self.own_scope_pop();
         };
         if self.terminated {
-            return Ok(());
+            return self.own_scope_pop();
         }
         match sink {
-            BranchSink::Stmt => return Ok(()),
+            BranchSink::Stmt => return self.own_scope_pop(),
             BranchSink::Scalar { hint, ty } => {
                 let (val, scalar) = self.lower_scalar_expr_hint(tail, hint.or(*ty))?;
                 if self.terminated {
                     // A diverging tail (`if` / `match` whose branches all exit) delivers nothing.
                     self.fill_unreachable_tail();
-                    return Ok(());
+                    return self.own_scope_pop();
                 }
+                let mode = self.own_return_mode(tail, false);
+                let val = self.own_scalar_sink(tail, mode, val)?;
                 let actual = self.builder.func.dfg.value_type(val);
                 match ty {
                     Some(prev) if clif_type_of(*prev) != actual => {
@@ -62,6 +72,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
                         *ty = Some(scalar);
                     }
                 }
+                self.own_scope_pop()?;
                 self.builder.ins().jump(merge, &[BlockArg::Value(val)]);
             }
             BranchSink::Agg { target, dst } => {
@@ -69,8 +80,13 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
                 self.lower_agg_into(tail, &target, dst)?;
                 if self.terminated {
                     self.fill_unreachable_tail();
-                    return Ok(());
+                    return self.own_scope_pop();
                 }
+                if let Some(src) = self.infer_type(tail) {
+                    let mode = self.own_return_mode(tail, false);
+                    self.own_agg_sink(tail, mode, &src, dst)?;
+                }
+                self.own_scope_pop()?;
                 self.builder.ins().jump(merge, &[]);
             }
         }
@@ -105,9 +121,9 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
         self.builder.switch_to_block(block);
         self.builder.seal_block(block);
         self.terminated = false;
-        let saved_locals = self.locals.clone();
+        let saved_locals = (self.locals.clone(), self.local_types.clone());
         let res = self.lower_arm_body(body, merge, sink);
-        self.locals = saved_locals;
+        (self.locals, self.local_types) = saved_locals;
         res?;
         if !self.terminated {
             self.builder.ins().jump(merge, &[]);
@@ -175,7 +191,9 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
         let (cond_val, _) = self.lower_scalar_expr(cond)?;
         self.builder.ins().brif(cond_val, body_block, &[], exit, &[]);
         self.loop_stack.push((exit, header));
+        self.own_loop_depths.push(self.own_scopes.len());
         let res = self.lower_branch(body_block, body, header, &mut BranchSink::Stmt);
+        self.own_loop_depths.pop();
         self.loop_stack.pop();
         res?;
         self.builder.seal_block(header);
@@ -216,12 +234,15 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
         let cc = if width.is_signed() { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
         let more = self.builder.ins().icmp(cc, cur, hi);
         self.builder.ins().brif(more, body_block, &[], exit, &[]);
-        let saved_locals = self.locals.clone();
+        let saved_locals = (self.locals.clone(), self.local_types.clone());
         self.locals.insert(var.to_string(), LocalSlot::Scalar { var: index, ty: scalar });
+        self.local_types.insert(var.to_string(), sal_core::ast::TypeExpr::named(format!("{width:?}")));
         self.loop_stack.push((exit, step));
+        self.own_loop_depths.push(self.own_scopes.len());
         let res = self.lower_branch(body_block, body, step, &mut BranchSink::Stmt);
+        self.own_loop_depths.pop();
         self.loop_stack.pop();
-        self.locals = saved_locals;
+        (self.locals, self.local_types) = saved_locals;
         res?;
         self.builder.switch_to_block(step);
         self.builder.seal_block(step);
@@ -253,10 +274,13 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     }
 
     /// `break` jumps to the innermost loop exit; `continue` to its step (or `while` header).
+    // @sace-calls own_drop_from
     pub fn lower_loop_exit(&mut self, is_break: bool) -> Result<(), JitError> {
         let Some(&(exit, cont)) = self.loop_stack.last() else {
             return self.err("`break` / `continue` outside of a loop");
         };
+        let depth = self.own_loop_depths.last().copied().unwrap_or(0);
+        self.own_drop_from(depth)?;
         self.builder.ins().jump(if is_break { exit } else { cont }, &[]);
         self.terminated = true;
         Ok(())

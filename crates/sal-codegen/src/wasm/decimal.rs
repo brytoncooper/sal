@@ -49,7 +49,8 @@ pub fn rt_import_signature(name: &str) -> Option<FuncType> {
             (vec![ValType::I64], vec![ValType::I64])
         }
         "sal_rt_dec_from_scaled" | "sal_rt_dec_add" | "sal_rt_dec_sub" | "sal_rt_dec_mul"
-        | "sal_rt_dec_eq" | "sal_rt_dec_lt" | "sal_rt_dec_cmp" | "sal_rt_dec_release_from" => {
+        | "sal_rt_dec_eq" | "sal_rt_dec_lt" | "sal_rt_dec_cmp" | "sal_rt_dec_release_from"
+        | "sal_rt_dec_hash" => {
             (vec![ValType::I64, ValType::I64], vec![ValType::I64])
         }
         "sal_rt_dec_from_f64" => (vec![ValType::F64], vec![ValType::I64]),

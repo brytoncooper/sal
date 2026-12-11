@@ -4,8 +4,10 @@
 //! with each variant's payload after it, exactly like the Cranelift backends: every scalar takes
 //! one 8-byte slot and nested aggregates are stored inline. `SAL-MIR` additionally stores fixed
 //! `Array<T, N>` values inline as `N` consecutive element slots, so arrays nest inside records,
-//! choices and other arrays. Value cycles (including through arrays) are rejected.
+//! choices and other arrays. `Slice` / `StrSlice` views take three slots. Value cycles
+//! (including through arrays) are rejected.
 
+use super::ty::VIEW_BYTES;
 use super::{MirError, MirModule, MirType};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,6 +52,7 @@ impl Sizer<'_> {
                 let total = stride.checked_mul(len).filter(|t| *t <= MAX_AGG_BYTES).ok_or_else(|| too_big(owner))?;
                 Ok(total.max(8))
             }
+            MirType::Slice(_) | MirType::StrSlice => Ok(VIEW_BYTES),
             _ => Ok(8),
         }
     }

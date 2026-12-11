@@ -1,9 +1,8 @@
 //! Native `test` runner used by `sal test`: every `test` item is compiled as a zero-parameter
 //! `Unit` function (after namespace resolution) and executed through the Cranelift JIT.
 
-use super::{JitBuildState, JitError};
+use super::{JitBuildState, JitError, monomorphize};
 use sal_core::ast::{Item, Module};
-use sal_core::checker::resolve_module;
 use std::time::Instant;
 
 /// Symbol prefix of synthesized test functions; `#` never appears in a SAL identifier.
@@ -15,9 +14,10 @@ pub type TestOutcomes = Vec<(String, Result<(), String>)>;
 /// Compile every `test` item as a zero-parameter `Unit` function and run each one through the
 /// Cranelift JIT in declaration order, returning `(qualified test name, outcome)` pairs.
 /// A failing `assert` / `assertEq` or any runtime trap yields `Err(message)` for that test only.
+// @sace-calls monomorphize
 pub fn run_module_tests_native(sal_mod: &Module) -> Result<TestOutcomes, JitError> {
     let start = Instant::now();
-    let resolved = resolve_module(sal_mod);
+    let resolved = monomorphize(sal_mod)?;
     let mut names = Vec::new();
     let mut items = Vec::with_capacity(resolved.items.len());
     for item in resolved.items {
@@ -79,6 +79,7 @@ mod tests {
             choice_decls: &state.choice_decls, choices: &state.choices, variants: &state.variants,
             func_ids: &func_ids, fn_sigs: &fn_sigs, ptr_ty: state.ptr_ty,
             frontend_config: state.frontend_config, module_uses_decimal: state.module_uses_decimal, mode: ClifTargetMode::Jit,
+            uses_own: state.uses_own,
         };
         let mut cache = BuiltinCache::new(ClifTargetMode::Jit.data_linkage());
         let mut ctx = state.jit_module.make_context();

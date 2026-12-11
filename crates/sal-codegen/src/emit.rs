@@ -9,6 +9,8 @@ mod p111_contract;
 mod p111_lower;
 mod p111_stmt;
 mod p111_walk;
+mod p112;
+mod p112_views;
 mod rust;
 mod st;
 mod swift;
@@ -69,22 +71,53 @@ impl fmt::Display for EmitError {
 
 impl std::error::Error for EmitError {}
 
-pub fn emit_c_with_options(module: &Module, opts: CEmitOptions) -> Result<String, EmitError> {
-    // @sace-calls prepare_module_for_emit
-    let prepared = p111_lower::prepare_module_for_emit(module);
-    // @sace-calls canonical_items
-    let items = crate::canonical_items(&prepared);
-    let ctx = EmitContext::from_module(&items);
-    c::emit_with_options(&items, &ctx, opts)
+/// The monomorphized, branch-lowered module every emitter consumes; monomorphization
+/// failures become a fail-closed [`EmitError::Unsupported`] naming `target`.
+// @sace-calls prepare_module_for_emit
+// @sace-calls unsupported
+fn prepare(module: &Module, target: &'static str) -> Result<Module, EmitError> {
+    p111_lower::prepare_module_for_emit(module).map_err(|e| unsupported(target, e.to_string()))
 }
 
-pub fn emit_module(module: &Module, target: EmitTarget) -> Result<String, EmitError> {
-    // @sace-calls prepare_module_for_emit
-    let prepared = p111_lower::prepare_module_for_emit(module);
+// @sace-calls attach_hash_helpers
+// @sace-calls gate
+// @sace-calls strip_hash_externs
+pub fn emit_c_with_options(module: &Module, opts: CEmitOptions) -> Result<String, EmitError> {
+    // @sace-calls prepare
+    let prepared = prepare(module, "c")?;
     // @sace-calls canonical_items
-    let items = crate::canonical_items(&prepared);
-    let ctx = EmitContext::from_module(&items);
-    match target {
+    let all = crate::canonical_items(&prepared);
+    p112::gate(&all, "c")?;
+    let ctx = EmitContext::from_module(&all);
+    let (items, uses_hash) = p112::strip_hash_externs(&all);
+    let header = opts.emit_header;
+    let code = c::emit_with_options(&items, &ctx, opts)?;
+    Ok(p112::attach_hash_helpers("c", code, p112::HashUse { mix: uses_hash.mix && !header, ..uses_hash }))
+}
+
+// @sace-calls attach_hash_helpers
+// @sace-calls gate
+// @sace-calls strip_hash_externs
+// @sace-calls attach_view_helpers
+// @sace-calls uses_views
+pub fn emit_module(module: &Module, target: EmitTarget) -> Result<String, EmitError> {
+    let name = match target {
+        EmitTarget::C => "c",
+        EmitTarget::Rust => "rust",
+        EmitTarget::Swift => "swift",
+        EmitTarget::Kotlin => "kotlin",
+        EmitTarget::Js => "js",
+        EmitTarget::St => "st",
+        EmitTarget::Wgsl => "wgsl",
+    };
+    // @sace-calls prepare
+    let prepared = prepare(module, name)?;
+    // @sace-calls canonical_items
+    let all = crate::canonical_items(&prepared);
+    p112::gate(&all, name)?;
+    let ctx = EmitContext::from_module(&all);
+    let (items, uses_hash) = p112::strip_hash_externs(&all);
+    let code = match target {
         EmitTarget::C => c::emit(&items, &ctx),
         EmitTarget::Rust => rust::emit(&items, &ctx),
         EmitTarget::Swift => swift::emit(&items, &ctx),
@@ -92,5 +125,7 @@ pub fn emit_module(module: &Module, target: EmitTarget) -> Result<String, EmitEr
         EmitTarget::Js => js::emit(&items, &ctx),
         EmitTarget::St => st::emit(&items, &ctx),
         EmitTarget::Wgsl => wgsl::emit(&items, &ctx),
-    }
+    }?;
+    let code = p112_views::attach_view_helpers(name, code, p112_views::uses_views(&items));
+    Ok(p112::attach_hash_helpers(name, code, uses_hash))
 }

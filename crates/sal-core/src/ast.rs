@@ -4,7 +4,7 @@ mod types;
 
 pub use expr::{BinOp, CallArg, Expr, UnaryOp};
 pub use stmt::{ContractClause, MatchArm, Pattern, Stmt};
-pub use types::{EffectSet, Param, ParamMode, Span, TypeExpr};
+pub use types::{EffectSet, Param, ParamMode, Span, TypeExpr, is_lowercase_ident, is_type_param_name};
 
 use serde::{Deserialize, Serialize};
 
@@ -164,6 +164,9 @@ pub struct Field {
 pub struct RecordDecl {
     pub name: String,
     pub is_must: bool,
+    /// Gleam-style lowercase opaque type parameters (`record Box<a>`).
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub fields: Vec<Field>,
     /// Logical namespace path (`namespace a.b ... end`); empty at top level.
     #[serde(default)]
@@ -183,6 +186,9 @@ pub struct ChoiceVariant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChoiceDecl {
     pub name: String,
+    /// Lowercase opaque type parameters (`choice Pair<a, b>`).
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub variants: Vec<ChoiceVariant>,
     /// Logical namespace path (`namespace a.b ... end`); empty at top level.
     #[serde(default)]
@@ -207,6 +213,10 @@ pub struct InterfaceDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FnSig {
     pub name: String,
+    /// Lowercase opaque type parameters, explicit (`function f<a>`) or inferred in order of
+    /// first appearance in the parameter and return types.
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret: TypeExpr,
     pub effects: EffectSet,
@@ -254,6 +264,7 @@ impl TestDecl {
         FnDecl {
             sig: FnSig {
                 name: self.name.clone(),
+                type_params: Vec::new(),
                 params: Vec::new(),
                 ret: TypeExpr::unit(),
                 effects: self.effects.clone(),

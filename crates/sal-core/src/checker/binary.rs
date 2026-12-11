@@ -2,6 +2,7 @@
 
 use super::bitwise::check_bitwise_binary;
 use super::const_eval::check_const_int_for_type;
+use super::traits::StructuralTrait;
 use super::{FnChecker, table};
 use crate::ast::{BinOp, Expr, Span, TypeExpr};
 
@@ -109,8 +110,16 @@ pub(super) fn check_binary_expr(
                     checker.push(span, format!("cannot compare `{lt}` and `{rt}` with `{op}`"), None);
                     return None;
                 }
-            } else if !checker.table.types_equal(&lt, &rt) || !checker.table.is_numeric_type(&lt) {
-                checker.push(span, format!("ordering `{op}` requires matching numeric types, got `{lt}` and `{rt}`"), None);
+            } else if !checker.table.types_equal(&lt, &rt) {
+                checker.push(span, format!("ordering `{op}` requires matching types, got `{lt}` and `{rt}`"), None);
+                return None;
+            }
+            // Structural `Eq` / `Ord`: never on opaque type parameters, handles or floats
+            // nested in aggregates.
+            // @sace-calls structural_trait_violation
+            let tr = if matches!(op, BinOp::Eq | BinOp::Ne) { StructuralTrait::Eq } else { StructuralTrait::Ord };
+            if let Some(why) = checker.table.structural_trait_violation(&lt, tr) {
+                checker.push(span, format!("cannot apply `{op}` to `{lt}`: {why}"), None);
                 return None;
             }
             Some(TypeExpr::named("Bool"))

@@ -1,12 +1,20 @@
+#[path = "sal_interp_call.rs"]
+mod call;
+
+#[path = "sal_interp_poly.rs"]
+mod poly;
+
+#[path = "sal_interp_struct.rs"]
+mod structural;
+
 use super::{Bindings, Exit, Flow, Frame, Interpreter, boolean, pattern};
 use crate::sal_interp::ops::{
     bit_not, bitwise, cast, decimal_builtin, float_literal, int_literal, make_int, negate,
     numeric, rotate, type_name, type_of,
 };
 use crate::sal_interp::{SalFault, Value, runtime};
-use sal_core::ast::{CallArg, FnSig};
-use sal_core::checker::builtin_fn_sig;
-use sal_core::{BinOp, Expr, Field, Item, MatchArm, ParamMode, Stmt, TypeExpr, UnaryOp};
+use sal_core::ast::CallArg;
+use sal_core::{BinOp, Expr, Item, MatchArm, Stmt, TypeExpr, UnaryOp};
 
 impl<'a> Interpreter<'a> {
     pub(super) fn expr(&mut self, frame: &mut Frame, expr: &Expr, hint: Option<&TypeExpr>) -> Flow {
@@ -33,7 +41,7 @@ impl<'a> Interpreter<'a> {
             Expr::Var(name, _) => match frame.get(name) {
                 Ok(value) => Ok(value.clone()),
                 Err(_) if name == "Unit" => Ok(Value::Unit),
-                Err(_) => return self.call(frame, name, &[], hint),
+                Err(_) => return self.call(frame, name, &[], &[], hint),
             },
             Expr::UnitWrap { expr, unit, .. } => {
                 let base = self.unit_base(unit);
@@ -94,7 +102,9 @@ impl<'a> Interpreter<'a> {
                     .ok_or_else(|| runtime(format!("unknown field {field}"))),
                 _ => Err(runtime("field access requires a record")),
             },
-            Expr::Call { callee, args, .. } => return self.call(frame, callee, args, hint),
+            Expr::Call { callee, args, type_args, .. } => {
+                return self.call(frame, callee, args, type_args, hint);
+            }
             Expr::Old { expr: inner, .. } => {
                 let key = std::ptr::from_ref(expr).addr();
                 // A snapshot that faulted at entry only faults once its branch is reached.
@@ -104,6 +114,7 @@ impl<'a> Interpreter<'a> {
                 return self.expr(
                     &mut Frame {
                         scopes: vec![frame.old.clone()],
+                        subst: frame.subst.clone(),
                         ..Frame::default()
                     },
                     inner,
@@ -162,7 +173,9 @@ impl<'a> Interpreter<'a> {
     ) -> Flow {
         let ret = frame.ret.clone().unwrap_or_else(TypeExpr::unit);
         let (tail, init) = body.split_last().ok_or_else(|| runtime("empty branch"))?;
-        frame.scopes.push(bindings);
+        // @sace-calls enter
+        // @sace-calls leave
+        let saved = frame.enter(bindings);
         let result = match self.statements(frame, init, &ret) {
             Ok(Some(value)) => Err(Exit::Return(value)),
             Ok(None) => match tail {
@@ -175,7 +188,7 @@ impl<'a> Interpreter<'a> {
             },
             Err(exit) => Err(exit),
         };
-        frame.scopes.pop();
+        frame.leave(saved);
         result
     }
     fn unit_base(&self, name: &str) -> Option<&'a TypeExpr> {
@@ -226,79 +239,15 @@ impl<'a> Interpreter<'a> {
         if matches!(op, BinOp::Eq | BinOp::Ne) && (left.integer().is_none() || right.integer().is_none()) {
             return Ok(Value::Bool(self.heap.values_equal(&left, &right) == (op == BinOp::Eq)));
         }
+        // @sace-calls structural_order
+        if let Some(value) = self.structural_order(op, &left, &right)? {
+            return Ok(value);
+        }
         if op.is_bitwise() {
             return Ok(bitwise(op, &left, &right)?);
         }
         Ok(numeric(op, &left, &right)?)
     }
-    fn call(&mut self, frame: &mut Frame, name: &str, args: &[CallArg], hint: Option<&TypeExpr>) -> Flow {
-        // @sace-calls arguments
-        // @sace-calls builtin
-        // @sace-calls fields
-        // @sace-calls invoke
-        // @sace-calls array_set
-        // @sace-calls assert_eq
-        for item in &self.module.items {
-            match item {
-                Item::Record(record) if record.name == name => {
-                    return self
-                        .fields(frame, &record.fields, args)
-                        .map(|fields| Value::Record(name.into(), fields));
-                }
-                Item::Choice(choice) => {
-                    if let Some(variant) = choice.variants.iter().find(|v| v.name == name) {
-                        let mut fields = self.fields(frame, &variant.fields, args)?;
-                        let payload = variant
-                            .fields
-                            .iter()
-                            .filter_map(|f| fields.remove(&f.name))
-                            .collect();
-                        return Ok(Value::Choice(choice.name.clone(), name.into(), payload));
-                    }
-                }
-                Item::Fn(f) if f.sig.name == name => {
-                    let values = self.arguments(frame, &f.sig, args)?;
-                    let (value, params) = self.invoke(f, values)?;
-                    for (arg, param) in args.iter().zip(&f.sig.params) {
-                        if param.mode == ParamMode::Edit {
-                            *frame.place(&arg.expr)? = params
-                                .get(&param.name)
-                                .ok_or_else(|| runtime("missing edit parameter"))?
-                                .clone();
-                        }
-                    }
-                    return Ok(value);
-                }
-                Item::ExternFn(sig) if sig.name == name => {
-                    let values = self.arguments(frame, sig, args)?;
-                    return self.builtin(name, &values);
-                }
-                _ => {}
-            }
-        }
-        if name == "arraySet" {
-            return self.array_set(frame, args);
-        }
-        if let ("assertEq", [lhs, rhs]) = (name, args) {
-            return self.assert_eq(frame, &lhs.expr, &rhs.expr);
-        }
-        // The expected integer type types an untyped value literal; the count follows it.
-        if let ("rotateLeft" | "rotateRight", [value, count]) = (name, args) {
-            let hint = hint.filter(|t| sal_core::IntWidth::from_type_name(type_name(t)).is_some());
-            let value = self.expr(frame, &value.expr, hint)?;
-            let count = self.expr(frame, &count.expr, type_of(&value).as_ref())?;
-            return self.builtin(name, &[value, count]);
-        }
-        let values = if let Some(sig) = builtin_fn_sig(name) {
-            self.arguments(frame, &sig, args)?
-        } else {
-            args.iter()
-                .map(|arg| self.expr(frame, &arg.expr, None))
-                .collect::<Flow<Vec<_>>>()?
-        };
-        self.builtin(name, &values)
-    }
-
     /// `assertEq(lhs, rhs)`: operands share one type (an untyped literal takes its sibling's)
     /// and compare structurally like `==` (`1.0 == 1.00`, `Bytes` by content).
     // @sace-calls takes_sibling_type
@@ -339,22 +288,6 @@ impl<'a> Interpreter<'a> {
         Ok(Value::Unit)
     }
 
-    // @sace-calls expr
-    fn arguments(&mut self, frame: &mut Frame, sig: &FnSig, args: &[CallArg]) -> Flow<Vec<Value>> {
-        args.iter()
-            .zip(&sig.params)
-            .map(|(arg, param)| {
-                if param.mode == ParamMode::Take
-                    && matches!(arg.expr, Expr::Var(..) | Expr::FieldAccess { .. })
-                {
-                    self.step()?;
-                    return Ok(std::mem::replace(frame.place(&arg.expr)?, Value::Unit));
-                }
-                self.expr(frame, &arg.expr, Some(&param.ty))
-            })
-            .collect()
-    }
-
     fn builtin(&mut self, name: &str, args: &[Value]) -> Flow {
         // @sace-calls decimal_builtin
         // @sace-calls heap_call
@@ -393,22 +326,6 @@ impl<'a> Interpreter<'a> {
             (name, _) if name.starts_with("decimal") => decimal_builtin(name, args),
             _ => self.heap.heap_call(name, args),
         }?)
-    }
-    fn fields(&mut self, frame: &mut Frame, fields: &[Field], args: &[CallArg]) -> Flow<Bindings> {
-        args.iter()
-            .enumerate()
-            .map(|(i, arg)| {
-                let field = match &arg.name {
-                    Some(name) => fields.iter().find(|field| field.name == *name),
-                    None => fields.get(i),
-                }
-                .ok_or_else(|| runtime("unknown constructor field"))?;
-                Ok((
-                    field.name.clone(),
-                    self.expr(frame, &arg.expr, Some(&field.ty))?,
-                ))
-            })
-            .collect()
     }
 }
 

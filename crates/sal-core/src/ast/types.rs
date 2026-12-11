@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// 1-based source location span.
@@ -106,6 +106,56 @@ impl TypeExpr {
     pub fn is_secret(&self) -> bool {
         matches!(self, Self::Generic { name, .. } if name == "Secret")
     }
+
+    /// A Gleam-style opaque type parameter: a bare lowercase name (`a`, `elem`).
+    #[must_use]
+    pub fn is_type_param(&self) -> bool {
+        matches!(self, Self::Named(name) if is_type_param_name(name))
+    }
+
+    /// Replaces every type parameter bound in `subst`; unbound names are kept.
+    #[must_use]
+    pub fn substitute(&self, subst: &BTreeMap<String, Self>) -> Self {
+        match self {
+            Self::Named(name) => subst.get(name).cloned().unwrap_or_else(|| self.clone()),
+            Self::Generic { name, args } => Self::Generic {
+                name: name.clone(),
+                args: args.iter().map(|arg| arg.substitute(subst)).collect(),
+            },
+            Self::Array { elem, size } => Self::Array { elem: Box::new(elem.substitute(subst)), size: *size },
+        }
+    }
+
+    /// Appends lowercase type-parameter names in order of first appearance.
+    pub fn collect_type_params(&self, out: &mut Vec<String>) {
+        match self {
+            Self::Named(name) if is_type_param_name(name) && !out.contains(name) => out.push(name.clone()),
+            Self::Named(_) => {}
+            Self::Generic { args, .. } => args.iter().for_each(|arg| arg.collect_type_params(out)),
+            Self::Array { elem, .. } => elem.collect_type_params(out),
+        }
+    }
+
+    /// True if any lowercase type parameter occurs in this type.
+    #[must_use]
+    pub fn has_type_param(&self) -> bool {
+        let mut found = Vec::new();
+        self.collect_type_params(&mut found);
+        !found.is_empty()
+    }
+}
+
+/// True for an identifier starting with a lowercase ASCII letter.
+#[must_use]
+pub fn is_lowercase_ident(s: &str) -> bool {
+    s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+}
+
+/// True for the spelling of an opaque type parameter: a lowercase name that is not a
+/// namespace path (`bank::Account` names a declaration).
+#[must_use]
+pub fn is_type_param_name(s: &str) -> bool {
+    is_lowercase_ident(s) && !s.contains("::")
 }
 
 impl fmt::Display for TypeExpr {

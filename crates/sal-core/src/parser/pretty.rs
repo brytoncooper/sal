@@ -83,9 +83,9 @@ fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
             format!("{lhs} {op} {rhs}")
         }
         Expr::FieldAccess { base, field, .. } => format!("{}.{field}", postfix_base(base)),
-        Expr::Call { callee, args, .. } => {
+        Expr::Call { callee, args, type_args, .. } => {
             let a = format_call_args(args);
-            format!("{callee}({a})")
+            format!("{callee}{}({a})", type_list(type_args))
         }
         Expr::MethodCall {
             receiver,
@@ -249,6 +249,16 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
     }
 }
 
+/// `<a, b>` for type parameters or arguments; empty when there are none. Written tight
+/// against the name so it never reads as a spaced `<` comparison.
+fn type_list<T: std::fmt::Display>(items: &[T]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    format!("<{}>", items.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+}
+
+// @sace-calls type_list
 pub fn render_signature(sig: &FnSig) -> String {
     let params: Vec<String> = sig
         .params
@@ -260,8 +270,9 @@ pub fn render_signature(sig: &FnSig) -> String {
         })
         .collect();
     format!(
-        "function {}({}) returns {} effects {}",
+        "function {}{}({}) returns {} effects {}",
         sig.name,
+        type_list(&sig.type_params),
         params.join(", "),
         sig.ret,
         sig.effects
@@ -282,6 +293,7 @@ pub fn render_item(item: &Item) -> String {
     }
 }
 
+// @sace-calls type_list
 fn render_item_body(item: &Item) -> String {
     let mut out = String::new();
     match item {
@@ -290,14 +302,14 @@ fn render_item_body(item: &Item) -> String {
         }
         Item::Record(r) => {
             let prefix = if r.is_must { "must record" } else { "record" };
-            let _ = writeln!(out, "{prefix} {}", r.name);
+            let _ = writeln!(out, "{prefix} {}{}", r.name, type_list(&r.type_params));
             for f in &r.fields {
                 let _ = writeln!(out, "  {}: {}", f.name, f.ty);
             }
             out.push_str("end\n");
         }
         Item::Choice(c) => {
-            let _ = writeln!(out, "choice {}", c.name);
+            let _ = writeln!(out, "choice {}{}", c.name, type_list(&c.type_params));
             for v in &c.variants {
                 if v.fields.is_empty() {
                     let _ = writeln!(out, "  {}", v.name);

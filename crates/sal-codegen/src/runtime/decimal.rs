@@ -257,6 +257,28 @@ pub extern "C" fn sal_rt_dec_to_int(handle: i64) -> i64 {
     })
 }
 
+/// Fold a `Decimal128` handle into structural hash accumulator `acc`, matching the reference
+/// interpreter word for word: trailing decimal zeros are stripped from the full `i128`
+/// mantissa (so `1.0`, `1.00` and `1` agree, zero hashes as `(0, 0)` and no mantissa ever
+/// overflows), then `[mantissa_lo, mantissa_hi, scale]` are mixed with `sal_rt_hash_mix`.
+/// An invalid handle hashes like zero and sets the sticky arithmetic error flag.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_dec_hash(acc: i64, handle: i64) -> i64 {
+    let parts = with_state(|st| st.decimals.get(&handle).map(|d| (d.mantissa(), d.scale())));
+    let (mut mantissa, mut scale) = parts.unwrap_or_else(|| {
+        set_arith_error_flag();
+        (0, 0)
+    });
+    while scale > 0 && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    let bits = mantissa.cast_unsigned();
+    let low = u64::try_from(bits & u128::from(u64::MAX)).unwrap_or(0).cast_signed();
+    let high = u64::try_from(bits >> 64).unwrap_or(0).cast_signed();
+    [low, high, i64::from(scale)].into_iter().fold(acc, |h, word| super::sal_rt_hash_mix(h, word))
+}
+
 /// Truncate a `Decimal128` handle toward zero into `u64` (returned as bit-identical `i64`;
 /// sets sticky arithmetic error and returns `0` if invalid or outside `[0, u64::MAX]`).
 #[unsafe(no_mangle)]

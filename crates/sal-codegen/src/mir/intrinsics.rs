@@ -80,10 +80,15 @@ impl FnLower<'_, '_> {
     /// `Ok(None)` if `callee` is not an intrinsic.
     // @sace-calls lower_index
     // @sace-calls lower_assert_eq
+    // @sace-calls read_value
+    // @sace-calls owned_value
+    // @sace-calls set_owned_elem
     pub(super) fn lower_intrinsic(&mut self, callee: &str, args: &[CallArg], hint: Option<&MirType>) -> Result<Option<MirExpr>, MirError> {
         let value = match (callee, args) {
             ("arrayLength", [a]) => {
                 let arr = self.lower_expr(&a.expr, None)?;
+                // A fresh owning array (`arrayLength([own(1), own(2)])`) is parked and dropped.
+                let arr = self.read_value(arr);
                 let MirType::Array(_, len) = arr.ty else { return self.err(format!("`arrayLength` expects an Array, got {:?}", arr.ty)) };
                 // Only a plain local path is free to skip: calls, reads and traps must still run.
                 if !is_local_path(&arr) {
@@ -92,7 +97,8 @@ impl FnLower<'_, '_> {
                 MirExpr::new(INT64, MirExprKind::Int(i128::try_from(len).unwrap_or(i128::MAX)))
             }
             ("arrayGet", [a, i]) => {
-                let mut arr = self.lower_expr(&a.expr, None)?;
+                let arr = self.lower_expr(&a.expr, None)?;
+                let mut arr = self.read_value(arr);
                 let MirType::Array(elem, _) = arr.ty.clone() else { return self.err(format!("`arrayGet` expects an Array, got {:?}", arr.ty)) };
                 // MVS: an effectful index (e.g. `mutate(edit arr)`) must not change the array
                 // value already read, so snapshot it first even when the index has no preamble.
@@ -110,11 +116,16 @@ impl FnLower<'_, '_> {
                 let index = self.lower_index(&i.expr)?;
                 let mark = self.pre.len();
                 let value = self.lower_expr(&v.expr, Some(&elem))?;
+                let value = self.owned_value(value);
                 if value.ty != *elem {
                     return self.err(format!("`arraySet` value expects {elem:?}, got {:?}", value.ty));
                 }
                 let index = self.spill_at(mark, index);
-                self.pre.push(MirStmt::ArraySet { place, index, value });
+                if self.owning(&elem) {
+                    self.set_owned_elem(place, index, value)?;
+                } else {
+                    self.pre.push(MirStmt::ArraySet { place, index, value });
+                }
                 unit()
             }
             ("rotateLeft" | "rotateRight", [v, c]) => {
@@ -142,6 +153,35 @@ impl FnLower<'_, '_> {
         Ok(Some(value))
     }
 
+    /// The current value of `place` (`x`, `x.a.b`) as a read of `Local` folded through `Field`s.
+    fn place_value(&self, place: &MirPlace) -> Result<MirExpr, MirError> {
+        let root = self.scopes.iter().rev().find_map(|s| s.values().find(|(l, _)| *l == place.local)).map(|(_, t)| t.clone());
+        let Some(mut ty) = root else { return self.err(format!("unknown `arraySet` place `{}`", place.local)) };
+        let mut e = MirExpr::new(ty.clone(), MirExprKind::Local(place.local.clone()));
+        for field in &place.fields {
+            let Some(f) = self.m.tys.record_field(&ty, field) else { return self.err(format!("place has no field `.{field}`")) };
+            ty = f.ty.clone();
+            e = MirExpr::new(ty.clone(), MirExprKind::Field { base: Box::new(e), field: field.clone() });
+        }
+        Ok(e)
+    }
+
+    // @sace-calls spill_value
+    // @sace-calls place_value
+    /// `arraySet` of an element holding `Own` boxes (a local or record-field array): index, then value (both bound), then the
+    /// old element is copied out (the bounds check), replaced, and dropped.
+    fn set_owned_elem(&mut self, place: MirPlace, index: MirExpr, value: MirExpr) -> Result<(), MirError> {
+        let (index, value) = (self.spill_value(index), self.spill_value(value));
+        let array = self.place_value(&place)?;
+        let old = self.fresh("$old");
+        let get = MirExpr::new(value.ty.clone(), MirExprKind::ArrayGet { array: Box::new(array), index: Box::new(index.clone()) });
+        let slot = MirPlace { local: old.clone(), fields: Vec::new(), ty: value.ty.clone() };
+        self.pre.push(MirStmt::Let { name: old, ty: value.ty.clone(), value: get });
+        self.pre.push(MirStmt::ArraySet { place, index, value });
+        self.pre.push(MirStmt::Drop(slot));
+        Ok(())
+    }
+
     // @sace-calls is_index_type
     /// Array index typed like the checker: an untyped literal is `Int`.
     fn lower_index(&mut self, e: &Expr) -> Result<MirExpr, MirError> {
@@ -153,17 +193,24 @@ impl FnLower<'_, '_> {
     }
 
     // @sace-calls spill_exprs
-    /// `[e0, e1, ...]` typed by the expected `Array<T, N>` or else by its first element.
+    // @sace-calls owned_value
+    // @sace-calls hold_sibling
+    // @sace-calls adopt_siblings
+    /// `[e0, e1, ...]` typed by the expected `Array<T, N>` or else by its first element; owning
+    /// elements are held in `$sib` slots until the literal is built (see `hold_sibling`).
     pub(super) fn lower_array_lit(&mut self, elements: &[Expr], hint: Option<&MirType>) -> Result<MirExpr, MirError> {
         let mut elem = match hint {
             Some(MirType::Array(elem, _)) => Some((**elem).clone()),
             _ => None,
         };
         let mut values: Vec<MirExpr> = Vec::with_capacity(elements.len());
-        for e in elements {
+        let mut held = Vec::new();
+        for (idx, e) in elements.iter().enumerate() {
             let mark = self.pre.len();
             let v = self.lower_expr(e, elem.as_ref())?;
+            let v = self.owned_value(v);
             self.spill_exprs(mark, values.iter_mut());
+            let v = if idx + 1 < elements.len() { self.hold_sibling(v, &mut held) } else { v };
             match &elem {
                 Some(want) if *want != v.ty => return self.err(format!("array literal element {:?} mismatches {want:?}", v.ty)),
                 Some(_) => {}
@@ -171,6 +218,7 @@ impl FnLower<'_, '_> {
             }
             values.push(v);
         }
+        self.adopt_siblings(&held);
         let Some(elem) = elem else { return self.err("array literal needs at least one element") };
         Ok(MirExpr::new(MirType::Array(Box::new(elem), values.len()), MirExprKind::ArrayLit(values)))
     }
@@ -234,9 +282,11 @@ impl FnLower<'_, '_> {
     /// are stable); loops and payload matches it needs are pushed onto the preamble.
     fn not_equal(&mut self, a: &MirExpr, b: &MirExpr) -> Result<MirExpr, MirError> {
         match &a.ty {
-            MirType::Int(_) | MirType::Float32 | MirType::Float64 | MirType::Decimal | MirType::Bool => {
+            MirType::Int(_) | MirType::Float32 | MirType::Float64 | MirType::Decimal | MirType::Bool | MirType::Handle => {
                 Ok(binary(BinOp::Ne, MirType::Bool, a.clone(), b.clone()))
             }
+            // A pool `Id<T>` is one generation-tagged word: equal ids are equal words.
+            MirType::Container(family, _) if family == "Id" => Ok(binary(BinOp::Ne, MirType::Bool, a.clone(), b.clone())),
             MirType::Unit => Ok(bool_lit(false)),
             MirType::String => {
                 let eq = self.runtime("stringEquals", vec![a.clone(), b.clone()], MirType::Bool)?;

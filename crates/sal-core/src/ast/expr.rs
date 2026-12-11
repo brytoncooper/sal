@@ -111,6 +111,9 @@ pub enum Expr {
         callee: String,
         args: Vec<CallArg>,
         span: Span,
+        /// Explicit call or constructor type arguments (`f<Int32>(x)`, `Box<Int32>(value: 1)`).
+        #[serde(default)]
+        type_args: Vec<TypeExpr>,
     },
     MethodCall {
         receiver: Box<Expr>,

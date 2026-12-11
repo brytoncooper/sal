@@ -1,15 +1,16 @@
 //! Phase 1.1.1 Swift lowering: exact `&` / `|` / `^` / `~`, checked shifts and rotates
 //! (generic helpers trap unless `0 <= n < T.bitWidth`, then use the masking `&<<` / `&>>`,
 //! which are arithmetic for signed and logical for unsigned values), bounds-checked
-//! value-type arrays and `preconditionFailure` assertions.
+//! value-type arrays, `preconditionFailure` assertions and the `SalEq` value equality.
 
 #![forbid(unsafe_code)]
 
-use super::TARGET;
 use super::swift_expr::emit_swift_expr;
+use super::{TARGET, swift_ident};
 use crate::emit::{EmitContext, EmitError, unsupported};
-use sal_core::ast::{BinOp, CallArg, Expr, Span, TypeExpr};
+use sal_core::ast::{BinOp, CallArg, Expr, Item, Span, TypeExpr};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// Generic runtime helpers appended to the integer runtime.
 pub const SWIFT_P111_RT: &str = "\
@@ -33,6 +34,97 @@ private func salIdx<C: BinaryInteger>(_ i: C, _ n: Int) -> Int {
 private func salAssert(_ c: Bool) { if !c { preconditionFailure(\"SAL assertion failed\") } }
 
 ";
+
+/// SAL value equality. Swift's `Array ==` short-circuits on a shared buffer (so `[nan] == itself`
+/// at any nesting depth, and through synthesized `Equatable` record fields) and `String ==`
+/// uses Unicode canonical equivalence (NFC `\u{e9}` == NFD `e\u{301}`), whereas SAL compares
+/// IEEE values element-wise and text by UTF-8 bytes on every backend.
+const SWIFT_SAL_EQ: &str = "\
+protocol SalEq { func salEq(_ other: Self) -> Bool }
+protocol SalEqScalar: SalEq, Equatable {}
+extension SalEqScalar { func salEq(_ other: Self) -> Bool { self == other } }
+extension Int8: SalEqScalar {}
+extension Int16: SalEqScalar {}
+extension Int32: SalEqScalar {}
+extension Int64: SalEqScalar {}
+extension UInt8: SalEqScalar {}
+extension UInt16: SalEqScalar {}
+extension UInt32: SalEqScalar {}
+extension UInt64: SalEqScalar {}
+extension Double: SalEqScalar {}
+extension Float: SalEqScalar {}
+extension Bool: SalEqScalar {}
+extension String: SalEq { func salEq(_ other: String) -> Bool { self.utf8.elementsEqual(other.utf8) } }
+extension Array: SalEq where Element: SalEq {
+    func salEq(_ other: [Element]) -> Bool { count == other.count && zip(self, other).allSatisfy { $0.salEq($1) } }
+}
+extension ArraySlice: SalEq where Element: SalEq {
+    func salEq(_ other: ArraySlice<Element>) -> Bool { count == other.count && zip(self, other).allSatisfy { $0.salEq($1) } }
+}
+";
+
+/// The `SalEq` protocol and its scalar / `String` / array conformances (`Decimal` too when
+/// Foundation is imported).
+pub fn emit_swift_sal_eq_rt(out: &mut String, uses_dec: bool) {
+    out.push_str(SWIFT_SAL_EQ);
+    if uses_dec {
+        out.push_str("extension Decimal: SalEqScalar {}\n");
+    }
+    out.push('\n');
+}
+
+/// The field-wise `SalEq` conformance of a generated `struct` / `enum` (other items: nothing).
+pub fn emit_swift_sal_eq_conformance(out: &mut String, item: &Item) {
+    let (name, body) = match item {
+        Item::Record(r) => {
+            let fields: Vec<String> = r.fields.iter().map(|f| swift_ident(&f.name)).map(|f| format!("self.{f}.salEq(other.{f})")).collect();
+            let all = if fields.is_empty() { "true".to_string() } else { fields.join(" && ") };
+            (&r.name, format!("        return {all}\n"))
+        }
+        Item::Choice(c) => {
+            let mut arms = String::from("        switch (self, other) {\n");
+            for v in &c.variants {
+                let vname = swift_ident(&v.name);
+                if v.fields.is_empty() {
+                    let _ = writeln!(arms, "        case (.{vname}, .{vname}): return true");
+                    continue;
+                }
+                let side = |p: &str| (0..v.fields.len()).map(|k| format!("{p}{k}")).collect::<Vec<_>>().join(", ");
+                let eqs: Vec<String> = (0..v.fields.len()).map(|k| format!("l{k}.salEq(r{k})")).collect();
+                let _ = writeln!(arms, "        case let (.{vname}({}), .{vname}({})): return {}", side("l"), side("r"), eqs.join(" && "));
+            }
+            if c.variants.len() > 1 {
+                arms.push_str("        default: return false\n");
+            }
+            (&c.name, arms + "        }\n")
+        }
+        _ => return,
+    };
+    let ty = swift_ident(name);
+    let _ = write!(out, "extension {ty}: SalEq {{\n    func salEq(_ other: {ty}) -> Bool {{\n{body}    }}\n}}\n\n");
+}
+
+/// SAL `==` / `!=` through `salEq` (arrays, `String`, records, choices) and `String` ordering
+/// by UTF-8 bytes over rendered operands; `None` for operators Swift's own `==` / `<` match.
+pub fn swift_value_compare(op: BinOp, ty: Option<&TypeExpr>, l: &str, r: &str, ctx: &EmitContext) -> Option<String> {
+    let base = ctx.resolve_base(ty?);
+    let text = matches!(base, TypeExpr::Named(n) if n == "String");
+    let aggregate = match base {
+        TypeExpr::Array { .. } => true,
+        TypeExpr::Named(n) => ctx.records.contains_key(n) || ctx.choices.contains_key(n),
+        TypeExpr::Generic { .. } => false,
+    };
+    let lt = |a: &str, b: &str| format!("({a}).utf8.lexicographicallyPrecedes(({b}).utf8)");
+    Some(match op {
+        BinOp::Eq if text || aggregate => format!("(({l}).salEq({r}))"),
+        BinOp::Ne if text || aggregate => format!("(!({l}).salEq({r}))"),
+        BinOp::Lt if text => format!("({})", lt(l, r)),
+        BinOp::Gt if text => format!("({})", lt(r, l)),
+        BinOp::Le if text => format!("(!{})", lt(r, l)),
+        BinOp::Ge if text => format!("(!{})", lt(l, r)),
+        _ => return None,
+    })
+}
 
 type Locals = BTreeMap<String, TypeExpr>;
 
@@ -111,6 +203,10 @@ pub fn emit_swift_p111_call(
     ctx: &EmitContext,
     locals: &Locals,
 ) -> Option<Result<String, EmitError>> {
+    // @sace-calls emit_view_call
+    if let Some(res) = crate::emit::p112_views::emit_view_call(TARGET, callee, args, ctx, locals, &mut |e, t, _| emit_swift_expr(e, t, ctx, locals)) {
+        return Some(res);
+    }
     let int = TypeExpr::named("Int");
     let run = || -> Result<String, EmitError> {
         match (callee, args) {

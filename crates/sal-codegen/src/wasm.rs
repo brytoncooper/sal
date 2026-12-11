@@ -16,6 +16,7 @@ mod layout;
 mod lower;
 mod lower_ctrl;
 mod numeric;
+mod p112;
 
 use decimal::{rt_import_signature, wasm_module_uses_decimal};
 use encode::{
@@ -128,6 +129,7 @@ impl<'a> WasmEnv<'a> {
         peel_unit_with(ty, &self.units)
     }
 
+    // @sace-calls slice_record
     pub fn lookup_agg(&self, ty: &TypeExpr) -> Option<AggKind> {
         match self.peel_unit(ty) {
             TypeExpr::Array { elem, size } => {
@@ -139,6 +141,9 @@ impl<'a> WasmEnv<'a> {
             }
             TypeExpr::Named(n) if self.shapes.contains_key(n) => Some(AggKind::Record(n.clone())),
             TypeExpr::Named(n) if self.choices.contains_key(n) => Some(AggKind::Choice(n.clone())),
+            TypeExpr::Generic { name, args } if name == "Slice" && args.len() == 1 => {
+                p112::slice_record(self.scalar_kind(&args[0])?).map(AggKind::Record)
+            }
             _ => None,
         }
     }
@@ -147,6 +152,7 @@ impl<'a> WasmEnv<'a> {
         scalar_kind_with(ty, &self.units)
     }
 
+    // @sace-calls heap_note
     pub fn classify_type(&self, ty: &TypeExpr) -> Result<WasmType, WasmError> {
         if let Some(agg) = self.lookup_agg(ty) {
             return Ok(WasmType::Agg(agg));
@@ -154,9 +160,10 @@ impl<'a> WasmEnv<'a> {
         if let Some(scalar) = self.scalar_kind(ty) {
             return Ok(WasmType::Scalar(scalar));
         }
+        let why = self.heap_note(ty);
         Err(WasmError::Lower {
             function: "<type>".to_string(),
-            message: format!("unsupported WASM type `{ty}`"),
+            message: format!("unsupported WASM type `{ty}`{why}"),
         })
     }
 
@@ -196,6 +203,7 @@ impl<'a> WasmEnv<'a> {
         }
     }
 
+    // @sace-calls heap_note
     pub fn classify_ret(&self, fn_name: &str, ty: &TypeExpr) -> Result<RetShape, WasmError> {
         if let Some(agg) = self.lookup_agg(ty) {
             return Ok(RetShape::Sret(agg));
@@ -207,10 +215,11 @@ impl<'a> WasmEnv<'a> {
             .map(RetShape::Scalar)
             .ok_or_else(|| WasmError::Lower {
                 function: fn_name.to_string(),
-                message: format!("unsupported WASM return type `{ty}`"),
+                message: format!("unsupported WASM return type `{ty}`{}", self.heap_note(ty)),
             })
     }
 
+        // @sace-calls heap_note
         pub fn classify_arg(
         &self,
         fn_name: &str,
@@ -230,7 +239,7 @@ impl<'a> WasmEnv<'a> {
             Some(vt) => Ok(vt),
             None => Err(WasmError::Lower {
                 function: fn_name.to_string(),
-                message: format!("unsupported WASM parameter type `{ty}`"),
+                message: format!("unsupported WASM parameter type `{ty}`{}", self.heap_note(ty)),
             }),
         }
     }
@@ -256,6 +265,7 @@ impl<'a> WasmEnv<'a> {
         Ok((FuncType { params, results }, ret))
     }
 
+    // @sace-calls slice_shapes
     pub fn emit_artifact(
         &mut self,
         record_decls: &[&RecordDecl],
@@ -268,6 +278,7 @@ impl<'a> WasmEnv<'a> {
         self.shapes = layouts.shapes;
         self.choices = layouts.choices;
         self.variants = layouts.variants;
+        self.shapes.extend(p112::slice_shapes());
         for sig in extern_decls {
             if let Ok((func_type, ret)) = self.extern_sig_func_type(&sig.name, sig) {
                 self.extern_fns
@@ -384,11 +395,16 @@ impl<'a> WasmEnv<'a> {
 }
 
 /// Compile a type-checked SAL [`Module`] directly to a WebAssembly 1.0 binary.
-/// Namespaces are resolved first (exports keep their qualified `a::b::name`) and `test`
-/// items are skipped.
+/// Namespaces are resolved and generics monomorphized first (exports keep their qualified
+/// `a::b::name`) and `test` items are skipped.
 pub fn compile_module_wasm(module: &Module) -> Result<WasmArtifact, WasmError> {
     let start = Instant::now();
-    let resolved = sal_core::checker::resolve_module(module);
+    let resolved = crate::mono::monomorphize_module(module).map_err(|e| match e {
+        crate::MonoError::Type { symbol, message } | crate::MonoError::Limit { symbol, message } => {
+            WasmError::Lower { function: symbol, message: format!("monomorphization: {message}") }
+        }
+        crate::MonoError::Module(message) => WasmError::Module(format!("monomorphization: {message}")),
+    })?;
     let module = &resolved;
     let mut units: BTreeMap<String, TypeExpr> = BTreeMap::new();
     let mut record_decls: Vec<&RecordDecl> = Vec::new();

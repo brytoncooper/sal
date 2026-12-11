@@ -4,7 +4,9 @@
 //! declared types, effects, constructs, builtins, and the call graph without type inference,
 //! so a backend remains the final authority on expression-level typing.
 
+mod lowering;
 mod scan;
+mod structural;
 
 use super::SymbolTable;
 use crate::ast::{ContractClause, Item, Module};
@@ -62,7 +64,7 @@ impl TargetId {
     }
 }
 
-/// Source emitters, none of which lower generic types or interfaces.
+/// Source emitters, none of which lower interfaces, heap-runtime types, `Secret<T>` or `Id<T>`.
 const EMITTED: &[TargetId] = &[
     TargetId::C11, TargetId::Rust, TargetId::Swift, TargetId::Kotlin, TargetId::Js, TargetId::Wgsl,
     TargetId::St,
@@ -311,6 +313,7 @@ pub fn analyze_module_targets(module: &Module) -> ModuleTargetReport {
 // @sace-calls use_choice
 // @sace-calls use_stmts
 // @sace-calls use_expr
+// @sace-calls use_builtin
 // @sace-calls as_fn
 fn scan_symbol(item: &Item, table: &SymbolTable) -> Node {
     let mut node = Node::default();
@@ -329,12 +332,15 @@ fn scan_symbol(item: &Item, table: &SymbolTable) -> Node {
             }
         }
         Item::Fn(f) => {
+            // Generic functions and records lower everywhere through monomorphization.
             node.use_sig(&f.sig, table);
             for clause in &f.contracts {
                 let (ContractClause::Requires(e, _) | ContractClause::Ensures(e, _)) = clause;
                 node.use_expr(e, table);
             }
             node.use_stmts(&f.body, table);
+            // @sace-calls implied_builtins
+            structural::implied_builtins(f, table).into_iter().for_each(|b| node.use_builtin(b));
         }
         Item::Test(t) => {
             // `sal test` runs test items on the Native JIT; no other target exports them.
@@ -342,8 +348,11 @@ fn scan_symbol(item: &Item, table: &SymbolTable) -> Node {
             let exported: Vec<TargetId> =
                 TargetId::ALL.into_iter().filter(|t| *t != TargetId::Native).collect();
             node.reject(&exported, &reason);
-            node.use_sig(&t.as_fn().sig, table);
+            let decl = t.as_fn();
+            node.use_sig(&decl.sig, table);
             node.use_stmts(&t.body, table);
+            // @sace-calls implied_builtins
+            structural::implied_builtins(&decl, table).into_iter().for_each(|b| node.use_builtin(b));
         }
         Item::ExternFn(sig) => {
             use TargetId::{Js, Rust, St, Wgsl};

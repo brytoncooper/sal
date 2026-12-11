@@ -7,6 +7,9 @@ mod c_ops;
 #[path = "c_p111.rs"]
 mod c_p111;
 
+#[path = "c_p112.rs"]
+mod c_p112;
+
 #[path = "c_runtime.rs"]
 mod c_runtime;
 
@@ -360,6 +363,12 @@ pub fn emit_with_options(
             _ => {}
         }
     }
+    // The structural-hash externs are stripped from `items`; `sal_rt_dec_hash` is defined here,
+    // after the record typedefs and once `SalDecimal` is in the preamble.
+    if !opts.emit_header && ctx.functions.contains_key(super::p112::DEC_HASH) {
+        uses.uses_decimal = true;
+        body.push_str(super::p112::C_DEC_HASH);
+    }
     for &item in items {
         if let Item::ExternFn(sig) = item {
             let (ret, params) = (c_type(&sig.ret, ctx, &mut uses)?, c_param_list(sig, ctx, &mut uses)?);
@@ -383,6 +392,10 @@ pub fn emit_with_options(
                  __extension__ typedef unsigned __int128 sal_u128;\n\
                  typedef struct { sal_i128 mantissa; uint8_t scale; } SalDecimal;\n\n",
             );
+        }
+        for typedef in &uses.slice_typedefs {
+            hdr.push_str(typedef);
+            hdr.push('\n');
         }
         if opts.fault_flag {
             hdr.push_str("extern int sal_fault;\nextern int sal_fault_code;\n\n");

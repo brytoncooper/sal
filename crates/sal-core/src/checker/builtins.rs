@@ -1,6 +1,7 @@
 use super::arrays::{check_array_index, check_array_set};
 use super::binary::check_binary_operands;
 use super::exprs::expr_contains_try;
+use super::traits::StructuralTrait;
 use super::{FnChecker, effects_from, table};
 use crate::ast::{CallArg, Expr, FnSig, Param, ParamMode, Span, TypeExpr};
 use crate::builtins::lookup_builtin;
@@ -11,6 +12,7 @@ pub fn builtin_fn_sig(name: &str) -> Option<FnSig> {
     let span = Span::default();
     Some(FnSig {
         name: spec.name.to_string(),
+        type_params: Vec::new(),
         namespace: Vec::new(),
         visibility: crate::ast::Visibility::Public,
         params: spec
@@ -56,9 +58,12 @@ fn check_builtin_variant_payload(
             None,
         );
     }
-    match (&arg.mode, &arg.expr) {
+    let payload = match (&arg.mode, &arg.expr) {
         (ParamMode::Take, Expr::Var(vname, vspan)) => {
-            let ty = checker.check_var(vname, *vspan, true, expected_inner);
+            // @sace-calls check_take_var
+            let ty = checker.check_take_var(vname, *vspan, arg.span, expected_inner);
+            // @sace-calls check_not_borrowed
+            checker.check_not_borrowed(vname, arg.span, "move (`take`)");
             if !checker.in_contract
                 && let Some(b) = checker.locals.get(vname)
             {
@@ -76,7 +81,16 @@ fn check_builtin_variant_payload(
             checker.check_expr_for_sink(&arg.expr, expected_inner)
         }
         _ => checker.check_expr_for_sink(&arg.expr, expected_inner),
+    }?;
+    if !checker.table.type_may_escape(&payload) {
+        checker.push(
+            arg.span,
+            format!("`{callee}` cannot hold borrowed view `{payload}` (it never escapes its owner)"),
+            None,
+        );
+        return None;
     }
+    Some(payload)
 }
 
 /// Type-check bare built-in `Option`/`Result` variant identifiers (`None`, or invalid bare `Some`/`Ok`/`Err`).
@@ -328,6 +342,9 @@ pub(super) fn check_assert_builtin_call(
                 );
             } else if !checker.table.types_equal(&l, &r) {
                 checker.push(span, format!("`assertEq` operands must have the same type, got `{l}` and `{r}`"), None);
+            } else if let Some(why) = checker.table.structural_trait_violation(&l, StructuralTrait::Eq) {
+                // @sace-calls structural_trait_violation
+                checker.push(span, format!("cannot `assertEq` values of type `{l}`: {why}"), None);
             }
         }
     }

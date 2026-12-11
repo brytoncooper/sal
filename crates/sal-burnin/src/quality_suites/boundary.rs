@@ -63,6 +63,8 @@ fn integer_case(source: &str, expected: &EvalOutcome, heap: bool) -> Result<(), 
                     "unknown call target `stringLength`",
                     "unknown call target `listNew`",
                     "unknown call target `mapNew`",
+                    "`listNew` needs the SAL heap runtime (`Own` boxes, containers, `List` slices, `StrSlice`), which WebAssembly 1.0 builds do not link",
+                    "`mapNew` needs the SAL heap runtime (`Own` boxes, containers, `List` slices, `StrSlice`), which WebAssembly 1.0 builds do not link",
                     "unsupported local binding type `Bytes` for `bytes` in WebAssembly 1.0",
                 ]
                 .contains(&message.as_str()) =>

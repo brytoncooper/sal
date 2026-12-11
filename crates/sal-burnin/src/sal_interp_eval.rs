@@ -8,6 +8,7 @@ use sal_core::{ContractClause, Expr, FnDecl, Item, Module, Pattern, Stmt, TypeEx
 use std::collections::BTreeMap;
 
 type Bindings = BTreeMap<String, Value>;
+type Types = BTreeMap<String, TypeExpr>;
 type Flow<T = Value> = Result<T, Exit>;
 
 enum Exit {
@@ -41,6 +42,10 @@ struct Frame {
     old_snapshots: BTreeMap<usize, Eval<Value>>,
     /// Return type of the running function, for `return` inside branch expressions.
     ret: Option<TypeExpr>,
+    /// Type-parameter bindings of the running generic instantiation.
+    subst: Types,
+    /// Declared (instantiated) types of parameters and annotated `let`s in scope.
+    types: Types,
 }
 
 impl Frame {
@@ -55,6 +60,17 @@ impl Frame {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, value);
         }
+    }
+    /// Opens a scope; its bindings hide outer static types until `leave` restores them.
+    fn enter(&mut self, bindings: Bindings) -> Types {
+        let saved = self.types.clone();
+        bindings.keys().for_each(|name| drop(self.types.remove(name)));
+        self.scopes.push(bindings);
+        saved
+    }
+    fn leave(&mut self, saved: Types) {
+        self.scopes.pop();
+        self.types = saved;
     }
     fn place(&mut self, target: &Expr) -> Eval<&mut Value> {
         match target {
@@ -123,7 +139,7 @@ impl<'a> Interpreter<'a> {
                 }
             })
             .collect();
-        Ok(match interpreter.invoke(entry, args) {
+        Ok(match interpreter.invoke(entry, args, Types::new()) {
             Ok((value, _)) => EvalOutcome::Value(interpreter.heap.value_to_host(value)),
             Err(fault) => EvalOutcome::Fault(fault),
         })
@@ -133,7 +149,7 @@ impl<'a> Interpreter<'a> {
         self.fuel = self.fuel.checked_sub(1).ok_or(SalFault::FuelExhausted)?;
         Ok(())
     }
-    fn invoke(&mut self, function: &FnDecl, args: Vec<Value>) -> Eval<(Value, Bindings)> {
+    fn invoke(&mut self, function: &FnDecl, args: Vec<Value>, subst: Types) -> Eval<(Value, Bindings)> {
         // @sace-calls function_body
         self.step()?;
         // Bound the host stack as well as the total work.
@@ -141,11 +157,11 @@ impl<'a> Interpreter<'a> {
             return Err(SalFault::FuelExhausted);
         }
         self.depth += 1;
-        let result = self.function_body(function, args);
+        let result = self.function_body(function, args, subst);
         self.depth -= 1;
         result
     }
-    fn function_body(&mut self, f: &FnDecl, args: Vec<Value>) -> Eval<(Value, Bindings)> {
+    fn function_body(&mut self, f: &FnDecl, args: Vec<Value>, subst: Types) -> Eval<(Value, Bindings)> {
         let params: Bindings = f
             .sig
             .params
@@ -153,12 +169,10 @@ impl<'a> Interpreter<'a> {
             .map(|param| param.name.clone())
             .zip(args)
             .collect();
-        let mut frame = Frame {
-            old: params.clone(),
-            scopes: vec![params],
-            old_snapshots: BTreeMap::new(),
-            ret: Some(f.sig.ret.clone()),
-        };
+        let types = f.sig.params.iter().map(|p| (p.name.clone(), p.ty.substitute(&subst))).collect();
+        let ret = f.sig.ret.substitute(&subst);
+        let mut frame =
+            Frame { old: params.clone(), scopes: vec![params], old_snapshots: BTreeMap::new(), ret: Some(ret.clone()), subst, types };
         for clause in &f.contracts {
             if let ContractClause::Requires(expr, _) = clause
                 && !boolean(
@@ -225,14 +239,12 @@ impl<'a> Interpreter<'a> {
         // @sace-calls contract_fault
         // @sace-calls block
         // @sace-calls stmt_value
-        let value = match self.block(&mut frame, &f.body, &f.sig.ret, Bindings::new()) {
+        let value = match self.block(&mut frame, &f.body, &ret, Bindings::new()) {
             Ok(value) => value.unwrap_or(Value::Unit),
             Err(Exit::Return(value)) => value,
             Err(exit) => return Err(exit.contract_fault()),
         };
-        frame
-            .scopes
-            .push(Bindings::from([("result".into(), value.clone())]));
+        frame.scopes.push(Bindings::from([("result".into(), value.clone())]));
         for clause in &f.contracts {
             if let ContractClause::Ensures(expr, _) = clause
                 && !boolean(
@@ -253,9 +265,11 @@ impl<'a> Interpreter<'a> {
         bindings: Bindings,
     ) -> Flow<Option<Value>> {
         // @sace-calls statements
-        frame.scopes.push(bindings);
+        // @sace-calls enter
+        // @sace-calls leave
+        let saved = frame.enter(bindings);
         let result = self.statements(frame, body, ret);
-        frame.scopes.pop();
+        frame.leave(saved);
         result
     }
     fn statements(
@@ -274,10 +288,13 @@ impl<'a> Interpreter<'a> {
         for stmt in body {
             self.step()?;
             let returned = match stmt {
-                Stmt::Let {
-                    name, ty, value, ..
-                } => {
+                Stmt::Let { name, ty, value, .. } => {
+                    let ty = ty.as_ref().map(|ty| ty.substitute(&frame.subst));
                     let value = self.expr(frame, value, ty.as_ref())?;
+                    match ty {
+                        Some(ty) => frame.types.insert(name.clone(), ty),
+                        None => frame.types.remove(name),
+                    };
                     frame.bind(name.clone(), value);
                     None
                 }
@@ -287,12 +304,7 @@ impl<'a> Interpreter<'a> {
                     *frame.place(target)? = value;
                     None
                 }
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                    ..
-                } => {
+                Stmt::If { cond, then_body, else_body, .. } => {
                     let branch = if boolean(self.expr(frame, cond, None)?)? {
                         then_body
                     } else {
@@ -315,9 +327,7 @@ impl<'a> Interpreter<'a> {
                 }
                 Stmt::Break(_) => return Err(Exit::Break),
                 Stmt::Continue(_) => return Err(Exit::Continue),
-                Stmt::Match {
-                    scrutinee, arms, ..
-                } => {
+                Stmt::Match { scrutinee, arms, .. } => {
                     let value = self.expr(frame, scrutinee, None)?;
                     let (arm, bindings) = arms
                         .iter()

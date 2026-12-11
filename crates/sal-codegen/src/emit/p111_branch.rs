@@ -159,7 +159,7 @@ impl Lowerer<'_> {
             TypeExpr::Named(n) => match n.as_str() {
                 "Bool" => Some(Expr::BoolLit(false, span)),
                 "Unit" => Some(Expr::Var("Unit".to_string(), span)),
-                "Bytes" => Some(Expr::Call { callee: "bytesNew".to_string(), args: Vec::new(), span }),
+                "Bytes" => Some(Expr::Call { callee: "bytesNew".to_string(), args: Vec::new(), span, type_args: Vec::new() }),
                 "String" => Some(Expr::StrLit(String::new(), span)),
                 "Float" | "Float64" | "Float32" => Some(Expr::FloatLit(0.0, "0.0".to_string(), span)),
                 "Decimal" => Some(Expr::IntLit(0, span)),
@@ -167,13 +167,13 @@ impl Lowerer<'_> {
                 other => {
                     if let Some(record) = self.ctx.records.get(other) {
                         let args = fields_of(&record.fields)?;
-                        return Some(Expr::Call { callee: other.to_string(), args, span });
+                        return Some(Expr::Call { callee: other.to_string(), args, span, type_args: Vec::new() });
                     }
                     let variant = self.ctx.choices.get(other)?.variants.first()?;
                     if variant.fields.is_empty() {
                         return Some(Expr::Var(variant.name.clone(), span));
                     }
-                    Some(Expr::Call { callee: variant.name.clone(), args: fields_of(&variant.fields)?, span })
+                    Some(Expr::Call { callee: variant.name.clone(), args: fields_of(&variant.fields)?, span, type_args: Vec::new() })
                 }
             },
             TypeExpr::Array { elem, size } => {
@@ -366,12 +366,12 @@ impl Lowerer<'_> {
             Expr::FieldAccess { base, field, span } => {
                 Expr::FieldAccess { base: Box::new(self.expr(base, None, out)), field: field.clone(), span: *span }
             }
-            Expr::Call { callee, args, span } => {
+            Expr::Call { callee, args, span, type_args } => {
                 let tys = self.arg_types(callee, args, expected);
                 let kids: Vec<_> = args.iter().zip(tys).map(|(a, t)| (&a.expr, t, a.mode == ParamMode::Edit)).collect();
                 let values = self.children(&kids, out);
                 let args = args.iter().zip(values).map(|(a, expr)| CallArg { expr, ..a.clone() }).collect();
-                Expr::Call { callee: callee.clone(), args, span: *span }
+                Expr::Call { callee: callee.clone(), args, span: *span, type_args: type_args.clone() }
             }
             Expr::ArrayLit { elements, span } => {
                 let elem = match expected.map(|t| self.ctx.resolve_base(t)) {

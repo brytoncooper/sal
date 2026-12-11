@@ -1,13 +1,18 @@
 //! `SAL-MIR` traversal helpers: direct child expressions / bodies of every node, the reachable
 //! call and aggregate-type collector used by `--entry` tree-shaking, and `Decimal` use scans.
 
-use super::{MirArg, MirExpr, MirExprKind, MirExtern, MirFunction, MirModule, MirPattern, MirStmt, MirType};
+use super::{MirArg, MirExpr, MirExprKind, MirExtern, MirFunction, MirModule, MirPattern, MirStmt, MirType, ViewOp};
 use std::collections::BTreeSet;
 
 /// Direct sub-expressions of `e` (call `edit` places are not expressions).
 pub(super) fn expr_children(e: &MirExpr) -> Vec<&MirExpr> {
     match &e.kind {
-        MirExprKind::Field { base: inner, .. } | MirExprKind::Unary { operand: inner, .. } | MirExprKind::Cast(inner) => vec![inner],
+        MirExprKind::Field { base: inner, .. }
+        | MirExprKind::Unary { operand: inner, .. }
+        | MirExprKind::Cast(inner)
+        | MirExprKind::OwnNew(inner)
+        | MirExprKind::DeepClone(inner)
+        | MirExprKind::Unbox { boxed: inner, .. } => vec![inner],
         MirExprKind::Binary { lhs: a, rhs: b, .. }
         | MirExprKind::ArrayGet { array: a, index: b }
         | MirExprKind::Rotate { value: a, count: b, .. } => vec![a, b],
@@ -15,7 +20,7 @@ pub(super) fn expr_children(e: &MirExpr) -> Vec<&MirExpr> {
             MirArg::Value(v) => Some(v),
             MirArg::Place(_) => None,
         }).collect(),
-        MirExprKind::Runtime { args, .. } | MirExprKind::ArrayLit(args) => args.iter().collect(),
+        MirExprKind::Runtime { args, .. } | MirExprKind::ArrayLit(args) | MirExprKind::View { args, .. } => args.iter().collect(),
         MirExprKind::Record { fields, .. } | MirExprKind::Variant { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
         _ => Vec::new(),
     }
@@ -24,7 +29,12 @@ pub(super) fn expr_children(e: &MirExpr) -> Vec<&MirExpr> {
 /// Mutable [`expr_children`].
 pub(super) fn expr_children_mut(e: &mut MirExpr) -> Vec<&mut MirExpr> {
     match &mut e.kind {
-        MirExprKind::Field { base: inner, .. } | MirExprKind::Unary { operand: inner, .. } | MirExprKind::Cast(inner) => vec![inner],
+        MirExprKind::Field { base: inner, .. }
+        | MirExprKind::Unary { operand: inner, .. }
+        | MirExprKind::Cast(inner)
+        | MirExprKind::OwnNew(inner)
+        | MirExprKind::DeepClone(inner)
+        | MirExprKind::Unbox { boxed: inner, .. } => vec![inner],
         MirExprKind::Binary { lhs: a, rhs: b, .. }
         | MirExprKind::ArrayGet { array: a, index: b }
         | MirExprKind::Rotate { value: a, count: b, .. } => vec![a, b],
@@ -32,7 +42,7 @@ pub(super) fn expr_children_mut(e: &mut MirExpr) -> Vec<&mut MirExpr> {
             MirArg::Value(v) => Some(v),
             MirArg::Place(_) => None,
         }).collect(),
-        MirExprKind::Runtime { args, .. } | MirExprKind::ArrayLit(args) => args.iter_mut().collect(),
+        MirExprKind::Runtime { args, .. } | MirExprKind::ArrayLit(args) | MirExprKind::View { args, .. } => args.iter_mut().collect(),
         MirExprKind::Record { fields, .. } | MirExprKind::Variant { fields, .. } => fields.iter_mut().map(|(_, v)| v).collect(),
         _ => Vec::new(),
     }
@@ -47,7 +57,7 @@ pub(super) fn stmt_parts(stmt: &MirStmt) -> (Vec<&MirExpr>, Vec<&[MirStmt]>) {
         MirStmt::ForRange { start, end, body, .. } => (vec![start, end], vec![body]),
         MirStmt::ArraySet { index, value, .. } => (vec![index, value], Vec::new()),
         MirStmt::Match { scrutinee, arms } => (vec![scrutinee], arms.iter().map(|a| a.body.as_slice()).collect()),
-        MirStmt::Return(None) | MirStmt::Break | MirStmt::Continue => (Vec::new(), Vec::new()),
+        MirStmt::Return(None) | MirStmt::Break | MirStmt::Continue | MirStmt::Drop(_) => (Vec::new(), Vec::new()),
     }
 }
 
@@ -61,7 +71,7 @@ pub(super) struct TypeRefs {
 fn aggregate_name(ty: &MirType) -> Option<&str> {
     match ty {
         MirType::Record(n) | MirType::Choice(n) => Some(n),
-        MirType::Array(elem, _) => aggregate_name(elem),
+        MirType::Array(elem, _) | MirType::Own(elem) | MirType::Slice(elem) => aggregate_name(elem),
         _ => None,
     }
 }
@@ -91,7 +101,7 @@ impl TypeRefs {
         for stmt in stmts {
             match stmt {
                 MirStmt::Let { ty, .. } | MirStmt::ForRange { ty, .. } => self.ty(ty),
-                MirStmt::Assign { place, .. } | MirStmt::ArraySet { place, .. } => self.ty(&place.ty),
+                MirStmt::Assign { place, .. } | MirStmt::ArraySet { place, .. } | MirStmt::Drop(place) => self.ty(&place.ty),
                 MirStmt::Match { arms, .. } => {
                     for arm in arms {
                         if let MirPattern::Variant { bindings, .. } = &arm.pattern {
@@ -139,6 +149,7 @@ impl TypeRefs {
 
 // @sace-calls expr_uses_decimal
 // @sace-calls stmt_parts
+// @sace-calls contains_decimal
 pub(super) fn block_uses_decimal(stmts: &[MirStmt], m: &MirModule) -> bool {
     stmts.iter().any(|s| {
         let declared = match s {
@@ -151,8 +162,27 @@ pub(super) fn block_uses_decimal(stmts: &[MirStmt], m: &MirModule) -> bool {
 }
 
 // @sace-calls expr_children
+// @sace-calls contains_decimal
 fn expr_uses_decimal(e: &MirExpr, m: &MirModule) -> bool {
     m.contains_decimal(&e.ty)
         || matches!(&e.kind, MirExprKind::Runtime { symbol, .. } if symbol.starts_with("sal_rt_dec_"))
         || expr_children(e).into_iter().any(|c| expr_uses_decimal(c, m))
+}
+
+// @sace-calls stmt_parts
+// @sace-calls expr_slices_array
+/// `true` if `body` takes an `asSlice` view of an inline array: the array's address is then
+/// stored in the view's base word (so the LLVM backend must not mark pointer parameters
+/// `nocapture`).
+pub(crate) fn body_slices_arrays(body: &[MirStmt]) -> bool {
+    body.iter().any(|s| {
+        let (exprs, bodies) = stmt_parts(s);
+        exprs.into_iter().any(expr_slices_array) || bodies.into_iter().any(body_slices_arrays)
+    })
+}
+
+// @sace-calls expr_children
+fn expr_slices_array(e: &MirExpr) -> bool {
+    let sliced = matches!(&e.kind, MirExprKind::View { op: ViewOp::AsSlice, args } if args.first().is_some_and(|a| matches!(a.ty, MirType::Array(..))));
+    sliced || expr_children(e).into_iter().any(expr_slices_array)
 }

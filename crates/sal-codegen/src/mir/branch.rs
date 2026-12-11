@@ -49,8 +49,10 @@ pub(super) fn truth(e: MirExpr) -> MirExpr {
 
 impl FnLower<'_, '_> {
     // @sace-calls is_stable
+    // @sace-calls spill_stmt
     /// Spill every unstable value in `vals` (all lowered before the preamble starting at `mark`)
-    /// into `$t` temporaries inserted at `mark`, in order. No-op if nothing was emitted.
+    /// into `$t` temporaries inserted at `mark`, in order (borrowed owning values are deep-cloned,
+    /// see [`Self::spill_stmt`]). No-op if nothing was emitted.
     pub(super) fn spill_exprs<'x>(&mut self, mark: usize, vals: impl IntoIterator<Item = &'x mut MirExpr>) {
         if self.pre.len() == mark {
             return;
@@ -62,8 +64,9 @@ impl FnLower<'_, '_> {
             }
             let name = self.fresh("$t");
             let ty = v.ty.clone();
-            let value = std::mem::replace(v, MirExpr::new(ty.clone(), MirExprKind::Local(name.clone())));
-            self.pre.insert(at, MirStmt::Let { name, ty, value });
+            let value = std::mem::replace(v, MirExpr::new(ty, MirExprKind::Local(name.clone())));
+            let stmt = self.spill_stmt(&name, value);
+            self.pre.insert(at, stmt);
             at += 1;
         }
     }
@@ -76,6 +79,7 @@ impl FnLower<'_, '_> {
     }
 
     // @sace-calls is_stable
+    // @sace-calls spill_stmt
     /// Bind `e` to a `$t` temporary (at the end of the preamble) unless it is already stable.
     pub(super) fn spill_value(&mut self, e: MirExpr) -> MirExpr {
         if is_stable(&e) {
@@ -83,7 +87,8 @@ impl FnLower<'_, '_> {
         }
         let name = self.fresh("$t");
         let ty = e.ty.clone();
-        self.pre.push(MirStmt::Let { name: name.clone(), ty: ty.clone(), value: e });
+        let stmt = self.spill_stmt(&name, e);
+        self.pre.push(stmt);
         MirExpr::new(ty, MirExprKind::Local(name))
     }
 
@@ -99,6 +104,7 @@ impl FnLower<'_, '_> {
 
     // @sace-calls choice_of
     // @sace-calls lower_pattern
+    // @sace-calls read_value
     // @sace-calls lower_cond
     // @sace-calls value_body
     // @sace-calls join
@@ -123,6 +129,7 @@ impl FnLower<'_, '_> {
             }
             Expr::Match { scrutinee, arms, .. } => {
                 let scrutinee = self.lower_expr(scrutinee, None)?;
+                let scrutinee = self.read_value(scrutinee);
                 if lowered_ends(&self.pre) {
                     return Ok(dead_value(hint));
                 }
@@ -154,13 +161,38 @@ impl FnLower<'_, '_> {
     }
 
     // @sace-calls value_tail
-    /// Lower one branch in its own scope: leading statements, then the value tail.
+    // @sace-calls settle_tail
+    // @sace-calls close_scope
+    /// Lower one branch in its own scope: leading statements, then the value tail (settled
+    /// before the scope's owned locals are dropped).
     fn value_body<'e>(&mut self, body: &'e [Stmt], hint: Option<&MirType>) -> Result<Branch<'e>, MirError> {
         self.scopes.push(BTreeMap::new());
+        let outer = std::mem::take(&mut self.hoisted);
         let mut out = Vec::new();
-        let res = self.value_tail(body, hint, &mut out);
-        self.scopes.pop();
+        let res = self.value_tail(body, hint, &mut out).map(|tail| tail.map(|v| self.settle_tail(body, v, &mut out)));
+        self.hoisted = outer;
+        self.close_scope(&mut out);
         Ok((out, res?))
+    }
+
+    // @sace-calls last_use
+    // @sace-calls drops_above
+    // @sace-calls park
+    /// An owning tail becomes an owned value (moving a local of this branch); any tail that
+    /// may read storage about to be dropped is parked in a temporary first.
+    fn settle_tail<'e>(&mut self, body: &[Stmt], mut tail: BranchValue<'e>, out: &mut Vec<MirStmt>) -> BranchValue<'e> {
+        if tail.literal.is_some() {
+            return tail;
+        }
+        let base = self.scopes.len().saturating_sub(1);
+        if let Some(Stmt::Expr { expr, .. }) = body.last() {
+            tail.value = self.last_use(expr, tail.value, base);
+        }
+        self.flush(out);
+        if !self.drops_above(base).is_empty() {
+            tail.value = self.park("$bv", tail.value, out);
+        }
+        tail
     }
 
     // @sace-calls lowered_ends
@@ -190,7 +222,9 @@ impl FnLower<'_, '_> {
     }
 
     // @sace-calls dead_value
-    /// Join live branch values into one `$br` local; all-diverging branches yield a dead value.
+    // @sace-calls hoist_owned
+    /// Join live branch values into one `$br` local (an owned single-use temporary when it
+    /// holds `Own` boxes); all-diverging branches yield a dead value.
     fn join(&mut self, branches: &mut [Branch<'_>], hint: Option<&MirType>) -> Result<(Option<MirStmt>, MirExpr), MirError> {
         let typed = branches.iter().filter_map(|(_, v)| v.as_ref()).find(|v| v.literal.is_none());
         let typed = typed.or_else(|| branches.iter().find_map(|(_, v)| v.as_ref()));
@@ -198,6 +232,7 @@ impl FnLower<'_, '_> {
             return Ok((None, dead_value(hint)));
         };
         let name = self.fresh("$br");
+        let owning = self.owning(&ty);
         let place = MirPlace { local: name.clone(), fields: Vec::new(), ty: ty.clone() };
         for (body, slot) in branches.iter_mut() {
             let Some(v) = slot.take() else { continue };
@@ -209,6 +244,11 @@ impl FnLower<'_, '_> {
                 return self.err(format!("`if`/`match` expression branches have mismatched types: {ty:?} and {:?}", value.ty));
             }
             body.push(MirStmt::Assign { place: place.clone(), value });
+        }
+        if owning {
+            self.hoist_owned(&name, &ty);
+            self.temps.insert(name.clone());
+            return Ok((None, MirExpr::new(ty, MirExprKind::Local(name))));
         }
         let decl = MirStmt::Let { name: name.clone(), ty: ty.clone(), value: MirExpr::new(ty.clone(), MirExprKind::Zero) };
         Ok((Some(decl), MirExpr::new(ty, MirExprKind::Local(name))))

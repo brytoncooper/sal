@@ -32,6 +32,7 @@ impl WasmEmitter<'_> {
     // @sace-calls emit_array_get
     // @sace-calls emit_array_set
     // @sace-calls emit_array_length
+    // @sace-calls emit_view_scalar
     pub fn emit_intrinsic_call(
         &mut self,
         callee: &str,
@@ -47,7 +48,7 @@ impl WasmEmitter<'_> {
             "arraySet" => self.emit_array_set(args)?,
             "arrayLength" => self.emit_array_length(args)?,
             "assert" | "assertEq" => self.emit_assert(callee, args)?,
-            _ => return Ok(None),
+            _ => return self.emit_view_scalar(callee, args),
         };
         Ok(Some(scalar))
     }

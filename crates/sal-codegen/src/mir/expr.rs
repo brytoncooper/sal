@@ -4,19 +4,13 @@
 use super::branch::dead_value;
 use super::lower::FnLower;
 use super::stmt::lowered_ends;
-use super::{MirArg, MirError, MirExpr, MirExprKind, MirField, MirPlace, MirType, ScalarRepr};
+use super::{MirArg, MirError, MirExpr, MirExprKind, MirField, MirPlace, MirType};
 use crate::jit::checked::{is_float_lit_expr, is_pure_int_expr};
 use crate::jit::contracts::old_expr_key;
 use sal_core::ast::{BinOp, CallArg, Expr, ParamMode, TypeExpr, UnaryOp};
-use sal_core::builtins::lookup_builtin;
-use sal_core::checker::builtin_fn_sig;
 use sal_core::numeric::IntWidth;
 
 const INT64: MirType = MirType::Int(IntWidth::Int64);
-
-/// Builtins whose runtime implementation reports out-of-bounds / overflow via the sticky flag.
-const CHECKED_BUILTINS: &[&str] =
-    &["bytesGet", "listGet", "mapGet", "poolGet", "stringByteAt", "stringSlice"];
 
 fn int_lit(n: i128, hint: Option<&MirType>) -> MirExpr {
     match hint {
@@ -50,6 +44,7 @@ impl FnLower<'_, '_> {
     }
 
     // @sace-calls lower_branch_expr
+    // @sace-calls read_value
     // @sace-calls lower_array_lit
     // @sace-calls lower_binary
     // @sace-calls lower_call
@@ -73,13 +68,14 @@ impl FnLower<'_, '_> {
             Expr::Binary { op, lhs, rhs, .. } => self.lower_binary(*op, lhs, rhs, hint),
             Expr::FieldAccess { base, field, .. } => {
                 let base = self.lower_expr(base, None)?;
+                let base = self.read_value(base);
                 let Some(f) = self.m.tys.record_field(&base.ty, field) else {
                     return self.err(format!("unsupported field access `.{field}` on {:?}", base.ty));
                 };
                 let ty = f.ty.clone();
                 Ok(MirExpr::new(ty, MirExprKind::Field { base: Box::new(base), field: field.clone() }))
             }
-            Expr::Call { callee, args, .. } => self.lower_call(callee, args, hint),
+            Expr::Call { callee, args, type_args, .. } => self.lower_call(callee, args, type_args, hint),
             Expr::Old { expr: inner, .. } => {
                 if inner.is_untyped_numeric() {
                     // `old(1)`: a literal is its own snapshot; type it with the use-site hint.
@@ -136,8 +132,14 @@ impl FnLower<'_, '_> {
     }
 
     // @sace-calls spill_exprs
+    // @sace-calls typed_arg
+    // @sace-calls hold_sibling
+    // @sace-calls adopt_siblings
+    /// Constructor fields, left to right; every owning field but the last is held in a `$sib`
+    /// slot until the node is built (dropped if a later field exits early).
     fn ctor_fields(&mut self, owner: &str, decl: &[MirField], args: &[CallArg]) -> Result<Vec<(String, MirExpr)>, MirError> {
         let mut out = Vec::with_capacity(args.len());
+        let mut held = Vec::new();
         for (idx, arg) in args.iter().enumerate() {
             let field = match &arg.name {
                 Some(n) => decl.iter().find(|f| f.name == *n),
@@ -147,17 +149,23 @@ impl FnLower<'_, '_> {
                 return self.err(format!("`{owner}` has no field #{idx} / `{:?}`", arg.name));
             };
             let mark = self.pre.len();
-            let value = self.typed(&arg.expr, &field.ty, &format!("field `{owner}.{}`", field.name))?;
+            let value = self.typed_arg(arg, &field.ty, &format!("field `{owner}.{}`", field.name), true)?;
             self.spill_exprs(mark, out.iter_mut().map(|(_, v)| v));
+            let value = if idx + 1 < args.len() { self.hold_sibling(value, &mut held) } else { value };
             out.push((field.name.clone(), value));
         }
+        self.adopt_siblings(&held);
         Ok(out)
     }
 
     // @sace-calls lower_intrinsic
     // @sace-calls spill_exprs
     // @sace-calls lower_builtin
-    fn lower_call(&mut self, callee: &str, args: &[CallArg], hint: Option<&MirType>) -> Result<MirExpr, MirError> {
+    // @sace-calls lower_poly
+    // @sace-calls typed_arg
+    // @sace-calls hold_sibling
+    // @sace-calls adopt_siblings
+    fn lower_call(&mut self, callee: &str, args: &[CallArg], type_args: &[TypeExpr], hint: Option<&MirType>) -> Result<MirExpr, MirError> {
         let m = self.m;
         if let Some(rec) = m.tys.records.get(callee) {
             let fields = self.ctor_fields(callee, &rec.fields, args)?;
@@ -181,7 +189,8 @@ impl FnLower<'_, '_> {
                 return self.err(format!("`{callee}` expects {} arg(s), got {}", sig.params.len(), args.len()));
             }
             let mut mir_args = Vec::with_capacity(args.len());
-            for (arg, param) in args.iter().zip(&sig.params) {
+            let mut held = Vec::new();
+            for (idx, (arg, param)) in args.iter().zip(&sig.params).enumerate() {
                 let pty = m.resolve(&param.ty);
                 let what = format!("argument `{}` of `{callee}`", param.name);
                 let mark = self.pre.len();
@@ -192,7 +201,9 @@ impl FnLower<'_, '_> {
                     }
                     MirArg::Place(place)
                 } else {
-                    MirArg::Value(self.typed(&arg.expr, &pty, &what)?)
+                    let take = param.mode == ParamMode::Take;
+                    let v = self.typed_arg(arg, &pty, &what, take)?;
+                    MirArg::Value(if take && idx + 1 < args.len() { self.hold_sibling(v, &mut held) } else { v })
                 };
                 let earlier = mir_args.iter_mut().filter_map(|a| match a {
                     MirArg::Value(v) => Some(v),
@@ -201,36 +212,17 @@ impl FnLower<'_, '_> {
                 self.spill_exprs(mark, earlier);
                 mir_args.push(arg);
             }
+            self.adopt_siblings(&held);
             let kind = MirExprKind::Call { callee: callee.to_string(), args: mir_args };
             return Ok(MirExpr::new(m.resolve(&sig.ret), kind));
+        }
+        if let Some(v) = self.lower_poly(callee, args, hint)? {
+            return Ok(v);
         }
         if let Some(v) = self.lower_intrinsic(callee, args, hint)? {
             return Ok(v);
         }
-        self.lower_builtin(callee, args)
-    }
-
-    // @sace-calls spill_exprs
-    fn lower_builtin(&mut self, callee: &str, args: &[CallArg]) -> Result<MirExpr, MirError> {
-        let (Some(spec), Some(bsig)) = (lookup_builtin(callee), builtin_fn_sig(callee)) else {
-            return self.err(format!("unknown call target `{callee}`"));
-        };
-        if args.len() != spec.arity() {
-            return self.err(format!("builtin `{callee}` expects {} arg(s), got {}", spec.arity(), args.len()));
-        }
-        let mut mir_args = Vec::with_capacity(args.len());
-        for (arg, param) in args.iter().zip(&bsig.params) {
-            let mark = self.pre.len();
-            let v = self.lower_expr(&arg.expr, Some(&self.m.resolve(&param.ty)))?;
-            self.spill_exprs(mark, mir_args.iter_mut());
-            if !matches!(v.ty.scalar_repr(), Some(ScalarRepr::I8 | ScalarRepr::I16 | ScalarRepr::I32 | ScalarRepr::I64)) {
-                return self.err(format!("builtin `{callee}` expects Int/handle arguments, got {:?}", v.ty));
-            }
-            mir_args.push(v);
-        }
-        let check_error = callee.starts_with("decimal") || CHECKED_BUILTINS.contains(&callee);
-        let kind = MirExprKind::Runtime { symbol: spec.rt_symbol.to_string(), args: mir_args, check_error };
-        Ok(MirExpr::new(self.m.resolve(&bsig.ret), kind))
+        self.lower_builtin(callee, args, type_args, hint)
     }
 
     // @sace-calls lower_bit_not

@@ -5,6 +5,7 @@
 
 use super::intrinsics::is_index_type;
 use super::verify_expr::verify_expr;
+use super::verify_own::{verify_special_type, verify_view_escape};
 use super::{
     MirError, MirExpr, MirExprKind, MirExtern, MirFunction, MirModule, MirPattern, MirPlace, MirStmt, MirType,
     extern_symbol, mangle_symbol,
@@ -17,13 +18,14 @@ pub(super) fn verr(scope: &str, msg: impl Into<String>) -> MirError {
 }
 
 // @sace-calls verr
+// @sace-calls verify_special_type
 pub(super) fn verify_type(module: &MirModule, ty: &MirType, scope: &str) -> Result<(), MirError> {
     match ty {
         MirType::Record(n) if !module.records.contains_key(n) => Err(verr(scope, format!("unknown record `{n}`"))),
         MirType::Choice(n) if !module.choices.contains_key(n) => Err(verr(scope, format!("unknown choice `{n}`"))),
         MirType::Array(_, 0) => Err(verr(scope, format!("zero-length array type {ty:?}"))),
         MirType::Array(elem, _) => verify_type(module, elem, scope),
-        _ => Ok(()),
+        _ => verify_special_type(module, ty, scope),
     }
 }
 
@@ -188,6 +190,7 @@ fn verify_block(ctx: &mut FnCtx<'_>, stmts: &[MirStmt]) -> Result<(), MirError> 
 // @sace-calls verify_place
 // @sace-calls verify_block
 // @sace-calls verify_loop
+// @sace-calls verify_view_escape
 fn verify_stmt(ctx: &mut FnCtx<'_>, stmt: &MirStmt) -> Result<(), MirError> {
     let scope = &ctx.func.name;
     match stmt {
@@ -202,6 +205,7 @@ fn verify_stmt(ctx: &mut FnCtx<'_>, stmt: &MirStmt) -> Result<(), MirError> {
         MirStmt::Assign { place, value } => {
             verify_place(ctx, place)?;
             verify_expr(ctx, value)?;
+            verify_view_escape(ctx, Some(&place.local), value)?;
             if value.ty != place.ty {
                 return Err(verr(scope, format!("assign `{}` expects {:?}, got {:?}", place.local, place.ty, value.ty)));
             }
@@ -263,6 +267,7 @@ fn verify_stmt(ctx: &mut FnCtx<'_>, stmt: &MirStmt) -> Result<(), MirError> {
         }
         MirStmt::Return(Some(val)) => {
             verify_expr(ctx, val)?;
+            verify_view_escape(ctx, None, val)?;
             if val.ty != ctx.func.ret { return Err(verr(scope, format!("return expects {:?}, got {:?}", ctx.func.ret, val.ty))); }
         }
         MirStmt::Return(None) if ctx.func.ret != MirType::Unit => {
@@ -270,6 +275,12 @@ fn verify_stmt(ctx: &mut FnCtx<'_>, stmt: &MirStmt) -> Result<(), MirError> {
         }
         MirStmt::Return(None) => {}
         MirStmt::Expr(e) => verify_expr(ctx, e)?,
+        MirStmt::Drop(place) => {
+            verify_place(ctx, place)?;
+            if !ctx.module.needs_drop(&place.ty) {
+                return Err(verr(scope, format!("`drop` of `{}` without `Own` boxes ({:?})", place.local, place.ty)));
+            }
+        }
     }
     Ok(())
 }

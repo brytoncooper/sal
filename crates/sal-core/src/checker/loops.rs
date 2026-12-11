@@ -4,7 +4,10 @@ use super::bitwise::integer_width;
 use super::match_stmt::check_block_local_must_leaks;
 use super::{FnChecker, LocalBinding, ScopeState};
 use crate::ast::{Expr, Span, Stmt, TypeExpr};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Upper bound on loop-body passes; origins only grow, over finitely many local variables.
+const MAX_LOOP_PASSES: usize = 8;
 
 /// One enclosing loop: the first binding id created inside it and the ids already
 /// moved when it was entered.
@@ -20,6 +23,48 @@ pub(super) fn push_loop_frame(checker: &mut FnChecker<'_>) {
         watermark: checker.next_binding_id,
         entry_moved: checker.moved_ids.clone(),
     });
+}
+
+/// Origins of every view bound before the loop (binding ids below `watermark`).
+fn outer_view_origins(checker: &FnChecker<'_>, watermark: u64) -> BTreeMap<u64, BTreeSet<(String, u64)>> {
+    checker
+        .slice_borrows
+        .range(..watermark)
+        .map(|(id, borrow)| (*id, borrow.origins.iter().cloned().collect()))
+        .collect()
+}
+
+/// Checks a loop body (and a `while` condition) to a fixed point over slice borrows: a view
+/// re-pointed inside the body (`s = asSlice(ys)`) still borrows `ys` when the next iteration
+/// starts, so the body is re-checked from the loop-entry state until no view bound before
+/// the loop gains an origin. Only the final pass's diagnostics are kept.
+// @sace-calls outer_view_origins
+// @sace-calls check_block_local_must_leaks
+pub(super) fn check_loop_body(
+    checker: &mut FnChecker<'_>,
+    before: &ScopeState,
+    cond: Option<&Expr>,
+    body: &[Stmt],
+    span: Span,
+) {
+    let (locals, moved, next_id, diags) =
+        (checker.locals.clone(), checker.moved_ids.clone(), checker.next_binding_id, checker.diags.len());
+    for pass in 1..=MAX_LOOP_PASSES {
+        let carried = outer_view_origins(checker, next_id);
+        if pass > 1
+            && let Some(cond) = cond
+        {
+            let _ = checker.check_expr(cond);
+        }
+        if !checker.check_stmts(body) {
+            check_block_local_must_leaks(checker, before, span);
+        }
+        if outer_view_origins(checker, next_id) == carried || pass == MAX_LOOP_PASSES {
+            return;
+        }
+        checker.diags.truncate(diags);
+        (checker.locals, checker.moved_ids, checker.next_binding_id) = (locals.clone(), moved.clone(), next_id);
+    }
 }
 
 /// Integer type shared by both range bounds; an untyped literal bound takes its sibling's type.
@@ -85,7 +130,7 @@ pub(super) fn check_for_stmt(
     body: &[Stmt],
     span: Span,
 ) {
-    // @sace-calls check_range_bounds, reject_outer_must_moves, check_block_local_must_leaks
+    // @sace-calls check_range_bounds, reject_outer_must_moves
     let ty = check_range_bounds(checker, start, end, span).unwrap_or_else(|| TypeExpr::named("Int"));
     let before = ScopeState {
         locals: checker.locals.clone(),
@@ -106,11 +151,11 @@ pub(super) fn check_for_stmt(
     push_loop_frame(checker);
     let id = checker.next_binding_id;
     checker.next_binding_id += 1;
-    let binding = LocalBinding { id, ty, mutable: false, is_must: false, span };
+    // The loop variable lives in the body's block.
+    let binding = LocalBinding { id, ty, mutable: false, is_must: false, span, scope: checker.depth + 1 };
     checker.locals.insert(var.to_string(), binding);
-    if !checker.check_stmts(body) {
-        check_block_local_must_leaks(checker, &before, span);
-    }
+    // @sace-calls check_loop_body
+    check_loop_body(checker, &before, None, body, span);
     checker.loop_stack.pop();
     reject_outer_must_moves(checker, &before, "for", span);
     checker.locals = before.locals;

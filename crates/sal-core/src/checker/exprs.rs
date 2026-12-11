@@ -94,8 +94,9 @@ impl<'a> FnChecker<'a> {
             }
             return Some(b.ty);
         }
-        if let Some(choice_name) = self.table.variants_to_choice.get(name) {
-            return Some(TypeExpr::named(choice_name.clone()));
+        if let Some(choice_name) = self.table.variants_to_choice.get(name).cloned() {
+            // @sace-calls variant_value_type
+            return self.variant_value_type(name, &choice_name, expected, span);
         }
         if name == "Unit" {
             return Some(TypeExpr::unit());
@@ -218,10 +219,9 @@ impl<'a> FnChecker<'a> {
 
     fn check_field_access(&mut self, base: &Expr, field: &str, span: Span) -> Option<TypeExpr> {
         let base_ty = self.check_expr(base)?;
-        if let TypeExpr::Named(rec_name) = &base_ty
-            && let Some(rec) = self.table.records.get(rec_name)
-        {
-            if let Some(f) = rec.fields.iter().find(|f| f.name == field) {
+        // @sace-calls record_instance
+        if let Some((rec_name, fields)) = self.table.record_instance(&base_ty) {
+            if let Some(f) = fields.iter().find(|f| f.name == field) {
                 return Some(f.ty.clone());
             }
             self.push(span, format!("record `{rec_name}` has no field `{field}`"), None);
@@ -283,7 +283,9 @@ impl<'a> FnChecker<'a> {
                 check_binary_expr(self, expr, *op, lhs, rhs, *span, expected)
             }
             Expr::FieldAccess { base, field, span } => self.check_field_access(base, field, *span),
-            Expr::Call { callee, args, span } => self.check_call(callee, args, *span, expected),
+            Expr::Call { callee, args, span, type_args } => {
+                self.check_call(callee, type_args, args, *span, expected)
+            }
             Expr::MethodCall { receiver, method, args, span } => {
                 self.check_method_call(receiver, method, args, *span)
             }

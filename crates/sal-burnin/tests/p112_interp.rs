@@ -1,0 +1,186 @@
+//! Reference-interpreter semantics for the Phase 1.1.2 frontend: generics, `Own<T>`,
+//! `Option` / `Result` helpers, structural `Eq` / `Ord` / `Hash`, deterministic typed
+//! containers, and `Slice<T>` / `StrSlice` views.
+
+use sal_burnin::sal_interp::{EvalOutcome, EvalValue, SalFault, eval_sal_source};
+use sal_codegen::runtime::{sal_rt_hash_init, sal_rt_hash_mix};
+
+fn run(src: &str, fuel: u64) -> EvalOutcome {
+    eval_sal_source(src, "entry", fuel).unwrap_or_else(|e| panic!("{e}\n{src}"))
+}
+
+fn value(src: &str) -> EvalValue {
+    match run(src, 1_000_000) {
+        EvalOutcome::Value(v) => v,
+        EvalOutcome::Fault(f) => panic!("unexpected fault {f:?}\n{src}"),
+    }
+}
+
+fn fault(src: &str) -> SalFault {
+    match run(src, 1_000_000) {
+        EvalOutcome::Fault(f) => f,
+        EvalOutcome::Value(v) => panic!("expected fault, got {v:?}\n{src}"),
+    }
+}
+
+fn entry(ret: &str, body: &str) -> String {
+    format!("function entry() returns {ret} effects [alloc]\n{body}end\n")
+}
+
+/// The runtime's structural hash of a word stream.
+fn runtime_hash(words: &[i64]) -> u64 {
+    words.iter().fold(sal_rt_hash_init(), |acc, w| sal_rt_hash_mix(acc, *w)).cast_unsigned()
+}
+
+#[test]
+fn generic_records_and_functions_instantiate_literal_types() {
+    let decls = "record Box<a>\n  v: a\nend\nchoice Tree<a>\n  Leaf(v: a)\n  Empty\nend\nfunction pick(x: a, y: a) returns a\n  return y\nend\nfunction wrap<a>(x: a) returns Box<a>\n  return Box(v: x)\nend\n";
+    let src = |ret: &str, body: &str| format!("{decls}{}", entry(ret, body));
+    assert_eq!(value(&src("Int32", "  let b: Box<Int32> = Box(v: 5)\n  return b.v\n")), EvalValue::Int32(5));
+    assert_eq!(value(&src("Int32", "  let b = Box<Int32>(v: 6)\n  return b.v\n")), EvalValue::Int32(6));
+    assert_eq!(value(&src("UInt8", "  let x: UInt8 = 1\n  return pick(x, 200)\n")), EvalValue::UInt8(200));
+    assert_eq!(value(&src("Int16", "  return pick<Int16>(1, 2)\n")), EvalValue::Int16(2));
+    assert_eq!(value(&src("Int32", "  let t: Tree<Int32> = Leaf(v: 9)\n  match t\n    case Leaf(v)\n      return v\n    case Empty\n      return 0\n  end\n")), EvalValue::Int32(9));
+    assert_eq!(value(&src("Int", "  let w = wrap(41)\n  return w.v + 1\n")), EvalValue::Int(42));
+}
+
+#[test]
+fn option_result_constructors_and_helpers() {
+    let decls = "choice AppError\n  Config(code: Int)\n  Parse(code: Int)\nend\nfunction parse(x: Int) returns Result<Int, AppError>\n  if x < 0\n    return Err(Parse(code: x))\n  end\n  return Ok(x * 2)\nend\nfunction load(x: Int) returns Result<Int, AppError>\n  let v = try withContext(parse(x), Config(code: 7))\n  return Ok(v + 1)\nend\nfunction code(r: Result<Int, AppError>) returns Int\n  match r\n    case Ok(v)\n      return v\n    case Err(e)\n      match e\n        case Config(code)\n          return 1000 + code\n        case Parse(code)\n          return 2000 + code\n      end\n  end\nend\n";
+    let src = |ret: &str, body: &str| format!("{decls}{}", entry(ret, body));
+    assert_eq!(value(&src("Int", "  return code(load(5))\n")), EvalValue::Int(11));
+    assert_eq!(value(&src("Int", "  return code(load(-3))\n")), EvalValue::Int(1007));
+    assert_eq!(value(&src("Int", "  let empty: Option<Int> = None\n  return code(okOr(empty, Parse(code: 4)))\n")), EvalValue::Int(2004));
+    assert_eq!(value(&src("Int", "  return code(okOr(Some(8), Parse(code: 4)))\n")), EvalValue::Int(8));
+    assert_eq!(
+        value(&src("Bool", "  let a: Option<Int> = Some(1)\n  let b: Option<Int> = None\n  return isSome(a) and isNone(b) and isOk(parse(1)) and isErr(parse(-1)) and not isSome(b)\n")),
+        EvalValue::Bool(true)
+    );
+    assert_eq!(value(&src("Int32", "  let o: Option<Int32> = None\n  return unwrapOr(o, 3)\n")), EvalValue::Int32(3));
+    assert_eq!(value(&src("Int32", "  let o: Option<Int32> = Some(4)\n  return unwrapOr(o, 3)\n")), EvalValue::Int32(4));
+    assert_eq!(value(&src("Int", "  return unwrapOr(parse(-1), 5) + unwrapOr(parse(10), 0)\n")), EvalValue::Int(25));
+    assert_eq!(
+        value(&src("Option<Int8>", "  return Some(-5)\n")),
+        EvalValue::Choice("Option".into(), "Some".into(), vec![EvalValue::Int8(-5)])
+    );
+}
+
+const NODE: &str = "record Node\n  v: Int\n  next: Option<Own<Node>>\nend\nfunction total(list: Option<Own<Node>>) returns Int\n  var sum = 0\n  var cur = list\n  var going = true\n  while going\n    match cur\n      case Some(b)\n        let node = unbox(b)\n        sum = sum + node.v\n        cur = node.next\n      case None\n        going = false\n    end\n  end\n  return sum\nend\n";
+
+#[test]
+fn own_lists_deep_clone_and_drop_without_recursion() {
+    let build = "  var head: Option<Own<Node>> = None\n  for i in 0..500\n    head = Some(own(Node(v: i, next: take head)))\n  end\n";
+    let src = format!("{NODE}{}", entry("Int", &format!("{build}  let copy = head\n  return total(head) + total(copy)\n")));
+    assert_eq!(value(&src), EvalValue::Int(2 * (0..500).sum::<i64>()));
+    let src = format!("{NODE}{}", entry("Bool", &format!("{build}  let copy = head\n  return copy == head and hash(copy) == hash(head)\n")));
+    assert_eq!(value(&src), EvalValue::Bool(true));
+    // A 20k-node chain is dropped at function exit: dropping must not recurse per node.
+    let deep = format!("{NODE}{}", entry("Int", "  var head: Option<Own<Node>> = None\n  for i in 0..20000\n    head = Some(own(Node(v: i, next: take head)))\n  end\n  return 7\n"));
+    assert_eq!(
+        eval_sal_source(&deep, "entry", 10_000_000).map_err(|e| e.clone()),
+        Ok(EvalOutcome::Value(EvalValue::Int(7)))
+    );
+}
+
+#[test]
+fn structural_equality_ordering_and_hash() {
+    let decls = "record P\n  b: Int\n  a: Int\nend\nchoice Shape\n  Dot\n  Circle(r: Int)\n  Square(s: Int)\nend\n";
+    let src = |ret: &str, body: &str| format!("{decls}{}", entry(ret, body));
+    // Declaration order, not field-name order: `b` decides first.
+    assert_eq!(value(&src("Bool", "  return P(b: 1, a: 9) < P(b: 2, a: 0)\n")), EvalValue::Bool(true));
+    assert_eq!(value(&src("Bool", "  return P(b: 1, a: 9) == P(a: 9, b: 1) and P(b: 1, a: 2) >= P(b: 1, a: 2)\n")), EvalValue::Bool(true));
+    assert_eq!(value(&src("Bool", "  return Dot < Circle(r: 0) and Circle(r: 9) < Square(s: 1) and Circle(r: 1) < Circle(r: 2)\n")), EvalValue::Bool(true));
+    assert_eq!(
+        value(&src("Bool", "  let n: Option<Int> = None\n  let ok: Result<Int, Int> = Ok(9)\n  let err: Result<Int, Int> = Err(0)\n  return n < Some(0) and ok < err and \"ab\" < \"b\" and false < true and [1, 2] < [1, 3]\n")),
+        EvalValue::Bool(true)
+    );
+    let hash = |expr: &str| match value(&src("UInt64", &format!("  return hash({expr})\n"))) {
+        EvalValue::UInt64(h) => h,
+        other => panic!("hash returned {other:?}"),
+    };
+    assert_eq!(hash("5"), runtime_hash(&[5]));
+    assert_eq!(hash("true"), runtime_hash(&[1]));
+    assert_eq!(hash("\"ab\""), runtime_hash(&[2, 97, 98]));
+    assert_eq!(hash("P(b: 1, a: 9)"), runtime_hash(&[1, 9]));
+    assert_eq!(hash("Circle(r: 4)"), runtime_hash(&[1, 4]));
+    assert_eq!(hash("Some(3)"), runtime_hash(&[1, 3]));
+    assert_eq!(hash("[7, 8]"), runtime_hash(&[7, 8]));
+    assert_eq!(hash("own(6)"), runtime_hash(&[6]));
+    assert_eq!(hash("1.50 as Decimal"), hash("1.5 as Decimal"));
+    assert_eq!(hash("1.5 as Decimal"), runtime_hash(&[15, 0, 1]));
+    assert_eq!(value(&src("UInt64", "  let x: UInt64 = 18446744073709551615\n  return hash(x)\n")), EvalValue::UInt64(runtime_hash(&[-1])));
+}
+
+#[test]
+fn legacy_handles_keep_int_semantics_and_gain_ordered_maps_sets_queues() {
+    let map = "  let m = mapNew()\n  mapSet(m, 5, 50)\n  mapSet(m, 1, 10)\n  mapSet(m, 5, 55)\n";
+    assert_eq!(value(&entry("Int", &format!("{map}  return mapKeyAt(m, 0) * 100 + mapValAt(m, 0) + mapLength(m) * 1000\n"))), EvalValue::Int(2555));
+    assert_eq!(value(&entry("Int", &format!("{map}  let gone = mapRemove(m, 5)\n  let again = mapRemove(m, 5)\n  return mapKeyAt(m, 0) + mapLength(m) * 10\n"))), EvalValue::Int(11));
+    assert_eq!(fault(&entry("Int", &format!("{map}  return mapKeyAt(m, 2)\n"))), SalFault::Bounds);
+    assert_eq!(fault(&entry("Int", "  let m = mapNew()\n  return mapGet(m, 3)\n")), SalFault::Bounds);
+    let set = "  let s = setNew()\n  let a = setInsert(s, 3)\n  let b = setInsert(s, 1)\n  let c = setInsert(s, 3)\n";
+    assert_eq!(value(&entry("Int", &format!("{set}  return a * 100 + b * 10 + c + setGetAt(s, 1) * 1000 + setLength(s) * 10000\n"))), EvalValue::Int(21110));
+    assert_eq!(value(&entry("Bool", &format!("{set}  let r = setRemove(s, 3)\n  return r and not setContains(s, 3) and setGetAt(s, 0) == 1\n"))), EvalValue::Bool(true));
+    let queue = "  let q = queueNew()\n  let n = queuePush(q, 4)\n  let m = queuePush(q, 9)\n";
+    assert_eq!(value(&entry("Int", &format!("{queue}  let first = queuePop(q)\n  return first * 100 + queuePeek(q) * 10 + queueLength(q)\n"))), EvalValue::Int(491));
+    assert_eq!(fault(&entry("Int", "  let q = queueNew()\n  return queuePop(q)\n")), SalFault::Bounds);
+    // Clones are copy-on-write aliases.
+    assert_eq!(value(&entry("Int", &format!("{set}  let t = setClone(s)\n  let d = setInsert(t, 8)\n  return setLength(s) * 10 + setLength(t)\n"))), EvalValue::Int(23));
+}
+
+#[test]
+fn typed_containers_store_typed_values() {
+    let node = "record Node\n  v: Int32\nend\n";
+    let src = |ret: &str, body: &str| format!("{node}{}", entry(ret, body));
+    assert_eq!(value(&src("Int32", "  let xs: List<Int32> = listNew()\n  listPush(xs, 5)\n  listPush(xs, 6)\n  return listGet(xs, 1)\n")), EvalValue::Int32(6));
+    assert_eq!(value(&src("UInt8", "  let xs = listNew<UInt8>()\n  listPush(xs, 250)\n  return listGet(xs, 0)\n")), EvalValue::UInt8(250));
+    assert_eq!(value(&src("Int32", "  let m = mapNew<String, Int32>()\n  mapSet(m, \"b\", 2)\n  mapSet(m, \"a\", 1)\n  mapSet(m, \"b\", 3)\n  return mapGet(m, \"b\") * 10 + mapGet(m, mapKeyAt(m, 1))\n")), EvalValue::Int32(31));
+    assert_eq!(value(&src("Int32", "  let p = poolNew<Node>()\n  let id = poolAlloc(p, Node(v: 12))\n  let n: Node = poolGet(p, id)\n  return n.v\n")), EvalValue::Int32(12));
+    assert_eq!(value(&src("Bool", "  let s: Set<String> = setNew()\n  let a = setInsert(s, \"x\")\n  let b = setInsert(s, \"x\")\n  return a == 1 and b == 0 and setContains(s, \"x\")\n")), EvalValue::Bool(true));
+    assert_eq!(value(&src("Int16", "  let q: Queue<Int16> = queueNew()\n  queuePush(q, 7)\n  return queuePop(q)\n")), EvalValue::Int16(7));
+    assert_eq!(fault(&src("Int32", "  let xs: List<Int32> = listNew()\n  return listGet(xs, 0)\n")), SalFault::Bounds);
+}
+
+#[test]
+fn slices_view_arrays_lists_and_strings_with_bounds_traps() {
+    let sum = "function sum(s: Slice<Int>) returns Int\n  var total = 0\n  for i in 0..sliceLength(s)\n    total = total + sliceGet(s, i)\n  end\n  return total\nend\n";
+    let src = |ret: &str, body: &str| format!("{sum}{}", entry(ret, body));
+    assert_eq!(value(&src("Int", "  let arr = [1, 2, 3, 4]\n  let s = asSlice(arr)\n  return sum(s) * 100 + sum(subSlice(s, 1, 3))\n")), EvalValue::Int(1005));
+    assert_eq!(value(&src("Int", "  let xs: List<Int> = listNew()\n  listPush(xs, 4)\n  listPush(xs, 5)\n  let s = asSlice(xs)\n  return sum(s) + sliceLength(subSlice(s, 2, 2))\n")), EvalValue::Int(9));
+    assert_eq!(fault(&src("Int", "  let arr = [1, 2]\n  let s = asSlice(arr)\n  return sliceGet(s, 2)\n")), SalFault::Bounds);
+    assert_eq!(fault(&src("Int", "  let arr = [1, 2]\n  let s = subSlice(asSlice(arr), 2, 1)\n  return 0\n")), SalFault::Bounds);
+    assert_eq!(fault(&src("Int", "  let arr = [1, 2]\n  let s = subSlice(asSlice(arr), 0, 3)\n  return 0\n")), SalFault::Bounds);
+    assert_eq!(
+        value(&entry("Int", "  let hello = \"hello\"\n  let el = \"el\"\n  let a = asStrSlice(hello)\n  let b = strSubSlice(a, 1, 3)\n  let same = strSliceEquals(b, asStrSlice(el)) and b == asStrSlice(el)\n  if same\n    return strSliceLength(b) * 1000 + strSliceByteAt(b, 0)\n  end\n  return 0\n")),
+        EvalValue::Int(2101)
+    );
+    assert_eq!(fault(&entry("Int", "  let hi = \"hi\"\n  let a = asStrSlice(hi)\n  return strSliceByteAt(a, 2)\n")), SalFault::Bounds);
+    assert_eq!(fault(&entry("Int", "  let hi = \"hi\"\n  let a = asStrSlice(hi)\n  let b = strSubSlice(a, 1, 5)\n  return 0\n")), SalFault::Bounds);
+}
+
+#[test]
+fn p1_2_generic_substitution_and_static_local_types_keep_narrow_literals() {
+    let decls = "record Box<a>\n  value: a\nend\nfunction make_list<a>(x: a) returns List<a> effects [alloc]\n  let xs: List<a> = listNew()\n  listPush(xs, x)\n  return xs\nend\nfunction replace<a>(b: Box<a>, v: a) returns Box<a>\n  return Box(value: v)\nend\n";
+    let src = |body: &str| format!("{decls}{}", entry("Int32", body));
+    assert_eq!(value(&src("  let xs = make_list<Int32>(1)\n  listPush(xs, 2)\n  return listGet(xs, 1) + (1 as Int32)\n")), EvalValue::Int32(3));
+    assert_eq!(value(&src("  let o: Option<Int32> = None\n  let y = unwrapOr(o, 2)\n  return y\n")), EvalValue::Int32(2));
+    assert_eq!(value(&src("  let r: Result<Int32, Int> = Err(5)\n  let y = unwrapOr(r, 2)\n  return y\n")), EvalValue::Int32(2));
+    assert_eq!(value(&src("  let b = replace(Box<Int32>(value: 1), 2)\n  return b.value + (1 as Int32)\n")), EvalValue::Int32(3));
+}
+
+#[test]
+fn p1_6_deep_own_chains_convert_to_host_values_iteratively() {
+    let src = format!("{NODE}{}", entry("Option<Own<Node>>", "  var head: Option<Own<Node>> = None\n  for i in 0..20000\n    head = Some(own(Node(v: i, next: take head)))\n  end\n  return head\n"));
+    let Ok(EvalOutcome::Value(mut cur)) = eval_sal_source(&src, "entry", 10_000_000) else { panic!("deep chain did not evaluate") };
+    let mut depth = 0;
+    while let EvalValue::Choice(_, variant, mut payload) = cur {
+        if variant == "None" {
+            break;
+        }
+        let Some(EvalValue::Record(_, mut fields)) = payload.pop() else { panic!("Some(node) at depth {depth}") };
+        assert_eq!(fields.get("v"), Some(&EvalValue::Int(19_999 - depth)));
+        cur = fields.remove("next").unwrap_or(EvalValue::Unit);
+        depth += 1;
+    }
+    assert_eq!(depth, 20_000);
+}

@@ -43,6 +43,10 @@ pub(super) fn check_array_lit(
         checker.push(span, "array literal needs at least one element (`Array` sizes are positive)", None);
         return None;
     };
+    if !checker.table.type_may_escape(&elem) {
+        checker.push(span, format!("array literal cannot hold borrowed view `{elem}` (it never escapes its owner)"), None);
+        return None;
+    }
     if let Some(size) = expected_size
         && size != elements.len()
     {
@@ -85,6 +89,10 @@ pub(super) fn check_array_set(checker: &mut FnChecker<'_>, args: &[CallArg], spa
         if arg.mode != ParamMode::Read {
             checker.push(arg.span, format!("`arraySet` index and value are `read` arguments, got `{}`", arg.mode), None);
         }
+    }
+    // @sace-calls check_not_borrowed
+    if let Some(root) = array.expr.root_var() {
+        checker.check_not_borrowed(root, array.span, "mutate");
     }
     match array.expr.root_var().map(|root| (root, checker.locals.get(root).map(|b| b.mutable))) {
         Some((_, Some(true))) => {}

@@ -160,30 +160,44 @@ const ALL_EMIT_TARGETS: [EmitTarget; 7] = [
 ];
 
 pub fn generate_emit_unsupported_case(rng: &mut Rng) -> EmitUnsupportedCase {
-    const CASES: [(&str, &str); 5] = [
-        ("generic_result", "record Outcome\n  res: Result<Int, Int>\nend\n"),
+    const PAYLOAD_REJECT_TARGETS: [EmitTarget; 2] = [EmitTarget::Wgsl, EmitTarget::St];
+    const CASES: [(&str, &str, &[EmitTarget]); 6] = [
+        (
+            "generic_result_gpu_plc",
+            "record Outcome\n  res: Result<Int, Int>\nend\n",
+            &PAYLOAD_REJECT_TARGETS,
+        ),
+        (
+            "generic_own",
+            "record OwnedBox\n  item: Own<Int>\nend\n",
+            &ALL_EMIT_TARGETS,
+        ),
         (
             "generic_pool_id",
             "record NodeHolder\n  pool: Pool<Int>\n  root: Id<Int>\nend\n",
+            &ALL_EMIT_TARGETS,
         ),
         (
             "generic_list_map",
             "record Store\n  items: List<Int>\n  index: Map<Int, Int>\nend\n",
+            &ALL_EMIT_TARGETS,
         ),
         (
             "generic_secret_option",
             "record Vault\n  key: Secret<Int>\n  opt: Option<Int>\nend\n",
+            &ALL_EMIT_TARGETS,
         ),
         (
             "interface_decl",
             "interface Clock\n  function now() returns Int\nend\n",
+            &ALL_EMIT_TARGETS,
         ),
     ];
-    let (label, source) = CASES[rng.range(CASES.len())];
+    let (label, source, must_reject_targets) = CASES[rng.range(CASES.len())];
     EmitUnsupportedCase {
         label,
         source: source.to_string(),
-        must_reject_targets: &ALL_EMIT_TARGETS,
+        must_reject_targets,
     }
 }
 

@@ -188,6 +188,7 @@ fn hoist_clause(expr: &Expr, f: &FnDecl, ctx: &EmitContext, name: String, ensure
     }
     let sig = FnSig {
         name: name.clone(),
+        type_params: Vec::new(),
         params,
         ret: TypeExpr::named("Bool"),
         effects: EffectSet::default(),
@@ -196,7 +197,7 @@ fn hoist_clause(expr: &Expr, f: &FnDecl, ctx: &EmitContext, name: String, ensure
         span,
     };
     let helper = FnDecl { sig, contracts: Vec::new(), body: vec![Stmt::Return { value: Some(body), span }] };
-    Some((Expr::Call { callee: name, args, span }, helper))
+    Some((Expr::Call { callee: name, args, span, type_args: Vec::new() }, helper))
 }
 
 /// `f` with every contract clause holding a branch expression replaced by a helper call,

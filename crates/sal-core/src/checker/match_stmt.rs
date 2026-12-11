@@ -81,6 +81,8 @@ fn bind_pattern_fields(
                 mutable: false,
                 is_must,
                 span: arm_span,
+                // Pattern bindings live in the arm's block.
+                scope: checker.depth + 1,
             },
         );
     }
@@ -93,26 +95,24 @@ fn check_variant_pattern(
     bindings: &[String],
     arm_span: Span,
 ) {
+    // Generic instantiations (`Pair<Int, String>`) bind payloads at their concrete types.
+    // @sace-calls choice_instance
+    if let Some((choice_name, variants)) = scr_ty.and_then(|t| checker.table.choice_instance(t)) {
+        if let Some(variant) = variants.iter().find(|v| v.name == name) {
+            let tys: Vec<TypeExpr> = variant.fields.iter().map(|f| f.ty.clone()).collect();
+            bind_pattern_fields(checker, name, &tys, bindings, arm_span);
+        } else {
+            checker.push(arm_span, format!("unknown variant `{name}` for choice `{choice_name}`"), None);
+        }
+        return;
+    }
     match scr_ty {
         Some(TypeExpr::Named(choice_name)) => {
-            let Some(choice) = checker.table.choices.get(choice_name).cloned() else {
-                checker.push(
-                    arm_span,
-                    format!("variant pattern `{name}` does not match scrutinee of type `{choice_name}`"),
-                    None,
-                );
-                return;
-            };
-            if let Some(variant) = choice.variants.iter().find(|v| v.name == name) {
-                let tys: Vec<TypeExpr> = variant.fields.iter().map(|f| f.ty.clone()).collect();
-                bind_pattern_fields(checker, name, &tys, bindings, arm_span);
-            } else {
-                checker.push(
-                    arm_span,
-                    format!("unknown variant `{name}` for choice `{choice_name}`"),
-                    None,
-                );
-            }
+            checker.push(
+                arm_span,
+                format!("variant pattern `{name}` does not match scrutinee of type `{choice_name}`"),
+                None,
+            );
         }
         Some(TypeExpr::Generic { name: gname, args })
             if gname == "Option" && args.len() == 1 =>
@@ -182,6 +182,7 @@ fn check_int_pattern(
     }
 }
 
+// @sace-calls choice_instance
 fn check_exhaustiveness(
     checker: &mut FnChecker<'_>,
     scr_ty: Option<&TypeExpr>,
@@ -191,16 +192,15 @@ fn check_exhaustiveness(
     has_wildcard: bool,
     span: Span,
 ) -> bool {
+    let instance = scr_ty.and_then(|t| checker.table.choice_instance(t));
     if has_wildcard {
         match scr_ty {
-            Some(TypeExpr::Named(cname)) if checker.table.choices.contains_key(cname) => {
-                if let Some(choice) = checker.table.choices.get(cname).cloned() {
-                    for v in &choice.variants {
-                        if !covered_variants.contains(&v.name)
-                            && v.fields.iter().any(|f| checker.table.is_must_type(&f.ty))
-                        {
-                            checker.push(span, format!("wildcard `else` arm discards linear `must` payload of variant `{}`", v.name), None);
-                        }
+            Some(_) if instance.is_some() => {
+                for v in instance.iter().flat_map(|(_, variants)| variants) {
+                    if !covered_variants.contains(&v.name)
+                        && v.fields.iter().any(|f| checker.table.is_must_type(&f.ty))
+                    {
+                        checker.push(span, format!("wildcard `else` arm discards linear `must` payload of variant `{}`", v.name), None);
                     }
                 }
             }
@@ -228,12 +228,12 @@ fn check_exhaustiveness(
         return true;
     }
     match scr_ty {
-        Some(TypeExpr::Named(cname)) if checker.table.choices.contains_key(cname) => {
-            let Some(choice) = checker.table.choices.get(cname).cloned() else {
+        Some(_) if instance.is_some() => {
+            let Some((cname, variants)) = instance else {
                 return false;
             };
             let mut complete = true;
-            for v in &choice.variants {
+            for v in &variants {
                 if !covered_variants.contains(&v.name) {
                     complete = false;
                     checker.push(
@@ -321,6 +321,7 @@ pub fn check_match_stmt(
     for arm in arms {
         checker.locals = before.locals.clone();
         checker.moved_ids = before.moved_ids.clone();
+        let first_binding = checker.next_binding_id;
         match &arm.pattern {
             Pattern::Wildcard => has_wildcard = true,
             Pattern::Variant { name, bindings } => {
@@ -345,6 +346,8 @@ pub fn check_match_stmt(
                 }
             }
         }
+        // @sace-calls note_pattern_handles
+        checker.note_pattern_handles(first_binding, scrutinee);
         if !check_branch_body(checker, &arm.body, arm.span, values.as_deref_mut()) {
             check_block_local_must_leaks(checker, &before, arm.span);
             non_returning_arms.push(checker.moved_ids.clone());

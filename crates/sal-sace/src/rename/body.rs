@@ -1,7 +1,64 @@
 //! Function and test body tokens: calls, constructors, unit wraps and `let` / `case` binders.
 
 use super::{RenameCursor, bump_tok, consume_ident, cur_kind, path_end, scan_type_expr};
-use sal_core::TokenKind;
+
+/// True when token `b` starts exactly where token `a` (spelled with `width` characters) ends.
+fn touches(a: &Token, width: usize, b: &Token) -> bool {
+    let width = u32::try_from(width).ok();
+    a.span.line == b.span.line && width.and_then(|w| a.span.col.checked_add(w)) == Some(b.span.col)
+}
+
+/// Index of the `>` closing explicit call type arguments `<...>` that start at `start`;
+/// `None` for a comparison. Exactly as `sal_core`'s parser: the `<` touches the callee, the
+/// list holds only type tokens (an integer only as an `Array` size after `,`), and the
+/// closing `>` touches `(`, so `foo < bar > (false)` is a comparison.
+// @sace-calls touches
+fn call_type_args_close(cur: &RenameCursor<'_>, start: usize) -> Option<usize> {
+    let callee = cur.tokens.get(start.checked_sub(1)?)?;
+    let TokenKind::Ident(name) = &callee.kind else { return None };
+    if !touches(callee, name.chars().count(), cur.tokens.get(start)?) {
+        return None;
+    }
+    let mut depth = 0_i64;
+    let mut idx = start;
+    while let Some(tok) = cur.tokens.get(idx) {
+        let after_comma = idx.checked_sub(1).and_then(|i| cur.tokens.get(i)).is_some_and(|t| t.kind == TokenKind::Comma);
+        let (delta, width) = match tok.kind {
+            TokenKind::Lt => (1, 1),
+            TokenKind::Gt => (-1, 1),
+            TokenKind::Shr => (-2, 2),
+            TokenKind::Ident(_) | TokenKind::ColonColon | TokenKind::Comma => (0, 0),
+            TokenKind::Int(_) if after_comma => (0, 0),
+            _ => return None,
+        };
+        depth += delta;
+        if depth <= 0 {
+            let next = cur.tokens.get(idx + 1)?;
+            return (depth == 0 && next.kind == TokenKind::LParen && touches(tok, width, next)).then_some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// `callee<T1, T2>(`: renames the callee and every type named in its type arguments.
+// @sace-calls call_type_args_close
+fn scan_call_with_type_args(cur: &mut RenameCursor<'_>, end: usize) -> bool {
+    let Some(close) = call_type_args_close(cur, end) else {
+        return false;
+    };
+    consume_ident(cur, true);
+    while cur.idx <= close && *cur_kind(cur) != TokenKind::Eof {
+        if matches!(cur_kind(cur), TokenKind::Ident(_)) {
+            scan_type_expr(cur, 0);
+        } else {
+            bump_tok(cur);
+        }
+    }
+    true
+}
+
+use sal_core::{Token, TokenKind};
 
 fn scan_case_pattern(cur: &mut RenameCursor<'_>) {
     bump_tok(cur); // `case`
@@ -50,7 +107,7 @@ pub(super) fn scan_body_tokens(cur: &mut RenameCursor<'_>, in_fn_body: bool) {
                 }
                 bump_tok(cur);
             }
-            TokenKind::While | TokenKind::Match => {
+            TokenKind::While | TokenKind::For | TokenKind::Match => {
                 block_depth += 1;
                 bump_tok(cur);
             }
@@ -94,7 +151,10 @@ pub(super) fn scan_body_tokens(cur: &mut RenameCursor<'_>, in_fn_body: bool) {
                     Some(TokenKind::Ident(w)) if w.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
                 );
                 let next = cur.tokens.get(end).map_or(&TokenKind::Eof, |t| &t.kind);
-                if *next == TokenKind::LParen {
+                // @sace-calls scan_call_with_type_args
+                if *next == TokenKind::Lt && scan_call_with_type_args(cur, end) {
+                    // explicit type arguments: `f<Int32>(x)`, `ns::Box<Cents>(value: 1)`
+                } else if *next == TokenKind::LParen {
                     consume_ident(cur, true); // fn call or record ctor, possibly `ns::f(...)`
                 } else if *next == TokenKind::Colon && end == cur.idx + 1 {
                     bump_tok(cur); // named argument / record field label

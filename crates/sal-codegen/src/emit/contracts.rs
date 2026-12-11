@@ -303,10 +303,11 @@ fn rewrite_ensures_expr(expr: &Expr, rw: &mut RewriteState<'_>) -> Expr {
             field: field.clone(),
             span: *span,
         },
-        Expr::Call { callee, args, span } => Expr::Call {
+        Expr::Call { callee, args, span, type_args } => Expr::Call {
             callee: callee.clone(),
             args: rewrite_call_args(args, rw),
             span: *span,
+            type_args: type_args.clone(),
         },
         Expr::MethodCall { receiver, method, args, span } => Expr::MethodCall {
             receiver: Box::new(rewrite_ensures_expr(receiver, rw)),

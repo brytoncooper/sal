@@ -22,6 +22,8 @@ struct RenameCursor<'a> {
     is_definition: bool,
     /// Namespace of the scanned symbol (`namespace a.b` header), for unqualified references.
     namespace: Vec<String>,
+    /// `>` closers still owed to enclosing type-argument lists after a `>>` token.
+    pending_gt: usize,
     hits: Vec<Hit>,
 }
 
@@ -109,30 +111,73 @@ fn consume_ident(cur: &mut RenameCursor<'_>, rename: bool) {
     }
 }
 
+/// True at a bare lowercase identifier (not `ns::path`): an opaque type parameter.
+fn at_type_param(cur: &RenameCursor<'_>) -> bool {
+    matches!(cur_kind(cur), TokenKind::Ident(w) if sal_core::ast::is_lowercase_ident(w))
+        && *ahead_kind(cur, 1) != TokenKind::ColonColon
+}
+
+/// Skips a declaration's `<a, b>` type-parameter list: binders, never references.
+fn skip_type_params(cur: &mut RenameCursor<'_>) {
+    if *cur_kind(cur) != TokenKind::Lt {
+        return;
+    }
+    while !matches!(cur_kind(cur), TokenKind::Gt | TokenKind::Eof) {
+        bump_tok(cur);
+    }
+    bump_tok(cur);
+}
+
+/// True where a type-argument list closes: an owed `>` from a `>>`, a `>` or a `>>`.
+fn at_type_close(cur: &RenameCursor<'_>) -> bool {
+    cur.pending_gt > 0 || matches!(cur_kind(cur), TokenKind::Gt | TokenKind::Shr)
+}
+
+/// Closes one type-argument list; `>>` closes this one and owes the enclosing one a `>`.
+fn take_type_close(cur: &mut RenameCursor<'_>) {
+    if cur.pending_gt > 0 {
+        cur.pending_gt -= 1;
+    } else if *cur_kind(cur) == TokenKind::Shr {
+        bump_tok(cur);
+        cur.pending_gt += 1;
+    } else if *cur_kind(cur) == TokenKind::Gt {
+        bump_tok(cur);
+    }
+}
+
+// @sace-calls at_type_param
+// @sace-calls at_type_close
+// @sace-calls take_type_close
 fn scan_type_expr(cur: &mut RenameCursor<'_>, depth: usize) {
     if depth >= MAX_TYPE_NESTING {
         return;
     }
-    consume_ident(cur, true);
-    if *cur_kind(cur) != TokenKind::Lt {
-        return;
-    }
-    bump_tok(cur);
-    while !matches!(cur_kind(cur), TokenKind::Gt | TokenKind::Eof) {
-        let start = cur.idx;
-        if matches!(cur_kind(cur), TokenKind::Int(_)) {
-            bump_tok(cur);
-        } else {
-            scan_type_expr(cur, depth + 1);
-        }
-        if *cur_kind(cur) == TokenKind::Comma || (*cur_kind(cur) != TokenKind::Gt && cur.idx == start) {
-            bump_tok(cur);
-        } else if *cur_kind(cur) != TokenKind::Gt {
-            break;
-        }
-    }
-    if *cur_kind(cur) == TokenKind::Gt {
+    // Type parameters shadow any same-named top-level item.
+    let rename = !at_type_param(cur);
+    consume_ident(cur, rename);
+    if *cur_kind(cur) == TokenKind::Lt {
         bump_tok(cur);
+        while !at_type_close(cur) && *cur_kind(cur) != TokenKind::Eof {
+            let start = cur.idx;
+            if matches!(cur_kind(cur), TokenKind::Int(_)) {
+                bump_tok(cur);
+            } else {
+                scan_type_expr(cur, depth + 1);
+            }
+            if at_type_close(cur) {
+                break;
+            }
+            if *cur_kind(cur) == TokenKind::Comma || cur.idx == start {
+                bump_tok(cur);
+            } else {
+                break;
+            }
+        }
+        take_type_close(cur);
+    }
+    if depth == 0 {
+        // A `>>` ending a whole type (or call type-argument list) owes nothing further.
+        cur.pending_gt = 0;
     }
 }
 
@@ -169,6 +214,8 @@ fn scan_typed_field_list(cur: &mut RenameCursor<'_>) {
 fn scan_fn_header(cur: &mut RenameCursor<'_>, top_level: bool) {
     bump_tok(cur); // `function`
     consume_ident(cur, top_level && cur.is_definition);
+    // @sace-calls skip_type_params
+    skip_type_params(cur);
     if *cur_kind(cur) == TokenKind::LParen {
         scan_typed_field_list(cur);
     }
@@ -197,6 +244,8 @@ fn scan_fn_header(cur: &mut RenameCursor<'_>, top_level: bool) {
 fn scan_type_decl_block(cur: &mut RenameCursor<'_>, kind: &TokenKind) {
     bump_tok(cur); // `record` / `choice` / `interface`
     consume_ident(cur, cur.is_definition);
+    // @sace-calls skip_type_params
+    skip_type_params(cur);
     skip_line_breaks(cur);
     while !matches!(cur_kind(cur), TokenKind::End | TokenKind::Eof) {
         let start = cur.idx;
@@ -338,6 +387,7 @@ pub fn rename_sal_body(
         new_name,
         is_definition,
         namespace: Vec::new(),
+        pending_gt: 0,
         hits: Vec::new(),
     };
     scan_sal_items(&mut cur);

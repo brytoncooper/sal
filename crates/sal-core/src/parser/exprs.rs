@@ -160,16 +160,15 @@ impl Parser {
             TokenKind::Ident(name) => {
                 let sp = self.advance().span;
                 let name = self.qualified_tail(name)?;
-                if matches!(self.peek_kind(), TokenKind::LParen) {
+                // @sace-calls parse_call_type_args
+                let type_args = self.parse_call_type_args()?;
+                if type_args.is_some() || matches!(self.peek_kind(), TokenKind::LParen) {
                     let args = self.parse_args()?;
                     let next_h = self.last_expr_height.saturating_add(1);
                     self.check_depth(self.depth.saturating_add(next_h))?;
                     self.last_expr_height = next_h;
-                    Ok(Expr::Call {
-                        callee: name,
-                        args,
-                        span: sp,
-                    })
+                    let type_args = type_args.unwrap_or_default();
+                    Ok(Expr::Call { callee: name, args, span: sp, type_args })
                 } else {
                     self.last_expr_height = 1;
                     Ok(Expr::Var(name, sp))

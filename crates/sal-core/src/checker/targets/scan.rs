@@ -1,5 +1,6 @@
 //! Direct (non-transitive) facts for one symbol, plus its outgoing dependency edges.
 
+use super::lowering::is_view_scalar;
 use super::{
     CapabilityTier, DEVICE, EMITTED, SymbolTargetReport, TargetCompat, TargetId,
     TargetIncompatibilityReason as Why,
@@ -7,8 +8,8 @@ use super::{
 use crate::ast::{
     ChoiceDecl, Expr, FnSig, MatchArm, ParamMode, Pattern, Stmt, TypeExpr,
 };
-use crate::builtins::lookup_builtin;
 use crate::checker::SymbolTable;
+use crate::checker::generics::builtin_generic_arity;
 use crate::contract::ResourceFacts;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,13 +31,15 @@ impl Node {
         }
     }
 
-    fn raise(&mut self, tier: CapabilityTier) {
+    pub(super) fn raise(&mut self, tier: CapabilityTier) {
         self.facts.capability_tier = self.facts.capability_tier.max(tier);
     }
 
     // @sace-calls reject
     // @sace-calls raise
     // @sace-calls use_named_type
+    // @sace-calls use_value_generic
+    // @sace-calls builtin_generic_arity
     pub(super) fn use_type(&mut self, ty: &TypeExpr) {
         match ty {
             TypeExpr::Named(name) => self.use_named_type(name),
@@ -47,22 +50,20 @@ impl Node {
                 }
                 self.use_type(elem);
             }
+            TypeExpr::Generic { name, args } if builtin_generic_arity(name).is_none() => {
+                // A user generic record/choice: its facts arrive through the type edge.
+                self.types.insert(name.clone());
+                args.iter().for_each(|arg| self.use_type(arg));
+            }
             TypeExpr::Generic { name, args } => {
-                let heap = matches!(name.as_str(), "List" | "Map" | "Set" | "Queue" | "Pool");
-                let reason = if heap {
+                // Typed containers and `Own` boxes need the heap runtime only Native links.
+                if matches!(name.as_str(), "List" | "Map" | "Set" | "Queue" | "Pool" | "Own") {
                     self.raise(CapabilityTier::Alloc);
-                    Why::UsesHeapType(name.clone())
-                } else {
-                    Why::UsesGenericType(name.clone())
-                };
-                if matches!(name.as_str(), "Option" | "Result") {
-                    self.reject(&TargetId::ALL, &reason);
-                } else {
+                    let reason = Why::UsesHeapType(name.clone());
                     self.reject(EMITTED, &reason);
-                    // WASM peels `Secret<T>` to `T`.
-                    if name != "Secret" {
-                        self.reject(&[TargetId::Wasm], &reason);
-                    }
+                    self.reject(&[TargetId::Wasm], &reason);
+                } else {
+                    self.use_value_generic(name, args);
                 }
                 for arg in args {
                     self.use_type(arg);
@@ -72,8 +73,33 @@ impl Node {
     }
 
     // @sace-calls reject
+    // @sace-calls is_view_scalar
+    /// Heap-free built-in generics. Monomorphization lowers `Option` / `Result` to payload
+    /// choices, which WGSL and ST reject; `Slice<T>` is a borrowed view that costs exactly what
+    /// its element costs, lowered everywhere but WGSL / ST, and over scalar elements only on C11
+    /// and WASM. No source emitter lowers `Secret<T>` or `Id<T>`; WASM peels `Secret<T>` to `T`.
+    fn use_value_generic(&mut self, name: &str, args: &[TypeExpr]) {
+        let reason = Why::UsesGenericType(name.to_string());
+        match name {
+            "Option" | "Result" => self.reject(DEVICE, &reason),
+            "Slice" => {
+                self.reject(DEVICE, &reason);
+                if !args.iter().all(is_view_scalar) {
+                    self.reject(&[TargetId::Wasm, TargetId::C11], &reason);
+                }
+            }
+            _ => {
+                self.reject(EMITTED, &reason);
+                if name != "Secret" {
+                    self.reject(&[TargetId::Wasm], &reason);
+                }
+            }
+        }
+    }
+
+    // @sace-calls reject
     // @sace-calls raise
-    fn use_named_type(&mut self, name: &str) {
+    pub(super) fn use_named_type(&mut self, name: &str) {
         use TargetId::{C11, Js, St, Wasm, Wgsl};
         match name {
             "Bool" | "Unit" | "Float32" | "Int32" | "UInt32" => {}
@@ -93,10 +119,17 @@ impl Node {
                 self.raise(CapabilityTier::Alloc);
                 self.reject(&[Wasm, Wgsl, St], &Why::UsesHeapType(name.to_string()));
             }
+            // A zero-copy view like `Slice<T>`: its owner's `String` carries the heap cost.
+            "StrSlice" => {
+                self.reject(EMITTED, &Why::UsesGenericType(name.to_string()));
+                self.reject(&[Wasm], &Why::UsesGenericType(name.to_string()));
+            }
             "Bytes" => {
                 self.raise(CapabilityTier::Alloc);
                 self.reject(&[Wasm, C11, Js, Wgsl, St], &Why::UsesHeapType(name.to_string()));
             }
+            // Opaque type parameters are erased; their instantiations are scanned at use sites.
+            param if crate::ast::is_type_param_name(param) => {}
             user => {
                 self.types.insert(user.to_string());
             }
@@ -105,7 +138,7 @@ impl Node {
 
     // @sace-calls reject
     // @sace-calls raise
-    fn use_effect(&mut self, effect: &str) {
+    pub(super) fn use_effect(&mut self, effect: &str) {
         let hosted = matches!(effect, "alloc" | "io" | "net" | "log");
         if hosted {
             self.raise(CapabilityTier::Alloc);
@@ -165,7 +198,7 @@ impl Node {
         }
     }
 
-    fn use_variant(&mut self, name: &str, table: &SymbolTable) {
+    pub(super) fn use_variant(&mut self, name: &str, table: &SymbolTable) {
         if let Some(choice) = table.variants_to_choice.get(name) {
             self.types.insert(choice.clone());
         }
@@ -248,14 +281,16 @@ impl Node {
             | Expr::Old { expr, .. }
             | Expr::FieldAccess { base: expr, .. } => self.use_expr(expr, table),
             Expr::Try { expr, .. } => {
-                self.reject(&TargetId::ALL, &Why::UsesGenericType("Result".to_string()));
+                // A `match` over a payload choice once monomorphized.
+                self.reject(DEVICE, &Why::UsesGenericType("Result".to_string()));
                 self.use_expr(expr, table);
             }
             Expr::Binary { lhs, rhs, .. } => {
                 self.use_expr(lhs, table);
                 self.use_expr(rhs, table);
             }
-            Expr::Call { callee, args, .. } => {
+            Expr::Call { callee, args, type_args, .. } => {
+                type_args.iter().for_each(|ty| self.use_type(ty));
                 self.use_call(callee, table);
                 for arg in args {
                     self.use_expr(&arg.expr, table);
@@ -293,54 +328,6 @@ impl Node {
                 self.use_variant(name, table);
             }
             self.use_stmts(&arm.body, table);
-        }
-    }
-
-    // @sace-calls reject
-    // @sace-calls use_variant
-    // @sace-calls use_builtin
-    fn use_call(&mut self, callee: &str, table: &SymbolTable) {
-        if table.records.contains_key(callee) {
-            self.types.insert(callee.to_string());
-        } else if table.variants_to_choice.contains_key(callee) {
-            self.use_variant(callee, table);
-        } else if table.functions.contains_key(callee) {
-            self.calls.insert(callee.to_string());
-        } else if matches!(callee, "Some" | "None" | "Ok" | "Err") {
-            let name = if matches!(callee, "Some" | "None") { "Option" } else { "Result" };
-            self.reject(&TargetId::ALL, &Why::UsesGenericType(name.to_string()));
-        } else if INTRINSICS.contains(&callee) {
-            // Lowered by every backend; operand types are checked via their declarations.
-        } else if lookup_builtin(callee).is_some() {
-            self.use_builtin(callee);
-        } else {
-            self.calls.insert(callee.to_string());
-        }
-    }
-
-    // @sace-calls reject
-    // @sace-calls raise
-    // @sace-calls use_named_type
-    // @sace-calls use_effect
-    fn use_builtin(&mut self, name: &str) {
-        if let Some(spec) = lookup_builtin(name) {
-            for effect in spec.effects {
-                self.use_effect(effect);
-            }
-            if spec.ret == "Decimal" || spec.params.iter().any(|(_, ty)| *ty == "Decimal") {
-                self.use_named_type("Decimal");
-            } else if ["string", "bytes", "list", "map", "pool"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-            {
-                self.raise(CapabilityTier::Alloc);
-            }
-        }
-        let reason = Why::UsesBuiltin(name.to_string());
-        for target in TargetId::ALL {
-            if !lowers_builtin(target, name) {
-                self.reject(&[target], &reason);
-            }
         }
     }
 
@@ -390,24 +377,5 @@ impl Node {
             .map(|(target, _)| *target)
             .collect();
         SymbolTargetReport { facts: self.facts, targets }
-    }
-}
-
-/// Phase 1.1.1 bit, fixed-array and assertion intrinsics that every backend lowers.
-const INTRINSICS: &[&str] =
-    &["rotateLeft", "rotateRight", "arrayGet", "arraySet", "arrayLength", "assert", "assertEq"];
-
-/// Whether a backend lowers a runtime builtin.
-fn lowers_builtin(target: TargetId, name: &str) -> bool {
-    let decimal = name.starts_with("decimal");
-    let text = matches!(
-        name,
-        "stringLength" | "stringEquals" | "stringConcat" | "bytesLength" | "bytesGet"
-    );
-    match target {
-        TargetId::Native => true,
-        TargetId::Wasm | TargetId::C11 | TargetId::Rust => decimal,
-        TargetId::Swift | TargetId::Kotlin => decimal || text,
-        TargetId::Js | TargetId::Wgsl | TargetId::St => false,
     }
 }

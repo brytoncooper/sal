@@ -8,7 +8,9 @@
 //! lowers to `llvm.*.with.overflow.*` intrinsics, and every trap branches to one shared
 //! `cold noreturn` `@.sal.trap(i32 code)` stub that calls `abort()`. Namespaced functions are
 //! defined under their bijective plain-ASCII `sal_ns_...` symbol (see
-//! [`crate::mir::mangle_symbol`]); top-level names are emitted unchanged.
+//! [`crate::mir::mangle_symbol`]); top-level names are emitted unchanged. `Own<T>` boxes,
+//! typed containers and `Slice` / `StrSlice` views run on the `sal_rt_*` runtime with no
+//! heap allocation for views.
 
 mod array;
 mod bitwise;
@@ -17,6 +19,8 @@ mod compile;
 mod control;
 mod expr;
 mod func;
+mod own;
+mod view;
 
 pub use compile::{compile_mir_llvm_object, find_clang};
 
@@ -233,13 +237,16 @@ pub(crate) fn by_pointer(p: &MirParam) -> bool {
 
 // @sace-calls scalar_param_llvm
 /// Typed parameter list with MVS provenance attributes (`names = true` adds `%pN` / `%sret`).
-pub(crate) fn param_list(mir: &MirModule, params: &[MirParam], ret: &MirType, names: bool) -> String {
+/// With `escapes` (the body stores an array address into an `asSlice` view) pointer
+/// parameters are not `nocapture`, since their address is copied into the view's base word.
+pub(crate) fn param_list(mir: &MirModule, params: &[MirParam], ret: &MirType, names: bool, escapes: bool) -> String {
     let mut parts = Vec::with_capacity(params.len() + 1);
+    let nocapture = if escapes { "" } else { " nocapture" };
     for (idx, p) in params.iter().enumerate() {
         let mut part = if by_pointer(p) {
             let size = if p.ty.is_aggregate() { mir.size_of(&p.ty) } else { scalar_bytes(&p.ty) };
             let readonly = if p.mode != ParamMode::Edit { " readonly" } else { "" };
-            format!("ptr noalias{readonly} nocapture nonnull dereferenceable({size})")
+            format!("ptr noalias{readonly}{nocapture} nonnull dereferenceable({size})")
         } else {
             scalar_param_llvm(&p.ty)
         };
@@ -263,7 +270,7 @@ pub fn emit_mir_llvm_ir(mir: &MirModule, opt: LlvmOptLevel) -> Result<String, Ll
     let mut st = ModState::default();
     for ext in &mir.externs {
         let rsig = ret_sig_llvm(&ext.ret, true);
-        st.declare(&callable_symbol(&ext.name, true), &rsig, &param_list(mir, &ext.params, &ext.ret, false));
+        st.declare(&callable_symbol(&ext.name, true), &rsig, &param_list(mir, &ext.params, &ext.ret, false, false));
     }
     let mut bodies = String::new();
     for f in &mir.functions {

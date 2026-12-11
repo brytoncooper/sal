@@ -29,6 +29,7 @@ impl WasmEmitter<'_> {
     /// expressions (from their first typed value branch); `None` for every other expression.
     // @sace-calls is_wasm_intrinsic
     // @sace-calls branch_tail_type
+    // @sace-calls infer_view_type
     pub fn infer_compound_type(&self, expr: &Expr) -> Option<WasmType> {
         match expr {
             Expr::ArrayLit { elements, .. } => {
@@ -48,7 +49,7 @@ impl WasmEmitter<'_> {
                 },
                 "arrayLength" => Some(WasmType::Scalar(WasmScalar::Int(IntWidth::Int64))),
                 "rotateLeft" | "rotateRight" => self.infer_expr_type(&args.first()?.expr),
-                _ => None,
+                _ => self.infer_view_type(callee, args),
             },
             Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => {
                 self.infer_expr_type(lhs).or_else(|| self.infer_expr_type(rhs))
@@ -123,6 +124,7 @@ impl WasmEmitter<'_> {
     /// elements into `dst`; `Ok(false)` leaves every other expression to the caller.
     // @sace-calls emit_array_lit
     // @sace-calls emit_array_elem_loc
+    // @sace-calls emit_view_into
     pub fn emit_agg_compound(&mut self, expr: &Expr, expected: &AggKind, dst: &MemLoc) -> Result<bool, WasmError> {
         match expr {
             Expr::ArrayLit { elements, .. } => self.emit_array_lit(elements, expected, dst)?,
@@ -135,6 +137,7 @@ impl WasmEmitter<'_> {
                 let size = self.env.agg_byte_len(expected)?;
                 self.copy_bytes(&loc, dst, size)?;
             }
+            Expr::Call { callee, args, .. } if self.is_wasm_intrinsic(callee) => return self.emit_view_into(callee, args, dst),
             _ => return Ok(false),
         }
         Ok(true)
@@ -176,7 +179,7 @@ impl WasmEmitter<'_> {
     }
 
     /// Evaluates an array index into a fresh `i64` local (sign- or zero-extending 32-bit ones).
-    fn emit_array_index(&mut self, expr: &Expr) -> Result<u32, WasmError> {
+    pub(super) fn emit_array_index(&mut self, expr: &Expr) -> Result<u32, WasmError> {
         let scalar = self.emit_expr_hint(expr, Some(WasmScalar::Int(IntWidth::Int64)))?;
         match scalar {
             WasmScalar::Int(w) if wasm_val_type(scalar) == ValType::I32 => self.code.op(if w.is_signed() { 0xAC } else { 0xAD }),

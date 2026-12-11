@@ -118,11 +118,20 @@ impl<'a> ModuleCtx<'a> {
                     "String" => MirType::String,
                     "Bytes" => MirType::Bytes,
                     "Unit" => MirType::Unit,
+                    "StrSlice" => MirType::StrSlice,
                     _ => MirType::Handle,
                 },
                 MirType::Int,
             ),
-            TypeExpr::Generic { .. } => MirType::Handle,
+            TypeExpr::Generic { name, args } => {
+                let mut args: Vec<MirType> = args.iter().map(|a| self.resolve(a)).collect();
+                match (name.as_str(), args.len()) {
+                    ("Own", 1) => MirType::Own(Box::new(args.remove(0))),
+                    ("Slice", 1) => MirType::Slice(Box::new(args.remove(0))),
+                    ("List" | "Set" | "Queue" | "Pool" | "Id", 1) | ("Map", 2) => MirType::Container(name.clone(), args),
+                    _ => MirType::Handle,
+                }
+            }
             TypeExpr::Array { elem, size } => MirType::Array(Box::new(self.resolve(elem)), *size),
         }
     }
@@ -156,16 +165,20 @@ impl<'a> ModuleCtx<'a> {
     }
 }
 
-/// Lower `module` (namespace-resolved first), tree-shaking to `entries` when given.
+/// Lower `module` (namespace-resolved, then monomorphized), tree-shaking to `entries` when given.
+// @sace-calls monomorphize_module
 // @sace-calls collect
 // @sace-calls resolve_entry
 // @sace-calls lower_fn
 // @sace-calls mir_params
 // @sace-calls resolve
 // @sace-calls block_uses_decimal
+// @sace-calls contains_decimal
 pub(super) fn lower_module(module: &Module, entries: Option<&[&str]>) -> Result<MirModule, MirError> {
     let resolved = sal_core::checker::resolve_module(module);
-    let module = &resolved;
+    let mono = crate::mono::monomorphize_module(&resolved)
+        .map_err(|e| MirError::Lower { function: "<monomorphize>".to_string(), message: e.to_string() })?;
+    let module = &mono;
     let ctx = ModuleCtx::collect(module)?;
     let mut work: Vec<&str> = Vec::new();
     match entries {
@@ -236,15 +249,25 @@ pub(super) fn lower_module(module: &Module, entries: Option<&[&str]>) -> Result<
 /// Per-function lowering state: lexical scopes with unique `SAL-MIR` local names.
 pub(super) struct FnLower<'m, 'a> {
     pub m: &'m ModuleCtx<'a>,
-    decl: &'a FnDecl,
+    pub(super) decl: &'a FnDecl,
     pub(super) scopes: Vec<BTreeMap<String, (String, MirType)>>,
     used: BTreeSet<String>,
-    ret: MirType,
-    params: BTreeMap<String, (String, MirType)>,
+    pub(super) ret: MirType,
+    pub(super) params: BTreeMap<String, (String, MirType)>,
     pub old_slots: BTreeMap<usize, (String, MirType)>,
     pub in_old_capture: bool,
     /// Preamble statements produced while lowering the current expression (see `flush`).
     pub(super) pre: Vec<MirStmt>,
+    /// Owned-temporary declarations flushed before the current statement's preamble.
+    pub(super) hoisted: Vec<MirStmt>,
+    /// Owned locals `(scope depth, local, type)` dropped when their scope exits.
+    pub(super) owned: Vec<(usize, String, MirType)>,
+    /// Scope depth outside each enclosing loop (`break` / `continue` drop everything deeper).
+    pub(super) loop_depths: Vec<usize>,
+    /// Single-use owned compiler temporaries (moved, never cloned, by their one use).
+    pub(super) temps: BTreeSet<String>,
+    /// Local overwritten by the current assignment, so its one read in the value is a move.
+    pub(super) move_candidate: Option<String>,
 }
 
 pub(super) fn not(cond: MirExpr) -> MirExpr {
@@ -263,6 +286,11 @@ impl<'m, 'a> FnLower<'m, 'a> {
             old_slots: BTreeMap::new(),
             in_old_capture: false,
             pre: Vec::new(),
+            hoisted: Vec::new(),
+            owned: Vec::new(),
+            loop_depths: Vec::new(),
+            temps: BTreeSet::new(),
+            move_candidate: None,
         }
     }
 
@@ -305,10 +333,15 @@ impl<'m, 'a> FnLower<'m, 'a> {
     // @sace-calls fresh
     // @sace-calls not
     // @sace-calls lower_stmts_into
+    // @sace-calls own_local
+    // @sace-calls owned_value
     fn lower_fn(&mut self) -> Result<MirFunction, MirError> {
         let mut params = self.m.mir_params(&self.decl.sig);
         for p in &mut params {
             p.name = self.bind(&p.name, p.ty.clone());
+            if p.mode == ParamMode::Take {
+                self.own_local(&p.name, &p.ty);
+            }
         }
         self.params = self.scopes[0].clone();
         let decl = self.decl;
@@ -323,9 +356,13 @@ impl<'m, 'a> FnLower<'m, 'a> {
         self.in_old_capture = true;
         // Literal-only `old(1)` snapshots nothing: it is lowered in place with its use-site hint.
         for (key, inner) in collect_old_exprs(&decl.contracts).into_iter().filter(|(_, e)| !e.is_untyped_numeric()) {
+            // The snapshot owns its value (a borrowed `Own`-holding place is deep-cloned), so an
+            // overwrite before `ensures` cannot free it; it is dropped with the function scope.
             let value = self.lower_expr(inner, None)?;
+            let value = self.owned_value(value);
             self.flush(&mut body);
             let name = self.fresh("old");
+            self.own_local(&name, &value.ty);
             self.old_slots.insert(key, (name.clone(), value.ty.clone()));
             body.push(MirStmt::Let { name, ty: value.ty.clone(), value });
         }
@@ -340,6 +377,7 @@ impl<'m, 'a> FnLower<'m, 'a> {
     }
 
     // @sace-calls mentions_decimal
+    // @sace-calls contains_decimal
     fn dec_frame(&self, params: &[MirParam]) -> (MirDecFrame, Vec<String>) {
         let sig = &self.decl.sig;
         let opaque = |ty: &TypeExpr| self.m.mentions_decimal(ty, true, &mut BTreeSet::new());
@@ -350,51 +388,5 @@ impl<'m, 'a> FnLower<'m, 'a> {
         let keep = params.iter().filter(|p| p.mode == ParamMode::Edit && self.m.tys.contains_decimal(&p.ty));
         let mode = if self.ret == MirType::Decimal { MirDecFrame::KeepReturn } else { MirDecFrame::ReleaseAll };
         (mode, keep.map(|p| p.name.clone()).collect())
-    }
-
-    // @sace-calls flush
-    // @sace-calls lowered_ends
-    pub(super) fn lower_return(&mut self, value: Option<&Expr>, out: &mut Vec<MirStmt>) -> Result<(), MirError> {
-        let ret = self.ret.clone();
-        let val = match value {
-            Some(e) => Some(self.typed(e, &ret, "return")?),
-            None => None,
-        };
-        self.flush(out);
-        if super::stmt::lowered_ends(out) {
-            return Ok(());
-        }
-        if !self.decl.contracts.iter().any(|c| matches!(c, ContractClause::Ensures(..))) {
-            out.push(MirStmt::Return(val));
-            return Ok(());
-        }
-        let result = val.or_else(|| (!ret.is_aggregate()).then(|| MirExpr::new(ret.clone(), MirExprKind::Zero)));
-        let binding = result.map(|value| {
-            let name = self.fresh("result");
-            out.push(MirStmt::Let { name: name.clone(), ty: ret.clone(), value });
-            name
-        });
-        let mut scope = self.params.clone();
-        if let Some(name) = &binding {
-            scope.insert("result".to_string(), (name.clone(), ret.clone()));
-        }
-        let saved = std::mem::replace(&mut self.scopes, vec![scope]);
-        let decl = self.decl;
-        let mut res = Ok(());
-        for clause in &decl.contracts {
-            if let ContractClause::Ensures(e, _) = clause {
-                match self.lower_expr(e, Some(&MirType::Bool)) {
-                    Ok(cond) => {
-                        self.flush(out);
-                        out.push(MirStmt::TrapIf { cond: not(cond), code: TRAP_CONTRACT });
-                    }
-                    Err(err) => res = Err(err),
-                }
-            }
-        }
-        self.scopes = saved;
-        res?;
-        out.push(MirStmt::Return(binding.map(|n| MirExpr::new(ret, MirExprKind::Local(n)))));
-        Ok(())
     }
 }

@@ -51,6 +51,10 @@ pub fn copy_slot_bytes(
 }
 
 impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
+    /// Writes variant `var_idx` of `choice_name` (tag, then fields) into `base`. Each owned field
+    /// stays guarded until its later siblings are lowered, so their early exit drops it.
+    // @sace-calls own_guard_field
+    // @sace-calls own_release
     pub fn store_variant_fields(
         &mut self,
         choice_name: &str,
@@ -77,6 +81,14 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         }
         let tag_val = self.builder.ins().iconst(types::I64, variant.tag);
         self.builder.ins().store(MemFlagsData::trusted(), tag_val, base, 0);
+        let decl_fields = self
+            .env
+            .choice_decls
+            .get(choice_name)
+            .and_then(|c| c.variants.iter().find(|v| v.name == variant.name))
+            .map(|v| v.fields.clone())
+            .unwrap_or_default();
+        let mut guards = Vec::new();
         for (idx, arg) in args.iter().enumerate() {
             let field = match arg.name.as_deref() {
                 Some(fname) => match variant.fields.iter().find(|f| f.name == fname) {
@@ -93,15 +105,14 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                     None => return self.err(format!("too many fields for `{}`", variant.name)),
                 },
             };
-            self.store_field_value(
-                &variant.name,
-                &field.name,
-                field.offset,
-                &field.kind,
-                &arg.expr,
-                base,
-            )?;
+            self.store_field_value(&variant.name, &field.name, field.offset, &field.kind, arg, base)?;
+            if idx + 1 < args.len()
+                && let Some(decl) = decl_fields.iter().find(|d| d.name == field.name)
+            {
+                guards.extend(self.own_guard_field(&decl.ty, base, field.offset)?);
+            }
         }
+        self.own_release(&guards);
         Ok(())
     }
 
@@ -186,6 +197,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         }
     }
 
+    // @sace-calls own_temp_agg
     fn resolve_match_scrutinee(
         &mut self,
         scrutinee: &Expr,
@@ -198,9 +210,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             return Ok((tag, Some((choice_name, base))));
         }
         if let Some(JitType::Choice(choice_name)) = self.expr_aggregate_kind(scrutinee) {
-            let size = self.env.choices.get(&choice_name).map_or(8, |l| l.size_bytes);
-            let (_, base) = self.alloc_record_slot(size);
-            self.lower_choice_into(scrutinee, &choice_name, base)?;
+            let base = self.own_temp_agg(scrutinee, &JitType::Choice(choice_name.clone()))?;
             let tag = self.builder.ins().load(types::I64, MemFlagsData::trusted(), base, 0);
             return Ok((tag, Some((choice_name, base))));
         }
@@ -208,6 +218,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         Ok((val, None))
     }
 
+    // @sace-calls note_local_type
     fn bind_variant_payload(
         &mut self,
         choice_name: &str,
@@ -231,10 +242,19 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 variant.fields.len()
             ));
         }
-        for (bname, field) in bindings.iter().zip(variant.fields.iter()) {
+        let field_types: Vec<Option<sal_core::ast::TypeExpr>> = variant
+            .fields
+            .iter()
+            .map(|f| {
+                let decl = self.env.choice_decls.get(choice_name)?.variants.iter().find(|v| v.name == var_name)?;
+                decl.fields.iter().find(|d| d.name == f.name).map(|d| d.ty.clone())
+            })
+            .collect();
+        for ((bname, field), src_ty) in bindings.iter().zip(variant.fields.iter()).zip(field_types) {
             if bname == "_" {
                 continue;
             }
+            self.note_local_type(bname, src_ty);
             match &field.kind {
                 JitType::Scalar(scalar) => {
                     let clif_ty = clif_type_of(*scalar);
@@ -277,14 +297,14 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 self.builder.ins().jump(arm_block, &[]);
                 self.builder.switch_to_block(arm_block);
                 self.builder.seal_block(arm_block);
-                let saved = self.locals.clone();
+                let saved = (self.locals.clone(), self.local_types.clone());
                 self.terminated = false;
                 self.lower_arm_body(&arm.body, merge_block, sink)?;
                 if !self.terminated {
                     self.builder.ins().jump(merge_block, &[]);
                     all_terminated = false;
                 }
-                self.locals = saved;
+                (self.locals, self.local_types) = saved;
                 matched_unconditionally = true;
                 break;
             }
@@ -318,7 +338,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             self.builder.switch_to_block(arm_block);
             self.builder.seal_block(arm_block);
 
-            let saved = self.locals.clone();
+            let saved = (self.locals.clone(), self.local_types.clone());
             if let Pattern::Variant { name, bindings } = &arm.pattern
                 && let Some((ref cname, base_ptr)) = choice_info
             {
@@ -330,7 +350,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 self.builder.ins().jump(merge_block, &[]);
                 all_terminated = false;
             }
-            self.locals = saved;
+            (self.locals, self.local_types) = saved;
             self.builder.switch_to_block(next_block);
             self.builder.seal_block(next_block);
         }

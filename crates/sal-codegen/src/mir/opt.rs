@@ -111,7 +111,7 @@ fn fold_stmt(stmt: MirStmt, out: &mut Vec<MirStmt>) {
             }
             out.push(MirStmt::Return(value));
         }
-        MirStmt::Break | MirStmt::Continue => out.push(stmt),
+        MirStmt::Break | MirStmt::Continue | MirStmt::Drop(_) => out.push(stmt),
         MirStmt::Expr(mut e) => {
             fold_expr(&mut e);
             out.push(MirStmt::Expr(e));

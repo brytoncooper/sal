@@ -7,7 +7,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module as ClifModule};
 use sal_codegen::runtime::{
     live_decimal_bytes_allocations, reset_runtime_state, runtime_symbols, sal_rt_bytes_drop,
-    sal_rt_bytes_new, sal_rt_dec_add, sal_rt_dec_drop, sal_rt_dec_eq, sal_rt_dec_from_f64,
+    sal_rt_bytes_new, sal_rt_dec_add, sal_rt_dec_drop, sal_rt_dec_eq, sal_rt_dec_from_f64, sal_rt_dec_hash,
     sal_rt_dec_from_int, sal_rt_dec_from_scaled, sal_rt_dec_from_str, sal_rt_dec_from_u64,
     sal_rt_dec_keep, sal_rt_dec_mantissa, sal_rt_dec_mark, sal_rt_dec_release_from,
     sal_rt_dec_to_int, sal_rt_dec_to_u64, sal_rt_has_arith_error,
@@ -16,7 +16,7 @@ use sal_codegen::runtime::{
     sal_rt_map_len, sal_rt_map_new, sal_rt_map_set, sal_rt_pool_alloc, sal_rt_pool_capacity,
     sal_rt_pool_drop, sal_rt_pool_get, sal_rt_pool_is_live, sal_rt_pool_len, sal_rt_pool_new,
     sal_rt_pool_set, sal_rt_str_byte_at, sal_rt_str_concat, sal_rt_str_eq, sal_rt_str_from_utf8,
-    sal_rt_str_len, sal_rt_str_slice, sal_rt_take_arith_error,
+    sal_rt_str_len, sal_rt_str_slice, sal_rt_take_arith_error, sal_rt_hash_init, sal_rt_hash_mix,
 };
 use sal_core::numeric::{ArithError, Decimal128};
 use std::collections::BTreeSet;
@@ -204,7 +204,7 @@ fn runtime_symbols_are_complete_and_unique() {
         "sal_rt_has_arith_error", "sal_rt_set_arith_error", "sal_rt_take_arith_error", "sal_rt_dec_from_int",
         "sal_rt_dec_from_u64", "sal_rt_dec_from_scaled", "sal_rt_dec_from_str",
         "sal_rt_dec_from_f64", "sal_rt_dec_add", "sal_rt_dec_sub", "sal_rt_dec_mul",
-        "sal_rt_dec_neg", "sal_rt_dec_eq", "sal_rt_dec_lt", "sal_rt_dec_cmp",
+        "sal_rt_dec_neg", "sal_rt_dec_eq", "sal_rt_dec_lt", "sal_rt_dec_cmp", "sal_rt_dec_hash",
         "sal_rt_dec_mantissa", "sal_rt_dec_scale", "sal_rt_dec_to_int", "sal_rt_dec_to_u64",
         "sal_rt_dec_to_f64", "sal_rt_dec_drop", "sal_rt_dec_mark", "sal_rt_dec_keep",
         "sal_rt_dec_release_from", "sal_rt_bytes_new", "sal_rt_bytes_drop",
@@ -423,4 +423,26 @@ fn decimal_frame_release_is_thread_isolated() {
     other.join().expect("other thread panicked");
     assert_eq!(sal_rt_dec_release_from(mark_main, -1), 1);
     assert_eq!(sal_rt_live_allocations(), 0);
+}
+
+/// `sal_rt_dec_hash` folds the interpreter's normalized `Decimal` words: trailing zeros are
+/// stripped from the full `i128` mantissa (no `Int` overflow), so equal values hash alike.
+#[test]
+fn decimal_hash_normalizes_wide_mantissas_like_the_interpreter() {
+    let _guard = common::lock_and_reset();
+    let fold = |words: &[i64]| words.iter().fold(sal_rt_hash_init(), |acc, w| sal_rt_hash_mix(acc, *w));
+    let hash = |text: &str| sal_rt_dec_hash(sal_rt_hash_init(), alloc_dec_str(text));
+    assert_eq!(hash("1000000000000000000.0"), hash("1000000000000000000"));
+    assert_eq!(hash("1000000000000000000.0"), fold(&[1_000_000_000_000_000_000, 0, 0]));
+    assert_eq!(hash("-0.0"), hash("0"));
+    assert_eq!(hash("0.000"), fold(&[0, 0, 0]));
+    assert_eq!(hash("1.50"), hash("1.5"));
+    assert_eq!(hash("-2.50"), fold(&[-25, -1, 1]));
+    let wide: i128 = 100_000_000_000_000_000_001;
+    let lo = u64::try_from(wide.cast_unsigned() & u128::from(u64::MAX)).unwrap_or(0).cast_signed();
+    assert_eq!(hash("1.00000000000000000001"), fold(&[lo, 5, 20]));
+    assert_eq!(sal_rt_take_arith_error(), 0);
+    let invalid = sal_rt_dec_hash(7, -12_345);
+    assert_eq!(invalid, [0, 0, 0].iter().fold(7, |acc, w| sal_rt_hash_mix(acc, *w)));
+    assert_eq!(sal_rt_take_arith_error(), 1, "an invalid handle sets the sticky error flag");
 }

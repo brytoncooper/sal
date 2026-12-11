@@ -121,6 +121,14 @@ pub fn emit_rs_p111_call(
     st: &RsFnState<'_>,
     uses: &mut RsUses,
 ) -> Option<Result<String, EmitError>> {
+    // @sace-calls is_view_or_text
+    if super::super::p112_views::is_view_or_text(callee) {
+        uses.uses_trap = true;
+        uses.p111_helpers.insert(super::super::p112_views::RUST_VIEWS.to_string());
+        let mut emit = |e: &Expr, t: Option<&TypeExpr>, place: bool| if place { emit_rs_place(e, ctx, st, uses) } else { emit_rs_expr(e, t, ctx, st, uses) };
+        // @sace-calls emit_view_call
+        return super::super::p112_views::emit_view_call(TARGET, callee, args, ctx, &st.locals, &mut emit);
+    }
     let int = TypeExpr::named("Int");
     let mut run = || -> Result<String, EmitError> {
         match (callee, args) {

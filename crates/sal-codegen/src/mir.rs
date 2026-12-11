@@ -13,7 +13,16 @@
 //! * namespaced items keep their qualified `a::b::name` (see [`mangle_symbol`] for linking);
 //! * `if` / `match` expressions, `&&` / `||` with effectful right operands, and `assert*`
 //!   become explicit preamble statements (never evaluating a short-circuited operand);
-//! * constant integer/float/bool/bitwise operations are folded without ever folding a trap.
+//! * constant integer/float/bool/bitwise operations are folded without ever folding a trap;
+//! * generics are monomorphized first ([`crate::monomorphize_module`]), so `Option` / `Result`
+//!   are plain choices and structural `==` / `<` / `hash` are ordinary helper functions;
+//! * `Own<T>` boxes follow MVS: a borrowed value copied into an owning position is deep-cloned
+//!   ([`MirExprKind::DeepClone`]), `take` and last uses move (the source is zeroed), and every
+//!   owned local is released by an explicit [`MirStmt::Drop`] on scope exit, overwrite,
+//!   `break` / `continue`, and `return`;
+//! * typed containers keep their element types ([`MirType::Container`]); elements must be one
+//!   64-bit word (multi-word aggregates fail closed in `verify_mir` rather than auto-boxing);
+//! * `Slice<T>` / `StrSlice` are three-word borrowed views ([`ViewOp`]) with no heap allocation.
 
 use thiserror::Error;
 
@@ -23,13 +32,19 @@ mod intrinsics;
 mod layout;
 mod lower;
 mod opt;
+mod poly;
 mod reach;
 mod refs;
+mod scope;
 mod stmt;
+mod ty;
 mod verify_expr;
+mod verify_own;
 
 pub use opt::{fold_constants, optimize_mir};
+pub(crate) use refs::body_slices_arrays;
 pub use reach::{NS_PREFIX, demangle_symbol, extern_symbol, mangle_symbol, retain_reachable_items};
+pub use ty::ViewOp;
 pub use verify::verify_mir;
 
 use sal_core::ast::{BinOp, Module, ParamMode, UnaryOp};
@@ -78,6 +93,15 @@ pub enum MirType {
     Choice(String),
     /// Fixed-size by-reference array: `len` consecutive 8-byte-aligned element slots.
     Array(Box<MirType>, usize),
+    /// Unique heap box `Own<T>`: a 64-bit `sal_rt_own_*` handle owning `T` packed into words.
+    Own(Box<MirType>),
+    /// Typed deterministic runtime container handle (`List`, `Map`, `Set`, `Queue`, `Pool`,
+    /// `Id`) with its type arguments; elements are single 64-bit words (see `verify_mir`).
+    Container(String, Vec<MirType>),
+    /// Borrowed `Slice<T>` view: three words `{base, len, list}` (see [`ViewOp`]).
+    Slice(Box<MirType>),
+    /// Borrowed `StrSlice` view: three words `{string handle, start, len}`.
+    StrSlice,
 }
 
 /// Machine storage class of a scalar [`MirType`].
@@ -89,47 +113,6 @@ pub enum ScalarRepr {
     I64,
     F32,
     F64,
-}
-
-impl MirType {
-    /// `true` for by-reference `Record` / `Choice` / `Array` aggregates.
-    #[must_use]
-    pub const fn is_aggregate(&self) -> bool {
-        matches!(self, Self::Record(_) | Self::Choice(_) | Self::Array(..))
-    }
-
-    /// Fixed-width integer width, if this is an `Int8`..`UInt64` type.
-    #[must_use]
-    pub const fn int_width(&self) -> Option<IntWidth> {
-        match self {
-            Self::Int(w) => Some(*w),
-            _ => None,
-        }
-    }
-
-    /// Scalar storage class (`None` for aggregates). Bools and handles are 64-bit words.
-    #[must_use]
-    pub const fn scalar_repr(&self) -> Option<ScalarRepr> {
-        match self {
-            Self::Int(IntWidth::Int8 | IntWidth::UInt8) => Some(ScalarRepr::I8),
-            Self::Int(IntWidth::Int16 | IntWidth::UInt16) => Some(ScalarRepr::I16),
-            Self::Int(IntWidth::Int32 | IntWidth::UInt32) => Some(ScalarRepr::I32),
-            Self::Float32 => Some(ScalarRepr::F32),
-            Self::Float64 => Some(ScalarRepr::F64),
-            Self::Record(_) | Self::Choice(_) | Self::Array(..) => None,
-            _ => Some(ScalarRepr::I64),
-        }
-    }
-
-    /// `true` if two types share one storage layout (same aggregate, or same scalar class).
-    #[must_use]
-    pub fn same_layout(&self, other: &Self) -> bool {
-        match (self.scalar_repr(), other.scalar_repr()) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => self == other,
-            _ => false,
-        }
-    }
 }
 
 /// Typed `SAL-MIR` expression.
@@ -167,6 +150,15 @@ pub enum MirExprKind {
     ArrayGet { array: Box<MirExpr>, index: Box<MirExpr> },
     /// `rotateLeft` / `rotateRight`; traps when `count` is outside `0..bit_width`.
     Rotate { left: bool, value: Box<MirExpr>, count: Box<MirExpr> },
+    /// `own(v)`: move an owned `v` into a fresh box of type `Own(v.ty)`.
+    OwnNew(Box<MirExpr>),
+    /// `unbox(b)`: `take = false` peeks a borrowed box (the result borrows its children);
+    /// `take = true` consumes an owned box, detaching its children into the result.
+    Unbox { boxed: Box<MirExpr>, take: bool },
+    /// Deep copy of a borrowed owning value (every reachable `Own` box is cloned).
+    DeepClone(Box<MirExpr>),
+    /// Zero-allocation `Slice` / `StrSlice` operation (bounds violations trap).
+    View { op: ViewOp, args: Vec<MirExpr> },
 }
 
 impl MirExpr {
@@ -211,6 +203,8 @@ pub enum MirStmt {
     TrapIf { cond: MirExpr, code: u8 },
     Return(Option<MirExpr>),
     Expr(MirExpr),
+    /// Free every `Own` box owned by the value at `place`, then zero it (idempotent).
+    Drop(MirPlace),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -310,71 +304,13 @@ pub struct MirModule {
     pub functions: Vec<MirFunction>,
 }
 
-impl MirModule {
-    #[must_use]
-    pub fn function(&self, name: &str) -> Option<&MirFunction> {
-        self.functions.iter().find(|f| f.name == name)
-    }
-
-    #[must_use]
-    pub fn extern_fn(&self, name: &str) -> Option<&MirExtern> {
-        self.externs.iter().find(|f| f.name == name)
-    }
-
-    /// Byte size of an aggregate (8 for every scalar slot; arrays are `len` element slots).
-    #[must_use]
-    pub fn size_of(&self, ty: &MirType) -> u32 {
-        match ty {
-            MirType::Record(n) => self.records.get(n).map_or(8, |r| r.size),
-            MirType::Choice(n) => self.choices.get(n).map_or(8, |c| c.size),
-            MirType::Array(elem, len) => {
-                self.size_of(elem).saturating_mul(u32::try_from(*len).unwrap_or(u32::MAX)).max(8)
-            }
-            _ => 8,
-        }
-    }
-
-    /// Record field lookup for `ty.field`.
-    #[must_use]
-    pub fn record_field(&self, ty: &MirType, field: &str) -> Option<&MirField> {
-        let MirType::Record(name) = ty else {
-            return None;
-        };
-        self.records.get(name)?.fields.iter().find(|f| f.name == field)
-    }
-
-    /// `true` if values of `ty` may hold `Decimal128` handles inline.
-    #[must_use]
-    pub fn contains_decimal(&self, ty: &MirType) -> bool {
-        contains_decimal(ty, &self.records, &self.choices)
-    }
-}
-
-/// `true` if `ty` stores `Decimal128` handles directly (not inside opaque runtime handles).
-pub(crate) fn contains_decimal(
-    ty: &MirType,
-    records: &BTreeMap<String, MirRecord>,
-    choices: &BTreeMap<String, MirChoice>,
-) -> bool {
-    match ty {
-        MirType::Decimal => true,
-        MirType::Array(elem, _) => contains_decimal(elem, records, choices),
-        MirType::Record(n) => records
-            .get(n)
-            .is_some_and(|r| r.fields.iter().any(|f| contains_decimal(&f.ty, records, choices))),
-        MirType::Choice(n) => choices.get(n).is_some_and(|c| {
-            c.variants
-                .iter()
-                .any(|v| v.fields.iter().any(|f| contains_decimal(&f.ty, records, choices)))
-        }),
-        _ => false,
-    }
-}
-
 // @sace-calls lower_module
 // @sace-calls verify_mir
 // @sace-calls optimize_mir
 /// Lower a checked SAL module into `SAL-MIR`, verifying before and after optimization.
+///
+/// The module is namespace-resolved and then monomorphized ([`crate::monomorphize_module`])
+/// before lowering, so generic programs lower like their concrete instances.
 ///
 /// With `entry_filter = Some(entries)`, only functions transitively reachable from `entries`
 /// (through bodies and contracts), the externs they call, and the records/choices they

@@ -149,6 +149,7 @@ fn rejects_unknown_effect_names_and_non_finite_float_literals() {
     let ast_mod = Module {
         items: vec![Item::Fn(FnDecl {
             sig: FnSig {
+                type_params: Vec::new(),
                 namespace: Vec::new(),
                 visibility: sal_core::Visibility::Public,
                 name: "smuggled".to_string(),

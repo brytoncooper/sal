@@ -119,6 +119,10 @@ pub fn emit_kt_p111_call(
     ctx: &EmitContext,
     locals: &Locals,
 ) -> Option<Result<String, EmitError>> {
+    // @sace-calls emit_view_call
+    if let Some(res) = crate::emit::p112_views::emit_view_call(TARGET, callee, args, ctx, locals, &mut |e, t, _| emit_kt_expr(e, t, ctx, locals)) {
+        return Some(res);
+    }
     let int = TypeExpr::named("Int");
     let run = || -> Result<String, EmitError> {
         match (callee, args) {

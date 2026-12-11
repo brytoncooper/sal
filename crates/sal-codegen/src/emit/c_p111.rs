@@ -11,6 +11,7 @@ use super::c_runtime::{CUses, c_width_suffix, c_width_type};
 use super::c_seq::{COperand, CSetup, is_pure_c_literal};
 use super::emit_c_stmt;
 use super::super::p111_walk::is_loose;
+use super::super::p112_views::{TEXT_CALLS, VIEW_CALLS};
 use super::super::{EmitContext, EmitError, unsupported};
 use sal_core::ast::{BinOp, CallArg, Expr, Span, Stmt, TypeExpr};
 use sal_core::numeric::IntWidth;
@@ -34,7 +35,7 @@ impl CLoops {
     }
 }
 
-fn trap(uses: &mut CUses, code: u8, ret: &str) -> String {
+pub(super) fn trap(uses: &mut CUses, code: u8, ret: &str) -> String {
     if uses.fault_flag {
         format!("{{ sal_fault = 1; sal_fault_code = {code}; return{ret}; }}")
     } else {
@@ -84,7 +85,7 @@ fn c_index_helper(uses: &mut CUses, cw: IntWidth) -> String {
 
 /// Emits operands left to right, hoisting earlier ones when a later one has effects.
 // @sace-calls sequence_operands
-fn emit_seq(
+pub(super) fn emit_seq(
     items: &[(&Expr, &TypeExpr)],
     ctx: &EmitContext,
     st: &mut CFnState<'_>,
@@ -155,7 +156,7 @@ pub fn emit_c_bit_not(
 
 /// Element type and length; C arrays of arrays cannot be assigned element-wise.
 // @sace-calls array_parts
-fn c_array_parts(ty: &TypeExpr, ctx: &EmitContext) -> Result<(TypeExpr, usize), EmitError> {
+pub(super) fn c_array_parts(ty: &TypeExpr, ctx: &EmitContext) -> Result<(TypeExpr, usize), EmitError> {
     match ctx.array_parts(ty) {
         Some((elem, _)) if ctx.array_parts(&elem).is_some() => Err(unsupported(TARGET, "nested Array element access")),
         Some(parts) => Ok(parts),
@@ -194,6 +195,8 @@ pub fn emit_c_array_lit(
 // @sace-calls rotate_type
 // @sace-calls require_int
 // @sace-calls bind
+// @sace-calls c_view_call
+// @sace-calls c_text_call
 pub fn emit_c_p111_call(
     callee: &str,
     args: &[CallArg],
@@ -249,10 +252,12 @@ pub fn emit_c_p111_call(
                 uses.p111_helpers.insert(format!("static inline void sal_assert(bool c) {{ if (!c) {fail} }}"));
                 Ok(setup.effect(format!("sal_assert({})", strip_outer_parens(&c))))
             }
+            (view, _) if VIEW_CALLS.contains(&view) => super::c_p112::c_view_call(view, args, ctx, st, uses, setup),
+            (text, _) if TEXT_CALLS.contains(&text) => super::c_p112::c_text_call(text, args, ctx, st, uses, setup),
             _ => Err(unsupported(TARGET, format!("call to `{callee}`"))),
         }
     };
-    matches!(callee, "rotateLeft" | "rotateRight" | "arrayGet" | "arraySet" | "assert" | "assertEq")
+    (matches!(callee, "rotateLeft" | "rotateRight" | "arrayGet" | "arraySet" | "assert" | "assertEq") || VIEW_CALLS.contains(&callee) || TEXT_CALLS.contains(&callee))
         .then(|| run(st, uses, setup))
 }
 
@@ -313,7 +318,10 @@ pub fn emit_c_let(
         let size = c_sizeof(&var_ty, ctx, uses)?;
         let _ = writeln!(out, "{pad}{decl}; memcpy({}, {rhs}, {size});", c_ident(name));
     } else {
-        let _ = writeln!(out, "{pad}{decl} = {rhs};");
+        // Compiler temporaries (e.g. a monomorphized `withContext` context evaluated on the
+        // `Ok` path for its effects only) may be unread.
+        let unread = if name.starts_with("__sal_") { format!(" (void){};", c_ident(name)) } else { String::new() };
+        let _ = writeln!(out, "{pad}{decl} = {rhs};{unread}");
     }
     st.record_ptrs.remove(name.as_str());
     st.scalar_ptrs.remove(name.as_str());

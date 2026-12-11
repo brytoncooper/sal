@@ -165,6 +165,8 @@ impl Resolver<'_> {
     // @sace-calls is_builtin_generic
     fn ty(&mut self, ty: &mut TypeExpr) {
         match ty {
+            // Lowercase opaque type parameters are never namespace-qualified.
+            TypeExpr::Named(name) if crate::ast::is_type_param_name(name) => {}
             TypeExpr::Named(name) => self.name(name, self.span, Lookup::Type),
             TypeExpr::Generic { name, args } => {
                 if !is_builtin_generic(name) {
@@ -189,8 +191,9 @@ impl Resolver<'_> {
     fn expr(&mut self, expr: &mut Expr) {
         match expr {
             Expr::Var(name, span) if !self.locals.contains(name.as_str()) => self.name(name, *span, Lookup::Value),
-            Expr::Call { callee, args, span } => {
+            Expr::Call { callee, args, span, type_args } => {
                 self.name(callee, *span, Lookup::Callee);
+                type_args.iter_mut().for_each(|ty| self.ty(ty));
                 args.iter_mut().for_each(|arg| self.expr(&mut arg.expr));
             }
             Expr::UnitWrap { expr, unit, span } => {

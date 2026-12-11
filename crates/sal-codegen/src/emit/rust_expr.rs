@@ -17,6 +17,7 @@ pub struct RsFnState<'a> {
     pub result_name: &'a str,
 }
 
+// @sace-calls view_type
 pub fn rs_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut RsUses) -> Result<String, EmitError> {
     match ctx.resolve_base(ty) {
         TypeExpr::Named(n) => match n.as_str() {
@@ -43,7 +44,10 @@ pub fn rs_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut RsUses) -> Result<St
             }
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
-        TypeExpr::Generic { name, .. } => Err(unsupported(TARGET, format!("generic type `{name}`"))),
+        TypeExpr::Generic { name, args } => match (name.as_str(), args.as_slice()) {
+            ("Slice", [elem]) => Ok(super::super::p112_views::view_type(TARGET, &rs_type(elem, ctx, uses)?)),
+            _ => Err(unsupported(TARGET, format!("generic type `{name}`"))),
+        },
         TypeExpr::Array { elem, size } => {
             if *size == 0 {
                 return Err(unsupported(TARGET, "zero-length Array"));

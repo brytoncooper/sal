@@ -42,6 +42,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     // @sace-calls lower_array_get
     // @sace-calls lower_array_set
     // @sace-calls lower_array_length
+    // @sace-calls lower_p112_intrinsic
     pub fn lower_intrinsic_call(
         &mut self,
         callee: &str,
@@ -57,7 +58,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
             "arraySet" => self.lower_array_set(args)?,
             "arrayLength" => self.lower_array_length(args)?,
             "assert" | "assertEq" => self.lower_assert(callee, args)?,
-            _ => return Ok(None),
+            _ => return self.lower_p112_intrinsic(callee, args),
         };
         Ok(Some(lowered))
     }

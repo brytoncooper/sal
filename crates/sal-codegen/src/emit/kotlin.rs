@@ -45,6 +45,7 @@ pub struct KtFnCtx<'a> {
     pub loop_depth: usize,
 }
 
+// @sace-calls view_type
 pub fn kt_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
     match ctx.resolve_base(ty) {
         TypeExpr::Named(n) => match n.as_str() {
@@ -68,9 +69,10 @@ pub fn kt_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
             }
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
-        TypeExpr::Generic { name, .. } => {
-            Err(unsupported(TARGET, format!("generic type `{name}`")))
-        }
+        TypeExpr::Generic { name, args } => match (name.as_str(), args.as_slice()) {
+            ("Slice", [elem]) => Ok(super::p112_views::view_type(TARGET, &kt_type(elem, ctx)?)),
+            _ => Err(unsupported(TARGET, format!("generic type `{name}`"))),
+        },
         TypeExpr::Array { elem, size } => {
             if *size == 0 {
                 return Err(unsupported(TARGET, "zero-length Array"));

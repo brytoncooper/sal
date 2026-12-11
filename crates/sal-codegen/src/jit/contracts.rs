@@ -6,7 +6,8 @@ use super::{ClifScalar, JitError, JitType, clif_type_of};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, TrapCode, Value, types};
 use cranelift_module::Module as ClifModule;
-use sal_core::ast::{ContractClause, Expr, Stmt};
+use sal_core::ast::{ContractClause, Expr, ParamMode, Stmt};
+use std::collections::BTreeMap;
 
 /// Deterministic Cranelift user trap code emitted in AOT mode when a contract clause fails.
 const CONTRACT_TRAP_CODE: TrapCode = match TrapCode::user(4) {
@@ -143,8 +144,18 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         Ok(())
     }
 
+    /// True when the function has at least one `ensures` clause.
+    pub(crate) fn has_ensures(&self) -> bool {
+        self.contracts.iter().any(|c| matches!(c, ContractClause::Ensures(..)))
+    }
+
     /// Captures all `old(...)` snapshots referenced by `ensures` clauses at function entry
-    /// (after all `requires` checks have succeeded).
+    /// (after all `requires` checks have succeeded). A snapshot owns its value (borrowed `Own`
+    /// handles are deep-cloned) and the function scope drops it after the `ensures` checks.
+    // @sace-calls infer_type
+    // @sace-calls own_agg_sink
+    // @sace-calls own_register_slot
+    // @sace-calls own_scalar_sink
     pub fn capture_old_snapshots(&mut self) -> Result<(), JitError> {
         let old_exprs = collect_old_exprs(self.contracts);
         if old_exprs.is_empty() {
@@ -153,19 +164,27 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
         self.in_old_capture = true;
         let res = (|| -> Result<(), JitError> {
             for (key, inner) in old_exprs {
+                let ty = self.infer_type(inner);
                 let slot = match self.expr_aggregate_kind(inner) {
                     Some(kind) => {
                         let (stack_slot, dst) = self.alloc_record_slot(self.agg_size(&kind));
                         self.lower_agg_into(inner, &kind, dst)?;
+                        if let Some(ty) = &ty {
+                            self.own_agg_sink(inner, ParamMode::Read, ty, dst)?;
+                        }
                         super::arrays::agg_local(kind, SlotAddr::Stack(stack_slot))
                     }
                     None => {
                         let (val, scalar) = self.lower_scalar_expr(inner)?;
+                        let val = self.own_scalar_sink(inner, ParamMode::Read, val)?;
                         let var = self.builder.declare_var(clif_type_of(scalar));
                         self.builder.def_var(var, val);
                         LocalSlot::Scalar { var, ty: scalar }
                     }
                 };
+                if let Some(ty) = &ty {
+                    self.own_register_slot("old(...)", ty, &slot)?;
+                }
                 self.old_slots.insert(key, slot);
             }
             Ok(())
@@ -176,13 +195,10 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
 
     /// Evaluates every `ensures` clause in declaration order at function exit, binding
     /// `result` to the return value (or `sret` aggregate) and evaluating `old(...)` via
-    /// entry snapshots.
+    /// entry snapshots. Parameters and `result` keep their declared source types.
+    // @sace-calls has_ensures
     pub fn emit_ensures(&mut self, ret_val: Value) -> Result<(), JitError> {
-        let has_ensures = self
-            .contracts
-            .iter()
-            .any(|c| matches!(c, ContractClause::Ensures(..)));
-        if !has_ensures {
+        if !self.has_ensures() {
             return Ok(());
         }
 
@@ -208,7 +224,12 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
 
         let mut contract_locals = self.param_locals.clone();
         contract_locals.insert("result".to_string(), result_slot);
+        let contract_types: BTreeMap<String, sal_core::ast::TypeExpr> = match self.env.fn_sigs.get(self.fn_name) {
+            Some(sig) => sig.params.iter().map(|p| (p.name.clone(), p.ty.clone())).chain([("result".to_string(), sig.ret.clone())]).collect(),
+            None => self.local_types.clone(),
+        };
         let saved_locals = std::mem::replace(&mut self.locals, contract_locals);
+        let saved_types = std::mem::replace(&mut self.local_types, contract_types);
         let res = (|| -> Result<(), JitError> {
             for clause in self.contracts {
                 if let ContractClause::Ensures(expr, _) = clause {
@@ -218,6 +239,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             Ok(())
         })();
         self.locals = saved_locals;
+        self.local_types = saved_types;
         res
     }
 }

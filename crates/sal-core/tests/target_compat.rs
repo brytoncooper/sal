@@ -320,7 +320,7 @@ fn derived_facts_and_opt_deps_never_change_the_semantic_hash() {
 }
 
 #[test]
-fn fixed_arrays_lower_everywhere_and_option_result_reject_native() {
+fn fixed_arrays_lower_everywhere_and_option_result_reject_only_device_targets() {
     let report = analyze(
         "function head(arr: Array<Int32, 4>) returns Int32\n  effects none\ndo\n  return arrayGet(arr, 0)\nend\n\
          function takeOpt(x: Option<Int32>) returns Int32\n  effects none\ndo\n  return 0\nend\n\
@@ -329,10 +329,12 @@ fn fixed_arrays_lower_everywhere_and_option_result_reject_native() {
     );
     let head = function(&report, "head");
     assert_eq!(head.facts.compatible_targets, TargetId::ALL.to_vec(), "{head}");
+    // Monomorphized `Option` / `Result` are payload choices: WGSL and ST reject those.
     for (name, ty) in [("takeOpt", "Option"), ("takeRes", "Result")] {
         let sym = function(&report, name);
-        assert!(sym.facts.compatible_targets.is_empty(), "{name}: {sym}");
-        assert_eq!(sym.reasons(TargetId::Native), [Why::UsesGenericType(ty.to_string())]);
+        assert_eq!(sym.facts.compatible_targets, CPU_AND_HOSTED.to_vec(), "{name}: {sym}");
+        assert_eq!(sym.reasons(TargetId::St), [Why::UsesGenericType(ty.to_string())]);
+        assert_eq!(sym.reasons(TargetId::Wgsl), [Why::UsesGenericType(ty.to_string())]);
     }
     let secret = function(&report, "peelSecret");
     assert!(secret.is_compatible(TargetId::Native) && secret.is_compatible(TargetId::Wasm));

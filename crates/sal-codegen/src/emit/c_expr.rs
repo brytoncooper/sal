@@ -1,5 +1,5 @@
 use super::c_ops::{c_decimal_lit, c_ident, c_int_lit_typed, emit_c_call, emit_c_cast};
-use super::c_runtime::{CUses, c_width_suffix};
+use super::{c_p112::{c_str_lit, c_string_cmp}, c_runtime::{CUses, c_width_suffix}};
 use super::c_seq::{COperand, CSetup, is_pure_c_literal};
 use super::super::contracts::LoweredContracts;
 use super::super::{
@@ -90,7 +90,7 @@ pub fn c_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut CUses) -> Result<Stri
             }
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
-        TypeExpr::Generic { name, .. } => Err(unsupported(TARGET, format!("generic type `{name}`"))),
+        TypeExpr::Generic { name, args } => super::c_p112::c_generic_type(name, args, ctx, uses),
         TypeExpr::Array { .. } => Err(unsupported(TARGET, "Array value type")),
     }
 }
@@ -279,6 +279,7 @@ fn c_float_lit(raw: &str, expected: Option<&TypeExpr>, ctx: &EmitContext) -> Str
 }
 
 // @sace-calls wrap_short_circuit sequence_operands is_pure_c_literal effect
+// @sace-calls c_string_cmp
 fn emit_c_binary(
     (op, lhs, rhs): (BinOp, &Expr, &Expr),
     expected: Option<&TypeExpr>,
@@ -299,10 +300,8 @@ fn emit_c_binary(
     }
     let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
     let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, &st.locals);
-    if matches!(op, BinOp::Eq | BinOp::Ne)
-        && op_ty.as_ref().is_some_and(|t| ctx.resolve_base(t) == &TypeExpr::named("String"))
-    {
-        return Err(unsupported(TARGET, "String equality comparison"));
+    if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) && op_ty.as_ref().is_some_and(|t| ctx.resolve_base(t) == &TypeExpr::named("String")) {
+        return c_string_cmp(op, lhs, rhs, ctx, st, uses, setup);
     }
     let l_ty = op_ty.clone().or_else(|| ctx.infer_expr_type(lhs, &st.locals));
     let r_ty = op_ty.clone().or_else(|| ctx.infer_expr_type(rhs, &st.locals));
@@ -337,6 +336,7 @@ fn emit_c_binary(
 }
 
 // @sace-calls effect
+// @sace-calls c_str_lit
 // @sace-calls emit_c_array_lit
 // @sace-calls emit_c_bit_not
 // @sace-calls emit_c_bitwise
@@ -365,7 +365,7 @@ pub fn emit_c_expr(
             Ok(c_float_lit(raw, expected, ctx))
         }
         Expr::BoolLit(b, _) => Ok(b.to_string()),
-        Expr::StrLit(s, _) => Ok(format!("{s:?}")),
+        Expr::StrLit(s, _) => c_str_lit(s),
         Expr::Var(v, _) => {
             if !st.locals.contains_key(v)
                 && let Some(choice) = ctx.variants.get(v)

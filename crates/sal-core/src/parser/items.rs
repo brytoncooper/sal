@@ -1,3 +1,4 @@
+use super::generics::infer_fn_type_params;
 use super::{ParseError, Parser};
 use crate::ast::{
     ChoiceDecl, ChoiceVariant, ContractClause, EffectSet, Field, FnDecl, FnSig, InterfaceDecl,
@@ -112,6 +113,8 @@ impl Parser {
         }
         let span = self.consume(&TokenKind::Function, "`function`")?;
         let (name, _) = self.expect_ident("function name")?;
+        // @sace-calls parse_type_params
+        let type_params = self.parse_type_params()?;
         self.consume(&TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
         self.skip_newlines();
@@ -158,22 +161,26 @@ impl Parser {
             EffectSet::none()
         };
 
-        Ok(FnSig {
-
+        let mut sig = FnSig {
             namespace: Vec::new(),
-
             visibility: Visibility::Public,
             name,
+            type_params,
             params,
             ret,
             effects,
             span,
-        })
+        };
+        // @sace-calls infer_fn_type_params
+        if sig.type_params.is_empty() {
+            sig.type_params = infer_fn_type_params(&sig);
+        }
+        Ok(sig)
     }
 
     fn parse_unit(&mut self) -> Result<UnitDecl, ParseError> {
         let span = self.consume(&TokenKind::Unit, "`unit`")?;
-        let (name, _) = self.expect_ident("unit name")?;
+        let name = self.expect_ident("unit name")?.0;
         self.consume(&TokenKind::Colon, "`:`")?;
         let base = self.parse_type()?;
         Ok(UnitDecl {
@@ -187,7 +194,8 @@ impl Parser {
 
     fn parse_record(&mut self, is_must: bool, start_span: Span) -> Result<RecordDecl, ParseError> {
         self.consume(&TokenKind::Record, "`record`")?;
-        let (name, _) = self.expect_ident("record name")?;
+        let name = self.expect_ident("record name")?.0;
+        let type_params = self.parse_type_params()?;
         self.skip_newlines();
         let mut fields = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::End | TokenKind::Eof) {
@@ -207,6 +215,7 @@ impl Parser {
             visibility: Visibility::Public,
             name,
             is_must,
+            type_params,
             fields,
             span: start_span,
         })
@@ -214,7 +223,8 @@ impl Parser {
 
     fn parse_choice(&mut self) -> Result<ChoiceDecl, ParseError> {
         let span = self.consume(&TokenKind::Choice, "`choice`")?;
-        let (name, _) = self.expect_ident("choice name")?;
+        let name = self.expect_ident("choice name")?.0;
+        let type_params = self.parse_type_params()?;
         self.skip_newlines();
         let mut variants = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::End | TokenKind::Eof) {
@@ -253,6 +263,7 @@ impl Parser {
             namespace: Vec::new(),
             visibility: Visibility::Public,
             name,
+            type_params,
             variants,
             span,
         })
@@ -260,7 +271,7 @@ impl Parser {
 
     fn parse_interface(&mut self) -> Result<InterfaceDecl, ParseError> {
         let span = self.consume(&TokenKind::Interface, "`interface`")?;
-        let (name, _) = self.expect_ident("interface name")?;
+        let name = self.expect_ident("interface name")?.0;
         self.skip_newlines();
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::End | TokenKind::Eof) {

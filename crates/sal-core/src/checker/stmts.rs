@@ -1,5 +1,5 @@
 use super::branch_expr::{BranchValues, check_branch_body};
-use super::loops::{check_for_stmt, check_loop_exit, push_loop_frame, reject_outer_must_moves};
+use super::loops::{check_for_stmt, check_loop_body, check_loop_exit, push_loop_frame, reject_outer_must_moves};
 use super::match_stmt::{check_block_local_must_leaks, check_match_stmt};
 use super::{FnChecker, LocalBinding, MAX_CHECK_DEPTH, ScopeState};
 use crate::ast::{Expr, Span, Stmt, TypeExpr};
@@ -43,6 +43,9 @@ impl<'a> FnChecker<'a> {
                         format!("unknown type `{declared}`"),
                         declared,
                     ));
+                } else if let Some(why) = self.table.type_wf_violation(declared) {
+                    let _ = self.check_expr_for_sink(value, None);
+                    self.push(span, format!("invalid type in `let {name}`: {why}"), None);
                 } else if let Some(actual) = self.check_expr_for_sink(value, Some(declared))
                     && !self.table.types_equal(declared, &actual)
                 {
@@ -57,7 +60,13 @@ impl<'a> FnChecker<'a> {
                 declared.clone()
             }
             None => match self.check_expr_for_sink(value, None) {
-                Some(actual) => actual,
+                Some(actual) => {
+                    // An inferred type obeys the same rules as a written one (`Some(asSlice(a))`).
+                    if let Some(why) = self.table.type_wf_violation(&actual) {
+                        self.push(span, format!("invalid inferred type `{actual}` in `let {name}`: {why}"), None);
+                    }
+                    actual
+                }
                 None => return,
             },
         };
@@ -77,6 +86,9 @@ impl<'a> FnChecker<'a> {
         let is_must = self.table.is_must_type(&final_ty);
         let id = self.next_binding_id;
         self.next_binding_id += 1;
+        let is_view = !self.table.type_may_escape(&final_ty);
+        // @sace-calls note_handle_copy
+        self.note_handle_copy(id, &final_ty, value);
         self.locals.insert(
             name.to_string(),
             LocalBinding {
@@ -85,11 +97,25 @@ impl<'a> FnChecker<'a> {
                 mutable,
                 is_must,
                 span,
+                scope: self.depth,
             },
         );
+        // @sace-calls note_slice_binding
+        if is_view {
+            self.note_slice_binding(name, value);
+        }
     }
 
+    // @sace-calls check_not_borrowed
+    // @sace-calls note_slice_assign
     fn check_assign_stmt(&mut self, target: &Expr, value: &Expr, span: Span) {
+        if let Some(root) = target.root_var() {
+            self.check_not_borrowed(root, span, "assign to");
+        }
+        self.note_slice_assign(target, value, span);
+        if let Some((id, ty)) = target.root_var().and_then(|root| self.locals.get(root)).map(|b| (b.id, b.ty.clone())) {
+            self.note_handle_copy(id, &ty, value);
+        }
         if let Some(root) = target.root_var() {
             match self.locals.get(root) {
                 Some(b) if self.moved_ids.contains(&b.id) => {
@@ -203,12 +229,9 @@ impl<'a> FnChecker<'a> {
             self.push(span, format!("`while` condition must be `Bool`, got `{cty}`"), None);
         }
         let cond_diverged = std::mem::take(&mut self.diverged_expr);
-        // @sace-calls reject_outer_must_moves, push_loop_frame
+        // @sace-calls reject_outer_must_moves, push_loop_frame, check_loop_body
         push_loop_frame(self);
-        let body_ret = self.check_stmts(body);
-        if !body_ret {
-            check_block_local_must_leaks(self, &before, span);
-        }
+        check_loop_body(self, &before, Some(cond), body, span);
         self.loop_stack.pop();
         reject_outer_must_moves(self, &before, "while", span);
         self.locals = before.locals;

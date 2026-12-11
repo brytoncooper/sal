@@ -29,6 +29,133 @@ pub(super) enum Value {
         slot: usize,
         r#gen: u64,
     },
+    /// `Own<T>`: a uniquely owned box; transparent to equality, ordering and hashing.
+    Own(OwnBox),
+    /// `StrSlice`: a borrowed byte view of a `String` (the checker keeps it non-escaping).
+    StrSlice(Vec<u8>),
+}
+
+static UNIT: Value = Value::Unit;
+
+/// Unique box behind `Own<T>`. Cloning is a deep copy and dropping frees every node; both
+/// walk a long `Own` chain iteratively, so a list of any length cannot overflow the host stack.
+#[derive(PartialEq)]
+pub(super) struct OwnBox(Option<Box<Value>>);
+
+impl Clone for OwnBox {
+    // @sace-calls get
+    // @sace-calls copy_unlinked
+    // @sace-calls fill_links
+    fn clone(&self) -> Self {
+        // Pass 1 (breadth-first): copy each node with its `Own` links left empty; the nodes
+        // it links to get the next indices, so every child index exceeds its parent's.
+        let mut sources: Vec<&Value> = vec![self.get()];
+        let mut nodes: Vec<(Option<Value>, std::ops::Range<usize>)> = Vec::new();
+        while let Some(source) = sources.get(nodes.len()).copied() {
+            let mut links = Vec::new();
+            let copy = copy_unlinked(source, &mut links);
+            let first = sources.len();
+            sources.extend(links);
+            nodes.push((Some(copy), first..sources.len()));
+        }
+        // Pass 2: fill links from the last node back, so children are complete first.
+        for index in (0..nodes.len()).rev() {
+            let Some((copy, children)) = nodes.get_mut(index).map(|(c, r)| (c.take(), r.clone())) else {
+                continue;
+            };
+            let mut built: Vec<Value> = Vec::with_capacity(children.len());
+            for child in children {
+                built.extend(nodes.get_mut(child).and_then(|(c, _)| c.take()));
+            }
+            if let Some((slot, _)) = nodes.get_mut(index) {
+                *slot = copy.map(|mut copy| {
+                    fill_links(&mut copy, &mut built.into_iter());
+                    copy
+                });
+            }
+        }
+        Self(nodes.into_iter().next().and_then(|(root, _)| root).map(Box::new))
+    }
+}
+
+/// A copy of `value` whose `Own` links are empty; the linked values are queued in `links`
+/// in traversal order.
+// @sace-calls get
+// @sace-calls copy_fields
+fn copy_unlinked<'v>(value: &'v Value, links: &mut Vec<&'v Value>) -> Value {
+    let mut copy_all = |items: &'v [Value]| items.iter().map(|item| copy_unlinked(item, links)).collect();
+    match value {
+        Value::Own(own) => {
+            links.push(own.get());
+            Value::Own(OwnBox(None))
+        }
+        Value::Secret(inner) => Value::Secret(Box::new(copy_unlinked(inner, links))),
+        Value::List(items) => Value::List(copy_all(items)),
+        Value::Choice(name, variant, items) => Value::Choice(name.clone(), variant.clone(), copy_all(items)),
+        Value::Map(fields) => Value::Map(copy_fields(fields, links)),
+        Value::Record(name, fields) => Value::Record(name.clone(), copy_fields(fields, links)),
+        other => other.clone(),
+    }
+}
+
+fn copy_fields<'v>(fields: &'v BTreeMap<String, Value>, links: &mut Vec<&'v Value>) -> BTreeMap<String, Value> {
+    fields.iter().map(|(key, item)| (key.clone(), copy_unlinked(item, links))).collect()
+}
+
+/// Refill the empty `Own` links of a `copy_unlinked` copy, in the same traversal order.
+fn fill_links(value: &mut Value, children: &mut impl Iterator<Item = Value>) {
+    match value {
+        Value::Own(own) => own.0 = children.next().map(Box::new),
+        Value::Secret(inner) => fill_links(inner, children),
+        Value::List(items) | Value::Choice(_, _, items) => {
+            items.iter_mut().for_each(|item| fill_links(item, children));
+        }
+        Value::Map(fields) | Value::Record(_, fields) => {
+            fields.values_mut().for_each(|item| fill_links(item, children));
+        }
+        _ => {}
+    }
+}
+
+impl OwnBox {
+    pub(super) fn new(value: Value) -> Self {
+        Self(Some(Box::new(value)))
+    }
+
+    pub(super) fn get(&self) -> &Value {
+        self.0.as_deref().unwrap_or(&UNIT)
+    }
+
+    pub(super) fn into_inner(mut self) -> Value {
+        self.0.take().map_or(Value::Unit, |inner| *inner)
+    }
+}
+
+impl Drop for OwnBox {
+    // @sace-calls detach_owns
+    fn drop(&mut self) {
+        let mut pending: Vec<Value> = self.0.take().map(|node| *node).into_iter().collect();
+        while let Some(mut node) = pending.pop() {
+            detach_owns(&mut node, &mut pending);
+            // `node` holds no `Own` links now: dropping it recurses only through its static type.
+        }
+    }
+}
+
+/// Move every directly reachable `Own` payload of `value` into `out`. Without `Own` links a
+/// value's nesting is bounded by its (non-recursive) type, so this recursion is shallow.
+fn detach_owns(value: &mut Value, out: &mut Vec<Value>) {
+    match value {
+        Value::Own(own) => out.extend(own.0.take().map(|node| *node)),
+        Value::Secret(inner) => detach_owns(inner, out),
+        Value::List(items) | Value::Choice(_, _, items) => {
+            items.iter_mut().for_each(|item| detach_owns(item, out));
+        }
+        Value::Map(fields) | Value::Record(_, fields) => {
+            fields.values_mut().for_each(|item| detach_owns(item, out));
+        }
+        _ => {}
+    }
 }
 
 impl Heap {
@@ -89,10 +216,52 @@ impl Heap {
         }
     }
 
+    /// Convert to a host value. Aggregates are taken apart with an explicit work stack and
+    /// rebuilt from a result stack, so deep `Own` chains cannot overflow the host stack.
+    // @sace-calls leaf_to_host
+    // @sace-calls into_inner
+    // @sace-calls arity
+    // @sace-calls finish
     pub(super) fn value_to_host(&self, value: Value) -> EvalValue {
-        // @sace-calls bytes_contents
+        let mut work = vec![Task::Visit(value)];
+        let mut done: Vec<EvalValue> = Vec::new();
+        while let Some(task) = work.pop() {
+            let (build, children) = match task {
+                Task::Visit(Value::Secret(inner)) => (None, vec![*inner]),
+                Task::Visit(Value::Own(own)) => (None, vec![own.into_inner()]),
+                Task::Visit(Value::List(items)) => (Some(Build::List(items.len())), items),
+                Task::Visit(Value::Map(items)) => {
+                    let (keys, values) = items.into_iter().unzip();
+                    (Some(Build::Map(keys)), values)
+                }
+                Task::Visit(Value::Record(name, fields)) => {
+                    let (keys, values) = fields.into_iter().unzip();
+                    (Some(Build::Record(name, keys)), values)
+                }
+                Task::Visit(Value::Choice(name, variant, payload)) => {
+                    (Some(Build::Choice(name, variant, payload.len())), payload)
+                }
+                Task::Visit(leaf) => {
+                    done.push(self.leaf_to_host(leaf));
+                    continue;
+                }
+                Task::Build(build) => {
+                    let parts = done.split_off(done.len().saturating_sub(build.arity()));
+                    done.push(build.finish(parts));
+                    continue;
+                }
+            };
+            work.extend(build.map(Task::Build));
+            work.extend(children.into_iter().rev().map(Task::Visit));
+        }
+        done.pop().unwrap_or(EvalValue::Unit)
+    }
+
+    /// A non-aggregate value as a host value.
+    // @sace-calls bytes_contents
+    // @sace-calls as_i64
+    fn leaf_to_host(&self, value: Value) -> EvalValue {
         match value {
-            Value::Unit => EvalValue::Unit,
             Value::Bool(value) => EvalValue::Bool(value),
             Value::Int(value) => EvalValue::Int(value),
             Value::Int8(value) => EvalValue::Int8(value),
@@ -107,35 +276,41 @@ impl Heap {
             Value::String(value) => EvalValue::String(value),
             Value::Decimal(n, scale) => EvalValue::Decimal(n, scale),
             Value::BytesHandle(handle) => EvalValue::Bytes(self.bytes_contents(handle)),
-            Value::Secret(inner) => self.value_to_host(*inner),
-            Value::List(items) => EvalValue::List(
-                items
-                    .into_iter()
-                    .map(|item| self.value_to_host(item))
-                    .collect(),
-            ),
-            Value::Map(items) => EvalValue::Map(
-                items
-                    .into_iter()
-                    .map(|(key, item)| (key, self.value_to_host(item)))
-                    .collect(),
-            ),
-            Value::Record(name, fields) => EvalValue::Record(
-                name,
-                fields
-                    .into_iter()
-                    .map(|(key, item)| (key, self.value_to_host(item)))
-                    .collect(),
-            ),
-            Value::Choice(name, variant, payload) => EvalValue::Choice(
-                name,
-                variant,
-                payload
-                    .into_iter()
-                    .map(|item| self.value_to_host(item))
-                    .collect(),
-            ),
             Value::PoolHandle { .. } => EvalValue::Int(value.as_i64().unwrap_or(-1)),
+            Value::StrSlice(bytes) => EvalValue::String(String::from_utf8_lossy(&bytes).into_owned()),
+            _ => EvalValue::Unit,
+        }
+    }
+}
+
+/// One step of [`Heap::value_to_host`].
+enum Task {
+    Visit(Value),
+    Build(Build),
+}
+
+/// An aggregate waiting for its converted parts.
+enum Build {
+    List(usize),
+    Map(Vec<String>),
+    Record(String, Vec<String>),
+    Choice(String, String, usize),
+}
+
+impl Build {
+    fn arity(&self) -> usize {
+        match self {
+            Self::List(n) | Self::Choice(_, _, n) => *n,
+            Self::Map(keys) | Self::Record(_, keys) => keys.len(),
+        }
+    }
+
+    fn finish(self, parts: Vec<EvalValue>) -> EvalValue {
+        match self {
+            Self::List(_) => EvalValue::List(parts),
+            Self::Map(keys) => EvalValue::Map(keys.into_iter().zip(parts).collect()),
+            Self::Record(name, keys) => EvalValue::Record(name, keys.into_iter().zip(parts).collect()),
+            Self::Choice(name, variant, _) => EvalValue::Choice(name, variant, parts),
         }
     }
 }
@@ -152,34 +327,56 @@ fn decimal_eq(a: i128, a_scale: u8, b: i128, b_scale: u8) -> bool {
 
 impl Heap {
     /// Structural `==` / `assertEq`: decimals compare by value, `Bytes` by content, and
-    /// records, choices, arrays, maps and secrets element by element.
+    /// records, choices, arrays, maps, secrets and `Own` boxes element by element. Pairs are
+    /// walked with an explicit stack, so deep `Own` chains cannot overflow the host stack.
     // @sace-calls decimal_eq
     // @sace-calls bytes_contents
-    // @sace-calls all_equal
-    // @sace-calls fields_equal
+    // @sace-calls get
     pub(super) fn values_equal(&self, left: &Value, right: &Value) -> bool {
-        match (left, right) {
-            (Value::Decimal(a, sa), Value::Decimal(b, sb)) => decimal_eq(*a, *sa, *b, *sb),
-            (Value::BytesHandle(a), Value::BytesHandle(b)) => {
-                a == b || self.bytes_contents(*a) == self.bytes_contents(*b)
+        let same_keys = |a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>| {
+            a.len() == b.len() && a.keys().zip(b.keys()).all(|(x, y)| x == y)
+        };
+        let mut pending = vec![(left, right)];
+        while let Some((left, right)) = pending.pop() {
+            let equal = match (left, right) {
+                (Value::Decimal(a, sa), Value::Decimal(b, sb)) => decimal_eq(*a, *sa, *b, *sb),
+                (Value::BytesHandle(a), Value::BytesHandle(b)) => {
+                    a == b || self.bytes_contents(*a) == self.bytes_contents(*b)
+                }
+                (Value::Secret(a), Value::Secret(b)) => {
+                    pending.push((a, b));
+                    true
+                }
+                (Value::Own(a), b) => {
+                    pending.push((a.get(), b));
+                    true
+                }
+                (a, Value::Own(b)) => {
+                    pending.push((a, b.get()));
+                    true
+                }
+                (Value::List(a), Value::List(b)) => {
+                    pending.extend(a.iter().zip(b));
+                    a.len() == b.len()
+                }
+                (Value::Map(a), Value::Map(b)) => {
+                    pending.extend(a.values().zip(b.values()));
+                    same_keys(a, b)
+                }
+                (Value::Record(na, a), Value::Record(nb, b)) => {
+                    pending.extend(a.values().zip(b.values()));
+                    na == nb && same_keys(a, b)
+                }
+                (Value::Choice(ca, va, a), Value::Choice(cb, vb, b)) => {
+                    pending.extend(a.iter().zip(b));
+                    ca == cb && va == vb && a.len() == b.len()
+                }
+                _ => left == right,
+            };
+            if !equal {
+                return false;
             }
-            (Value::Secret(a), Value::Secret(b)) => self.values_equal(a, b),
-            (Value::List(a), Value::List(b)) => self.all_equal(a, b),
-            (Value::Map(a), Value::Map(b)) => self.fields_equal(a, b),
-            (Value::Record(na, a), Value::Record(nb, b)) => na == nb && self.fields_equal(a, b),
-            (Value::Choice(ca, va, a), Value::Choice(cb, vb, b)) => {
-                ca == cb && va == vb && self.all_equal(a, b)
-            }
-            _ => left == right,
         }
-    }
-
-    fn all_equal(&self, left: &[Value], right: &[Value]) -> bool {
-        left.len() == right.len() && left.iter().zip(right).all(|(a, b)| self.values_equal(a, b))
-    }
-
-    fn fields_equal(&self, left: &BTreeMap<String, Value>, right: &BTreeMap<String, Value>) -> bool {
-        left.len() == right.len()
-            && left.iter().zip(right).all(|((ka, a), (kb, b))| ka == kb && self.values_equal(a, b))
+        true
     }
 }

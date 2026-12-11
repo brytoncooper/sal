@@ -6,6 +6,7 @@ pub mod emit;
 pub mod jit;
 pub mod llvm;
 pub mod mir;
+pub mod mono;
 pub mod runtime;
 pub mod targets;
 pub mod wasm;
@@ -18,6 +19,7 @@ pub use llvm::{
     emit_module_llvm_ir,
 };
 pub use mir::{MirError, MirModule, lower_module_to_mir};
+pub use mono::{MonoError, monomorphize_module};
 pub use targets::{TARGET_SPECS, TargetCapabilities, TargetId, TargetSpec, TargetTier, target_spec};
 pub use wasm::{WasmArtifact, WasmError, compile_module_wasm};
 
