@@ -96,18 +96,25 @@ run_san_suite() {
   fi
 }
 
-# AddressSanitizer suites (sal-core, sal-sace, targeted sal-codegen runtime/JIT/WASM/emitter tests).
+# AddressSanitizer suites (sal-core, sal-sace, sal-mir, targeted sal-native runtime/WASM, sal-emit
+# emitter, and sal-codegen cross-backend JIT/hardening tests).
 run_san_suite asan sal-core "${SAN_TARGET_BASE}/asan" -p sal-core --lib --tests
 run_san_suite asan sal-sace "${SAN_TARGET_BASE}/asan" -p sal-sace --lib --tests
+run_san_suite asan sal-mir "${SAN_TARGET_BASE}/asan" -p sal-mir --lib
+run_san_suite asan sal-native "${SAN_TARGET_BASE}/asan" -p sal-native \
+  --lib --test runtime_rt --test pool_cow_exec --test wasm_exec
+run_san_suite asan sal-emit "${SAN_TARGET_BASE}/asan" -p sal-emit --lib --test emit_hardening
 run_san_suite asan sal-codegen "${SAN_TARGET_BASE}/asan" -p sal-codegen \
-  --lib --test runtime_rt --test pool_cow_exec --test native_exec --test wasm_exec \
-  --test backend_hardening --test emit_hardening
+  --test native_exec --test backend_hardening
 
-# ThreadSanitizer suites (sal-core, sal-sace, targeted sal-codegen runtime/emitter tests).
+# ThreadSanitizer suites (sal-core, sal-sace, sal-mir, targeted sal-native runtime, sal-emit
+# emitter, and sal-codegen cross-backend hardening tests).
 run_san_suite tsan sal-core "${SAN_TARGET_BASE}/tsan" -p sal-core --lib --tests
 run_san_suite tsan sal-sace "${SAN_TARGET_BASE}/tsan" -p sal-sace --lib --tests
-run_san_suite tsan sal-codegen "${SAN_TARGET_BASE}/tsan" -p sal-codegen \
-  --lib --test runtime_rt --test backend_hardening --test emit_hardening
+run_san_suite tsan sal-mir "${SAN_TARGET_BASE}/tsan" -p sal-mir --lib
+run_san_suite tsan sal-native "${SAN_TARGET_BASE}/tsan" -p sal-native --lib --test runtime_rt
+run_san_suite tsan sal-emit "${SAN_TARGET_BASE}/tsan" -p sal-emit --lib --test emit_hardening
+run_san_suite tsan sal-codegen "${SAN_TARGET_BASE}/tsan" -p sal-codegen --test backend_hardening
 
 if [[ "${FAILURES}" -ne 0 ]]; then
   emit_san_status "DONE status=FAILED passed=${PASSED} failures=${FAILURES}"

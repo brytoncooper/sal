@@ -1,15 +1,12 @@
-//! Native ARM64 / x86-64 Cranelift JIT + AOT object, LLVM IR release/size objects (via `SAL-MIR`),
-//! WebAssembly 1.0 binary, and multi-target emitters for SAL.
+//! SAL code generation facade: re-exports `SAL-MIR` (`sal-mir`), the multi-target source
+//! emitters (`sal-emit`), and the native backends (`sal-native`: Cranelift JIT + AOT object,
+//! LLVM IR release/size objects, WebAssembly 1.0 binary, and the SAL runtime).
 
-pub mod aot;
-pub mod emit;
-pub mod jit;
-pub mod llvm;
-pub mod mir;
-pub mod mono;
-pub mod runtime;
-pub mod targets;
-pub mod wasm;
+#![forbid(unsafe_code)]
+
+pub use sal_emit::emit;
+pub use sal_mir::{mir, mono, targets};
+pub use sal_native::{aot, jit, llvm, runtime, wasm};
 
 pub use aot::{AotArtifact, AotError, compile_module_object};
 pub use emit::{EmitError, EmitTarget, emit_module};

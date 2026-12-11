@@ -1,0 +1,227 @@
+//! `Own<T>` boxes in Cranelift IR over the `sal_rt_own_*` runtime: packing a value into a fresh
+//! box word by word, peeking / consuming `unbox`, deep clones, and `Drop`.
+//!
+//! A `T` occupies `word_count(T)` 64-bit words (its 8-byte-slot layout; scalars are one
+//! extended / bit-cast word). Every inline `Own` slot of a value is visited by
+//! [`FnLowerer::walk_own`] — records field by field, arrays element by element, and choices
+//! only through the *active* variant — so a box marks exactly the slots holding child handles
+//! (zero child handles are skipped by the runtime). `MIR` already made every clone, move and
+//! drop explicit, so this module only executes them.
+
+use super::JitError;
+use super::lower::{FnLowerer, PlaceRef};
+use sal_mir::mir::{MirExpr, MirExprKind, MirPlace, MirType, TRAP_OVERFLOW};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_module::Module as ClifModule;
+
+/// What [`FnLowerer::walk_own`] does with each inline `Own` slot.
+#[derive(Debug, Clone, Copy)]
+enum OwnVisit {
+    /// Free the child tree and zero the slot.
+    Drop,
+    /// Replace the handle by a deep copy.
+    Clone,
+    /// Mark the slot's word as a child of the box.
+    Mark(Value),
+    /// Detach the child from the box into the slot.
+    Detach(Value),
+}
+
+impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
+    // @sace-calls visit_own_slot
+    // @sace-calls for_each_index
+    /// Apply `op` to every inline `Own` slot of the `ty` value at `addr`, whose first word is
+    /// word `word` (an `i64`) of its box.
+    fn walk_own(&mut self, ty: &MirType, addr: Value, word: Value, op: OwnVisit) -> Result<(), JitError> {
+        let mir = self.mir();
+        match ty {
+            MirType::Own(_) => self.visit_own_slot(addr, word, op)?,
+            MirType::Record(n) => {
+                for f in mir.records.get(n).into_iter().flat_map(|r| &r.fields).filter(|f| mir.needs_drop(&f.ty)) {
+                    let at = self.at(addr, f.offset);
+                    let w = self.b.ins().iadd_imm_s(word, i64::from(f.offset / 8));
+                    self.walk_own(&f.ty, at, w, op)?;
+                }
+            }
+            MirType::Choice(n) => {
+                let owning = mir.choices.get(n).into_iter().flat_map(|c| &c.variants);
+                let owning: Vec<_> = owning.filter(|v| v.fields.iter().any(|f| mir.needs_drop(&f.ty))).collect();
+                if owning.is_empty() {
+                    return Ok(());
+                }
+                let tag = self.load_word(addr, 0);
+                for v in owning {
+                    let hit = self.b.ins().icmp_imm_s(IntCC::Equal, tag, v.tag);
+                    let (yes, next) = (self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(hit, yes, &[], next, &[]);
+                    self.b.switch_to_block(yes);
+                    for f in v.fields.iter().filter(|f| mir.needs_drop(&f.ty)) {
+                        let at = self.at(addr, f.offset);
+                        let w = self.b.ins().iadd_imm_s(word, i64::from(f.offset / 8));
+                        self.walk_own(&f.ty, at, w, op)?;
+                    }
+                    self.b.ins().jump(next, &[]);
+                    self.b.switch_to_block(next);
+                }
+            }
+            MirType::Array(elem, len) if mir.needs_drop(elem) => {
+                let stride = mir.size_of(elem);
+                let n = self.b.ins().iconst(types::I64, i64::try_from(*len).unwrap_or(i64::MAX));
+                self.for_each_index(n, |l, i| {
+                    let at = l.index_addr(addr, i, stride);
+                    let off = l.b.ins().imul_imm_s(i, i64::from(stride / 8));
+                    let w = l.b.ins().iadd(off, word);
+                    l.walk_own(elem, at, w, op)
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn visit_own_slot(&mut self, addr: Value, word: Value, op: OwnVisit) -> Result<(), JitError> {
+        match op {
+            OwnVisit::Drop => {
+                let h = self.load_word(addr, 0);
+                self.rt("sal_rt_own_drop", &[h])?;
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.store(zero, addr, 0);
+            }
+            OwnVisit::Clone => {
+                let h = self.load_word(addr, 0);
+                let copy = self.rt("sal_rt_own_clone", &[h])?;
+                self.store(copy, addr, 0);
+            }
+            OwnVisit::Mark(owner) => {
+                self.rt("sal_rt_own_mark_child", &[owner, word])?;
+            }
+            OwnVisit::Detach(owner) => {
+                let child = self.rt("sal_rt_own_take_child", &[owner, word])?;
+                self.store(child, addr, 0);
+            }
+        }
+        Ok(())
+    }
+
+    // @sace-calls walk_own
+    /// `Drop(place)`: free every box the value at `place` owns, zeroing each slot.
+    pub fn emit_drop(&mut self, place: &MirPlace) -> Result<(), JitError> {
+        match self.place_ref(place)? {
+            (PlaceRef::Var(var), MirType::Own(_)) => {
+                let h = self.b.use_var(var);
+                self.rt("sal_rt_own_drop", &[h])?;
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.def_var(var, zero);
+            }
+            (PlaceRef::Var(_), _) => {}
+            (PlaceRef::Mem(addr), ty) => {
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.walk_own(&ty, addr, zero, OwnVisit::Drop)?;
+            }
+        }
+        Ok(())
+    }
+
+    // @sace-calls for_each_index
+    // @sace-calls walk_own
+    /// `own(v)`: evaluate `v`, allocate a `word_count` box, store every word, mark children.
+    fn own_new(&mut self, inner: &MirExpr) -> Result<Value, JitError> {
+        let ty = &inner.ty;
+        let words = i64::from(self.mir().word_count(ty));
+        let staged = if ty.is_aggregate() {
+            let tmp = self.temp(ty);
+            self.write_agg(inner, tmp)?;
+            tmp
+        } else {
+            let v = self.scalar(inner)?;
+            self.widen_i64(v, ty)
+        };
+        let n = self.b.ins().iconst(types::I64, words);
+        let h = self.rt("sal_rt_own_new", &[n])?;
+        let failed = self.b.ins().icmp_imm_s(IntCC::Equal, h, 0);
+        self.trap_if(failed, TRAP_OVERFLOW);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        if ty.is_aggregate() {
+            self.for_each_index(n, |l, i| {
+                let at = l.index_addr(staged, i, 8);
+                let w = l.load_word(at, 0);
+                l.rt("sal_rt_own_set_word", &[h, i, w]).map(drop)
+            })?;
+            self.walk_own(ty, staged, zero, OwnVisit::Mark(h))?;
+        } else {
+            self.rt("sal_rt_own_set_word", &[h, zero, staged])?;
+            if matches!(ty, MirType::Own(_)) {
+                self.rt("sal_rt_own_mark_child", &[h, zero])?;
+            }
+        }
+        self.check_rt_error()?;
+        Ok(h)
+    }
+
+    // @sace-calls for_each_index
+    // @sace-calls walk_own
+    /// `unbox(b)` into `dst` (aggregate `T`): copy every word; a consumed box (`take`) hands
+    /// its children over to `dst` and is freed.
+    fn unbox_into(&mut self, boxed: &MirExpr, take: bool, ty: &MirType, dst: Value) -> Result<(), JitError> {
+        let h = self.scalar(boxed)?;
+        let words = i64::from(self.mir().word_count(ty));
+        let n = self.b.ins().iconst(types::I64, words);
+        self.for_each_index(n, |l, i| {
+            let w = l.rt("sal_rt_own_get_word", &[h, i])?;
+            let at = l.index_addr(dst, i, 8);
+            l.store(w, at, 0);
+            Ok(())
+        })?;
+        self.check_rt_error()?;
+        if take {
+            let zero = self.b.ins().iconst(types::I64, 0);
+            self.walk_own(ty, dst, zero, OwnVisit::Detach(h))?;
+            self.check_rt_error()?;
+            self.rt("sal_rt_own_drop", &[h])?;
+        }
+        Ok(())
+    }
+
+    // @sace-calls own_new
+    /// Scalar `own` / `unbox` / deep clone (of an `Own<..>` handle).
+    pub fn own_scalar(&mut self, e: &MirExpr) -> Result<Value, JitError> {
+        match &e.kind {
+            MirExprKind::OwnNew(inner) => self.own_new(inner),
+            MirExprKind::Unbox { boxed, take } => {
+                let h = self.scalar(boxed)?;
+                let zero = self.b.ins().iconst(types::I64, 0);
+                let symbol = if *take && matches!(e.ty, MirType::Own(_)) { "sal_rt_own_take_child" } else { "sal_rt_own_get_word" };
+                let w = self.rt(symbol, &[h, zero])?;
+                self.check_rt_error()?;
+                if *take {
+                    self.rt("sal_rt_own_drop", &[h])?;
+                }
+                Ok(self.narrow_i64(w, &e.ty))
+            }
+            MirExprKind::DeepClone(inner) => {
+                let h = self.scalar(inner)?;
+                let copy = self.rt("sal_rt_own_clone", &[h])?;
+                self.check_rt_error()?;
+                Ok(copy)
+            }
+            _ => self.err("expected an `Own` operation"),
+        }
+    }
+
+    // @sace-calls unbox_into
+    // @sace-calls walk_own
+    /// Aggregate `unbox` / deep clone into `dst`.
+    pub fn own_agg_into(&mut self, e: &MirExpr, dst: Value) -> Result<(), JitError> {
+        match &e.kind {
+            MirExprKind::Unbox { boxed, take } => self.unbox_into(boxed, *take, &e.ty, dst),
+            MirExprKind::DeepClone(inner) => {
+                self.write_agg(inner, dst)?;
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.walk_own(&e.ty, dst, zero, OwnVisit::Clone)?;
+                self.check_rt_error()
+            }
+            _ => self.err("expected an aggregate `Own` operation"),
+        }
+    }
+}

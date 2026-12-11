@@ -6,11 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-cranelift-codegen.workspace = true
-cranelift-frontend.workspace = true
-cranelift-jit.workspace = true
-cranelift-module.workspace = true
-cranelift-native.workspace = true
-cranelift-object.workspace = true
+sal-emit.workspace = true
+sal-mir.workspace = true
+sal-native.workspace = true
+
+[dev-dependencies]
 sal-core.workspace = true
-thiserror.workspace = true

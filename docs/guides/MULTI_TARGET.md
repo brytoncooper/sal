@@ -99,6 +99,6 @@ mkdir -p plc-c
 iec2c -I "$MATIEC_LIB" -T plc-c interlock.st
 ```
 
-The translator writes C files, including `plc-c/POUS.c`. For a PLC application, import the emitted declarations into your toolchain and call the generated function from a scan program. Pass writable variables to `VAR_IN_OUT` parameters, including `SAL_FAULT` and `SAL_FAULT_CODE`. Initialize the flag to false and the code to zero before the top-level call. Nested calls propagate the pair. If the flag is set, disregard the return value and handle the fault before using outputs. Choose integer units for this target because the emitter rejects `Decimal`. [Fault propagation tests](../../crates/sal-codegen/tests/st_faults.rs)
+The translator writes C files, including `plc-c/POUS.c`. For a PLC application, import the emitted declarations into your toolchain and call the generated function from a scan program. Pass writable variables to `VAR_IN_OUT` parameters, including `SAL_FAULT` and `SAL_FAULT_CODE`. Initialize the flag to false and the code to zero before the top-level call. Nested calls propagate the pair. If the flag is set, disregard the return value and handle the fault before using outputs. Choose integer units for this target because the emitter rejects `Decimal`. [Fault propagation tests](../../crates/sal-emit/tests/st_faults.rs)
 
 **Phase 3 (planned).** Packaged platform bridges and device I/O integration are tracked in the [roadmap](../ROADMAP.md#phase-3--structured-concurrency-and-platform-bridges).

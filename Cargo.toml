@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
   "crates/sal-core",
+  "crates/sal-mir",
+  "crates/sal-emit",
+  "crates/sal-native",
   "crates/sal-codegen",
   "crates/sal-sace",
   "crates/sal-cli",
@@ -26,6 +29,9 @@ cranelift-module = "0.136.7"
 cranelift-native = "0.136.7"
 cranelift-object = "0.136.7"
 sal-core = { path = "crates/sal-core" }
+sal-mir = { path = "crates/sal-mir" }
+sal-emit = { path = "crates/sal-emit" }
+sal-native = { path = "crates/sal-native" }
 sal-codegen = { path = "crates/sal-codegen" }
 sal-sace = { path = "crates/sal-sace" }
 sace-model = { git = "https://github.com/sace-dev/sace.git", branch = "main" }

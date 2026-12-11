@@ -1,0 +1,101 @@
+//! Fixed-size arrays in LLVM IR: inline element slots (stride `size_of(elem)`), bounds-checked
+//! element addresses, array literals, `arraySet`, zero-initialized aggregates, and frame-scoped
+//! `Decimal128` survival for decimal arrays.
+//!
+//! Indices are `Int64`, `Int32` (sign-extended) or `UInt32` (zero-extended) and widened to
+//! `i64`; one unsigned `icmp uge i64 idx, len` then traps (`TRAP_OVERFLOW`) on both negative
+//! and `>= len` indices before the `getelementptr inbounds`.
+
+use super::LlvmError;
+use super::func::FnEmitter;
+use sal_mir::mir::{MirExpr, MirPlace, MirType, TRAP_OVERFLOW};
+use sal_core::numeric::IntWidth;
+
+impl FnEmitter<'_> {
+    /// Bounds-checked address of element `index` (of type `index_ty`) in the array at `base`.
+    pub(super) fn elem_addr(&mut self, base: &str, arr_ty: &MirType, index: &str, index_ty: &MirType) -> Result<String, LlvmError> {
+        let MirType::Array(elem, len) = arr_ty else {
+            return self.err(format!("element access on non-array {arr_ty:?}"));
+        };
+        let idx = self.widen_i64(index, index_ty);
+        let oob = self.assign(&format!("icmp uge i64 {idx}, {len}"));
+        self.trap_if(&oob, TRAP_OVERFLOW);
+        let stride = self.mir.size_of(elem);
+        Ok(self.assign(&format!("getelementptr inbounds [{stride} x i8], ptr {base}, i64 {idx}")))
+    }
+
+    // @sace-calls elem_addr
+    /// Address of `array[index]` (array first, then index, then the bounds check).
+    pub(super) fn array_get_addr(&mut self, array: &MirExpr, index: &MirExpr) -> Result<String, LlvmError> {
+        let base = self.agg_ptr(array)?;
+        let i = self.scalar(index)?;
+        self.elem_addr(&base, &array.ty, &i, &index.ty)
+    }
+
+    // @sace-calls elem_addr
+    /// `arraySet(edit place, index, value)`: index, then value, then bounds check and store.
+    pub(super) fn emit_array_set(&mut self, place: &MirPlace, index: &MirExpr, value: &MirExpr) -> Result<(), LlvmError> {
+        let MirType::Array(elem, _) = &place.ty else {
+            return self.err(format!("`arraySet` on non-array {:?}", place.ty));
+        };
+        let i = self.scalar(index)?;
+        let staged = if elem.is_aggregate() {
+            let tmp = self.alloca(elem);
+            self.agg_into(value, &tmp)?;
+            tmp
+        } else {
+            self.scalar(value)?
+        };
+        let (base, ty) = self.place_addr(place)?;
+        let at = self.elem_addr(&base, &ty, &i, &index.ty)?;
+        if elem.is_aggregate() {
+            self.memcpy(&at, &staged, self.mir.size_of(elem));
+        } else {
+            self.store(elem, &staged, &at);
+        }
+        Ok(())
+    }
+
+    /// Materialize `[e0, e1, ...]` (of type `arr_ty`) element by element into `dst`.
+    pub(super) fn array_lit_into(&mut self, elems: &[MirExpr], arr_ty: &MirType, dst: &str) -> Result<(), LlvmError> {
+        let MirType::Array(elem, _) = arr_ty else {
+            return self.err(format!("array literal typed as {arr_ty:?}"));
+        };
+        let stride = self.mir.size_of(elem);
+        let mut offset = 0u32;
+        for e in elems {
+            let at = self.gep(dst, offset);
+            self.store_value(elem, e, &at)?;
+            offset = offset.saturating_add(stride);
+        }
+        Ok(())
+    }
+
+    /// Zero `size` bytes at `dst` (an all-zero aggregate value).
+    pub(super) fn zero_into(&mut self, dst: &str, size: u32) {
+        self.st.declare("llvm.memset.p0.i64", "void", "ptr, i8, i64, i1");
+        self.emit(&format!("call void @\"llvm.memset.p0.i64\"(ptr align 8 {dst}, i8 0, i64 {size}, i1 false)"));
+    }
+
+    // @sace-calls keep_decimals
+    /// Keep every `Decimal128` handle inside the `len`-element array at `addr` (an IR loop).
+    pub(super) fn keep_array_decimals(&mut self, addr: &str, elem: &MirType, len: usize) {
+        let idx_ty = MirType::Int(IntWidth::Int64);
+        let slot = self.alloca(&idx_ty);
+        self.store(&idx_ty, "0", &slot);
+        let (head, body, exit) = (self.label("keeparr"), self.label("keepelem"), self.label("keptarr"));
+        self.emit(&format!("br label %{head}"));
+        self.start_block(&head);
+        let i = self.load(&idx_ty, &slot);
+        let more = self.assign(&format!("icmp ult i64 {i}, {len}"));
+        self.emit(&format!("br i1 {more}, label %{body}, label %{exit}"));
+        self.start_block(&body);
+        let stride = self.mir.size_of(elem);
+        let at = self.assign(&format!("getelementptr inbounds [{stride} x i8], ptr {addr}, i64 {i}"));
+        self.keep_decimals(&at, elem);
+        let next = self.assign(&format!("add nuw i64 {i}, 1"));
+        self.store(&idx_ty, &next, &slot);
+        self.emit(&format!("br label %{head}"));
+        self.start_block(&exit);
+    }
+}

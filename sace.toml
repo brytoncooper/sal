@@ -14,68 +14,74 @@ command = ["cargo", "test", "-p", "sal-cli"]
 match = ["crates/sal-cli/**"]
 
 [tests.codegen_mono]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "p112_mono"]
-match = ["crates/sal-codegen/src/mono.rs", "crates/sal-codegen/src/mono/**", "crates/sal-codegen/tests/p112_mono.rs"]
+command = ["cargo", "test", "-p", "sal-mir", "--lib", "--test", "p112_mono"]
+match = ["crates/sal-mir/**"]
 
 [tests.codegen_mir]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "p111_mir_llvm", "--test", "p112_mir_llvm"]
-match = ["crates/sal-codegen/src/mir.rs", "crates/sal-codegen/src/mir/**", "crates/sal-codegen/tests/p111_mir_llvm.rs", "crates/sal-codegen/tests/p112_mir_llvm*"]
+command = ["cargo", "test", "-p", "sal-mir", "-p", "sal-native", "--lib", "--test", "p111_mir_llvm", "--test", "p112_mir_llvm"]
+match = ["crates/sal-mir/src/mir.rs", "crates/sal-mir/src/mir/**", "crates/sal-native/tests/p111_mir_llvm.rs", "crates/sal-native/tests/p112_mir_llvm*", "crates/sal-native/tests/p112_mir_llvm_sal/**"]
 
 [tests.codegen_llvm]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "mir_llvm_parity", "--test", "llvm_redteam"]
-match = ["crates/sal-codegen/src/llvm.rs", "crates/sal-codegen/src/llvm/**", "crates/sal-codegen/tests/mir_llvm_parity.rs", "crates/sal-codegen/tests/llvm_redteam.rs"]
+command = ["cargo", "test", "-p", "sal-native", "--test", "mir_llvm_parity", "--test", "llvm_redteam"]
+match = ["crates/sal-native/src/llvm.rs", "crates/sal-native/src/llvm/**", "crates/sal-native/tests/mir_llvm_parity.rs", "crates/sal-native/tests/llvm_redteam.rs"]
 
 [tests.codegen_runtime]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "runtime_rt", "--test", "runtime_p112", "--test", "pool_cow_exec"]
-match = ["crates/sal-codegen/src/runtime.rs", "crates/sal-codegen/src/runtime/**", "crates/sal-codegen/tests/runtime_*.rs", "crates/sal-codegen/tests/pool_cow_exec.rs"]
+command = ["cargo", "test", "-p", "sal-native", "--test", "runtime_rt", "--test", "runtime_p112", "--test", "pool_cow_exec"]
+match = ["crates/sal-native/src/runtime.rs", "crates/sal-native/src/runtime/**", "crates/sal-native/tests/runtime_*.rs", "crates/sal-native/tests/pool_cow_exec.rs", "crates/sal-native/tests/common/**"]
 
 [tests.codegen_jit]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "native_exec", "--test", "nested_agg_jit", "--test", "v02_jit", "--test", "runtime_contracts"]
-match = ["crates/sal-codegen/src/jit.rs", "crates/sal-codegen/src/jit/**", "crates/sal-codegen/tests/*jit*.rs", "crates/sal-codegen/tests/native_exec.rs", "crates/sal-codegen/tests/runtime_contracts.rs"]
+command = ["cargo", "test", "-p", "sal-native", "-p", "sal-codegen", "--test", "native_exec", "--test", "nested_agg_jit", "--test", "v02_jit", "--test", "runtime_contracts", "--test", "p112_jit_redteam", "--test", "mir_unify_native_redteam"]
+match = ["crates/sal-native/src/lib.rs", "crates/sal-native/Cargo.toml", "crates/sal-native/src/jit.rs", "crates/sal-native/src/jit/**", "crates/sal-native/tests/*jit*.rs", "crates/sal-native/tests/runtime_contracts.rs", "crates/sal-native/tests/mir_unify_native_redteam.rs", "crates/sal-codegen/tests/native_exec.rs"]
 
 [tests.codegen_aot]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "aot_build", "--test", "aot_parity"]
-match = ["crates/sal-codegen/src/aot.rs", "crates/sal-codegen/src/aot/**", "crates/sal-codegen/tests/aot_*.rs"]
+command = ["cargo", "test", "-p", "sal-native", "--test", "aot_build", "--test", "aot_parity"]
+match = ["crates/sal-native/src/aot.rs", "crates/sal-native/src/aot/**", "crates/sal-native/tests/aot_*.rs"]
 
 [tests.codegen_wasm]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "wasm_exec", "--test", "wasm_parity", "--test", "p111_jit_wasm"]
-match = ["crates/sal-codegen/src/wasm.rs", "crates/sal-codegen/src/wasm/**", "crates/sal-codegen/tests/wasm_*.rs", "crates/sal-codegen/tests/p111_jit_wasm.rs"]
+command = ["cargo", "test", "-p", "sal-native", "--test", "wasm_exec", "--test", "wasm_parity", "--test", "p111_jit_wasm"]
+match = ["crates/sal-native/src/wasm.rs", "crates/sal-native/src/wasm/**", "crates/sal-native/tests/wasm_*.rs", "crates/sal-native/tests/p111_jit_wasm.rs"]
 
 [tests.codegen_emit_c]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_c_rust_exec", "--test", "c11_eval_order_and_discard"]
-match = ["crates/sal-codegen/src/emit/c.rs", "crates/sal-codegen/src/emit/c_*.rs", "crates/sal-codegen/tests/emit_c_rust_exec.rs", "crates/sal-codegen/tests/c11_*.rs"]
+command = ["cargo", "test", "-p", "sal-emit", "--test", "emit_c_rust_exec", "--test", "c11_eval_order_and_discard"]
+match = ["crates/sal-emit/src/emit/c.rs", "crates/sal-emit/src/emit/c_*.rs", "crates/sal-emit/src/emit/rt/c_*", "crates/sal-emit/tests/emit_c_rust_exec.rs", "crates/sal-emit/tests/c11_*.rs"]
 
 [tests.codegen_emit_rust]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_c_rust_exec"]
-match = ["crates/sal-codegen/src/emit/rust.rs", "crates/sal-codegen/src/emit/rust_*.rs"]
+command = ["cargo", "test", "-p", "sal-emit", "--test", "emit_c_rust_exec"]
+match = ["crates/sal-emit/src/emit/rust.rs", "crates/sal-emit/src/emit/rust_*.rs", "crates/sal-emit/src/emit/rt/rust_*"]
 
 [tests.codegen_emit_wgsl]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_wgsl", "--test", "emit_wgsl_gpu_bugs"]
-match = ["crates/sal-codegen/src/emit/wgsl.rs", "crates/sal-codegen/src/emit/wgsl_*.rs", "crates/sal-codegen/tests/emit_wgsl*.rs"]
+command = ["cargo", "test", "-p", "sal-emit", "--lib", "--test", "emit_wgsl", "--test", "emit_wgsl_gpu_bugs"]
+match = ["crates/sal-emit/src/emit/wgsl.rs", "crates/sal-emit/src/emit/wgsl_*.rs", "crates/sal-emit/src/emit/rt/wgsl_*", "crates/sal-emit/tests/emit_wgsl*.rs"]
 
 [tests.codegen_emit_js]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_js_exec", "--test", "emit_js_st_exec"]
-match = ["crates/sal-codegen/src/emit/js.rs", "crates/sal-codegen/src/emit/js_*.rs", "crates/sal-codegen/tests/emit_js*.rs"]
+command = ["cargo", "test", "-p", "sal-emit", "--test", "emit_js_exec", "--test", "emit_js_st_exec"]
+match = ["crates/sal-emit/src/emit/js.rs", "crates/sal-emit/src/emit/js_*.rs", "crates/sal-emit/src/emit/rt/js_*", "crates/sal-emit/tests/emit_js*.rs"]
 
 [tests.codegen_emit_st]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "st_faults", "--test", "emit_js_st_exec"]
-match = ["crates/sal-codegen/src/emit/st.rs", "crates/sal-codegen/src/emit/st_*.rs", "crates/sal-codegen/tests/st_faults.rs"]
+command = ["cargo", "test", "-p", "sal-emit", "--test", "st_faults", "--test", "emit_js_st_exec"]
+match = ["crates/sal-emit/src/emit/st.rs", "crates/sal-emit/src/emit/st_*.rs", "crates/sal-emit/src/emit/rt/st_*", "crates/sal-emit/tests/st_faults.rs"]
 
 [tests.codegen_emit_swift]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_swift_kotlin_exec", "--", "--skip", "swift_keyword_escaping"]
-match = ["crates/sal-codegen/src/emit/swift.rs", "crates/sal-codegen/src/emit/swift_*.rs", "crates/sal-codegen/tests/emit_swift_kotlin_exec.rs"]
+command = ["cargo", "test", "-p", "sal-emit", "--test", "emit_swift_kotlin_exec", "--", "--skip", "swift_keyword_escaping"]
+match = ["crates/sal-emit/src/emit/swift.rs", "crates/sal-emit/src/emit/swift_*.rs", "crates/sal-emit/src/emit/rt/swift_*", "crates/sal-emit/tests/emit_swift_kotlin_exec.rs"]
 
 [tests.codegen_emit_kotlin]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "emit_swift_kotlin_exec", "kotlin"]
-match = ["crates/sal-codegen/src/emit/kotlin.rs", "crates/sal-codegen/src/emit/kotlin_*.rs"]
+command = ["cargo", "test", "-p", "sal-emit", "--test", "emit_swift_kotlin_exec", "kotlin"]
+match = ["crates/sal-emit/src/emit/kotlin.rs", "crates/sal-emit/src/emit/kotlin_*.rs", "crates/sal-emit/src/emit/rt/kotlin_*"]
 
 [tests.codegen_emit_shared]
-command = ["cargo", "test", "-p", "sal-codegen", "--lib", "--test", "emit_hardening", "--test", "p111_emitters"]
-match = ["crates/sal-codegen/src/emit.rs", "crates/sal-codegen/src/emit/common.rs", "crates/sal-codegen/src/emit/contracts.rs", "crates/sal-codegen/src/emit/entry.rs", "crates/sal-codegen/src/emit/mir_*.rs", "crates/sal-codegen/src/emit/p111*.rs", "crates/sal-codegen/src/emit/p112*.rs", "crates/sal-codegen/src/lib.rs", "crates/sal-codegen/src/targets.rs", "crates/sal-codegen/tests/emit_hardening.rs", "crates/sal-codegen/tests/p111_emitters*.rs"]
+command = ["cargo", "test", "-p", "sal-emit", "--lib", "--test", "emit_hardening", "--test", "p111_emitters", "--test", "mir_unify_emit_app_redteam", "--test", "mir_unify_emit_sys_redteam"]
+match = ["crates/sal-emit/Cargo.toml", "crates/sal-emit/src/lib.rs", "crates/sal-emit/src/emit.rs", "crates/sal-emit/src/emit/common/**", "crates/sal-emit/src/emit/mir_*.rs", "crates/sal-emit/src/emit/order.rs", "crates/sal-emit/src/emit/p111*.rs", "crates/sal-emit/src/emit/p112*.rs", "crates/sal-mir/src/targets.rs", "crates/sal-emit/tests/emit_hardening.rs", "crates/sal-emit/tests/p111_emitters*.rs", "crates/sal-emit/tests/common/**", "crates/sal-emit/tests/mir_unify_emit_*_redteam.rs"]
+
+# The full keyword-collision matrix runs longer than 60s, so it stays off the hot suites.
+[tests.codegen_emit_keywords]
+command = ["cargo", "test", "-p", "sal-emit", "--test", "keyword_collision_matrix"]
+match = ["crates/sal-emit/tests/keyword_collision_matrix.rs"]
+timeout_secs = 180
 
 [tests.codegen_parity]
 command = ["cargo", "test", "-p", "sal-codegen", "--test", "p112_backends_parity"]
-match = ["crates/sal-codegen/tests/p112_backends_parity.rs", "crates/sal-codegen/tests/p112_*_redteam.rs"]
+match = ["crates/sal-codegen/**"]
 
 [tests.burnin_interp]
 command = ["cargo", "test", "-p", "sal-burnin", "--test", "p111_interp", "--test", "p112_interp", "--test", "sal_interp_oracle"]
@@ -107,17 +113,32 @@ min_spillover_lines = 70
 [[policy.forbid_import]]
 id = "sal-core-pure-boundary"
 from = ["crates/sal-core/**"]
-to = ["cranelift", "sal_codegen", "sace_engine", "sace_model", "std::fs", "std::net", "std::process"]
+to = ["cranelift", "sal_mir", "sal_emit", "sal_native", "sal_codegen", "sace_engine", "sace_model", "std::fs", "std::net", "std::process"]
 
 [[policy.forbid_import]]
 id = "sal-sace-no-codegen"
 from = ["crates/sal-sace/**"]
-to = ["cranelift", "sal_codegen"]
+to = ["cranelift", "sal_mir", "sal_emit", "sal_native", "sal_codegen"]
 
 [[policy.forbid_import]]
 id = "sal-codegen-no-sace"
 from = ["crates/sal-codegen/**"]
-to = ["sace_engine", "sace_model"]
+to = ["cranelift", "sace_engine", "sace_model"]
+
+[[policy.forbid_import]]
+id = "sal-mir-pure-boundary"
+from = ["crates/sal-mir/**"]
+to = ["cranelift", "sal_emit", "sal_native", "sal_codegen", "sace_engine", "sace_model", "std::fs", "std::net", "std::process"]
+
+[[policy.forbid_import]]
+id = "sal-emit-no-native"
+from = ["crates/sal-emit/**"]
+to = ["cranelift", "sal_native", "sal_codegen", "sace_engine", "sace_model"]
+
+[[policy.forbid_import]]
+id = "sal-native-no-emit"
+from = ["crates/sal-native/**"]
+to = ["sal_emit", "sal_codegen", "sace_engine", "sace_model"]
 
 [[policy.forbid_pattern]]
 id = "no-panics-or-nondeterminism-in-src"

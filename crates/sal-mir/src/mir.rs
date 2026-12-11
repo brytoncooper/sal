@@ -1,0 +1,382 @@
+#![forbid(unsafe_code)]
+//! Structured, typed SAL middle IR (`SAL-MIR`).
+//!
+//! `SAL-MIR` sits between the checked `sal_core` AST and every backend. It keeps structured
+//! control flow (`If`, `While`, `Match`) so SSA backends (LLVM IR, Cranelift) and structured
+//! backends (WASM, source emitters) can both consume it, and it makes every implicit rule explicit:
+//!
+//! * every parameter, local, field, and expression carries a resolved [`MirType`] (nominal
+//!   `unit` aliases are resolved down to their layout type; `edit`/`read`/`take` modes are kept);
+//! * `must` metadata is erased (already verified by `sal-core`);
+//! * `requires` / `ensures` / `old(...)` become entry [`MirStmt::TrapIf`] checks, entry `old`
+//!   snapshot `Let`s, and exit `TrapIf` checks on every return and fallthrough path;
+//! * `--entry` tree-shaking keeps only transitively reachable functions, externs, and types;
+//! * namespaced items keep their qualified `a::b::name` (see [`mangle_symbol`] for linking);
+//! * `if` / `match` expressions, `&&` / `||` with effectful right operands, and `assert*`
+//!   become explicit preamble statements (never evaluating a short-circuited operand);
+//! * constant integer/float/bool/bitwise operations are folded without ever folding a trap;
+//! * generics are monomorphized first ([`crate::monomorphize_module`]), so `Option` / `Result`
+//!   are plain choices and structural `==` / `<` / `hash` are ordinary helper functions;
+//! * `Own<T>` boxes follow MVS: a borrowed value copied into an owning position is deep-cloned
+//!   ([`MirExprKind::DeepClone`]), `take` and last uses move (the source is zeroed), and every
+//!   owned local is released by an explicit [`MirStmt::Drop`] on scope exit, overwrite,
+//!   `break` / `continue`, and `return`;
+//! * typed containers keep their element types ([`MirType::Container`]); elements must be one
+//!   64-bit word (multi-word aggregates fail closed in `verify_mir` rather than auto-boxing);
+//! * `Slice<T>` / `StrSlice` are three-word borrowed views ([`ViewOp`]) with no heap allocation.
+
+pub use layout::checked_type_size;
+use thiserror::Error;
+
+mod ast_helpers;
+mod branch;
+mod contracts;
+mod expr;
+mod intrinsics;
+mod layout;
+mod lower;
+mod opt;
+mod poly;
+mod reach;
+mod refs;
+mod scope;
+mod stmt;
+mod ty;
+mod verify_expr;
+mod verify_own;
+
+pub use opt::{fold_constants, optimize_mir};
+pub use refs::body_slices_arrays;
+pub use reach::{NS_PREFIX, demangle_symbol, extern_symbol, mangle_symbol, retain_reachable_items};
+pub use ty::ViewOp;
+pub use verify::verify_mir;
+
+use sal_core::ast::{BinOp, Item, Module, ParamMode, UnaryOp};
+use sal_core::numeric::IntWidth;
+use std::collections::BTreeMap;
+
+/// Trap code for checked integer overflow and runtime (`sal_rt_*`) arithmetic errors.
+pub const TRAP_OVERFLOW: u8 = 1;
+
+/// Trap code for integer division or remainder by zero (and `MIN / -1`).
+pub const TRAP_DIV_ZERO: u8 = 2;
+
+/// Trap code for out-of-range, NaN, or infinite checked casts.
+pub const TRAP_CAST: u8 = 3;
+
+/// Trap code for a failed `requires` / `ensures` contract clause.
+pub const TRAP_CONTRACT: u8 = 4;
+
+/// Trap code for an out-of-bounds array / view index (PLC Structured Text fault code 5).
+pub const TRAP_BOUNDS: u8 = 5;
+
+/// Trap code for a failed `assert` / `assertEq` (PLC Structured Text fault code 6).
+pub const TRAP_ASSERT: u8 = 6;
+
+/// `true` for every `TRAP_*` code a [`MirStmt::TrapIf`] may carry.
+#[must_use]
+pub const fn is_trap_code(code: u8) -> bool {
+    matches!(code, TRAP_OVERFLOW | TRAP_DIV_ZERO | TRAP_CAST | TRAP_CONTRACT | TRAP_BOUNDS | TRAP_ASSERT)
+}
+
+/// Errors raised while lowering or verifying a `SAL-MIR` module.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MirError {
+    #[error("MIR lowering error in `{function}`: {message}")]
+    Lower { function: String, message: String },
+    #[error("entry function `{0}` not found")]
+    EntryNotFound(String),
+    #[error("aggregate layout error: {0}")]
+    Layout(String),
+    #[error("MIR verification error in `{scope}`: {message}")]
+    Verify { scope: String, message: String },
+}
+
+/// Fully resolved `SAL-MIR` value type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MirType {
+    Int(IntWidth),
+    Float32,
+    Float64,
+    Decimal,
+    Bool,
+    String,
+    Bytes,
+    /// Opaque 64-bit runtime handle (`List`, `Map`, `Pool`, other generics).
+    Handle,
+    Unit,
+    Record(String),
+    Choice(String),
+    /// Fixed-size by-reference array: `len` consecutive 8-byte-aligned element slots.
+    Array(Box<MirType>, usize),
+    /// Unique heap box `Own<T>`: a 64-bit `sal_rt_own_*` handle owning `T` packed into words.
+    Own(Box<MirType>),
+    /// Typed deterministic runtime container handle (`List`, `Map`, `Set`, `Queue`, `Pool`,
+    /// `Id`) with its type arguments; elements are single 64-bit words (see `verify_mir`).
+    Container(String, Vec<MirType>),
+    /// Borrowed `Slice<T>` view: three words `{base, len, list}` (see [`ViewOp`]).
+    Slice(Box<MirType>),
+    /// Borrowed `StrSlice` view: three words `{string handle, start, len}`.
+    StrSlice,
+}
+
+/// Machine storage class of a scalar [`MirType`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarRepr {
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+/// Typed `SAL-MIR` expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirExpr {
+    pub ty: MirType,
+    pub kind: MirExprKind,
+}
+
+/// `SAL-MIR` expression forms. Arithmetic is always checked according to the operand type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MirExprKind {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    /// Exact base-10 `Decimal128` literal text (materialized through the runtime).
+    DecLit(String),
+    /// All-zero bits of `ty` (default return value on fallthrough).
+    Zero,
+    Local(String),
+    Field { base: Box<MirExpr>, field: String },
+    Unary { op: UnaryOp, operand: Box<MirExpr> },
+    Binary { op: BinOp, lhs: Box<MirExpr>, rhs: Box<MirExpr> },
+    /// Checked conversion of the operand into `ty`.
+    Cast(Box<MirExpr>),
+    Call { callee: String, args: Vec<MirArg> },
+    /// C-ABI runtime builtin (`sal_rt_*`) taking and returning 64-bit words.
+    Runtime { symbol: String, args: Vec<MirExpr>, check_error: bool },
+    Record { name: String, fields: Vec<(String, MirExpr)> },
+    Variant { choice: String, tag: i64, fields: Vec<(String, MirExpr)> },
+    /// Fixed-size array literal `[e0, e1, ...]` of type `Array(elem, len)`.
+    ArrayLit(Vec<MirExpr>),
+    /// Bounds-checked element read (`Int64` / `Int32` / `UInt32` index; traps outside `0..len`).
+    ArrayGet { array: Box<MirExpr>, index: Box<MirExpr> },
+    /// `rotateLeft` / `rotateRight`; traps when `count` is outside `0..bit_width`.
+    Rotate { left: bool, value: Box<MirExpr>, count: Box<MirExpr> },
+    /// `own(v)`: move an owned `v` into a fresh box of type `Own(v.ty)`.
+    OwnNew(Box<MirExpr>),
+    /// `unbox(b)`: `take = false` peeks a borrowed box (the result borrows its children);
+    /// `take = true` consumes an owned box, detaching its children into the result.
+    Unbox { boxed: Box<MirExpr>, take: bool },
+    /// Deep copy of a borrowed owning value (every reachable `Own` box is cloned).
+    DeepClone(Box<MirExpr>),
+    /// Zero-allocation `Slice` / `StrSlice` operation (bounds violations trap).
+    View { op: ViewOp, args: Vec<MirExpr> },
+}
+
+impl MirExpr {
+    #[must_use]
+    pub const fn new(ty: MirType, kind: MirExprKind) -> Self {
+        Self { ty, kind }
+    }
+}
+
+/// Call argument: a by-value expression or an `edit` place passed by address.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MirArg {
+    Value(MirExpr),
+    Place(MirPlace),
+}
+
+/// Assignable place rooted at a local: `x`, `x.a`, `x.a.b`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirPlace {
+    pub local: String,
+    pub fields: Vec<String>,
+    pub ty: MirType,
+}
+
+/// Structured `SAL-MIR` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MirStmt {
+    Let { name: String, ty: MirType, value: MirExpr },
+    Assign { place: MirPlace, value: MirExpr },
+    If { cond: MirExpr, then_body: Vec<MirStmt>, else_body: Vec<MirStmt> },
+    While { cond: MirExpr, body: Vec<MirStmt> },
+    /// `for var in start..end`: bounds evaluated once; `continue` always steps `var`.
+    ForRange { var: String, ty: MirType, start: MirExpr, end: MirExpr, body: Vec<MirStmt> },
+    /// Exit the innermost `While` / `ForRange`.
+    Break,
+    /// Continue the innermost `While` (re-test) / `ForRange` (step, then re-test).
+    Continue,
+    /// Bounds-checked `arraySet(edit place, index, value)`.
+    ArraySet { place: MirPlace, index: MirExpr, value: MirExpr },
+    Match { scrutinee: MirExpr, arms: Vec<MirArm> },
+    /// Trap with `code` (see `TRAP_*`) when `cond` is true.
+    TrapIf { cond: MirExpr, code: u8 },
+    Return(Option<MirExpr>),
+    Expr(MirExpr),
+    /// Free every `Own` box owned by the value at `place`, then zero it (idempotent).
+    Drop(MirPlace),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirArm {
+    pub pattern: MirPattern,
+    pub body: Vec<MirStmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirPattern {
+    Wildcard,
+    Variant { name: String, tag: i64, bindings: Vec<MirBinding> },
+    Int(i128),
+    Bool(bool),
+}
+
+/// Variant payload field copied into a fresh local when its arm is entered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirBinding {
+    pub local: String,
+    pub field: String,
+    pub ty: MirType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirParam {
+    pub name: String,
+    pub ty: MirType,
+    pub mode: ParamMode,
+}
+
+/// Frame-scoped `Decimal128` handle release policy (matches the Cranelift backends).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirDecFrame {
+    Skip,
+    ReleaseAll,
+    KeepReturn,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirFunction {
+    pub name: String,
+    pub params: Vec<MirParam>,
+    pub ret: MirType,
+    /// `effects none`.
+    pub pure: bool,
+    pub body: Vec<MirStmt>,
+    pub dec_frame: MirDecFrame,
+    /// `edit` parameters whose decimals must survive this frame's release.
+    pub keep_decimals: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirExtern {
+    pub name: String,
+    pub params: Vec<MirParam>,
+    pub ret: MirType,
+}
+
+/// Field with its byte offset in the shared 8-byte-slot aggregate layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirField {
+    pub name: String,
+    pub ty: MirType,
+    pub offset: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirRecord {
+    pub name: String,
+    pub fields: Vec<MirField>,
+    pub size: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirVariant {
+    pub name: String,
+    pub tag: i64,
+    pub fields: Vec<MirField>,
+}
+
+/// Tagged union: `i64` tag at offset 0, payload fields after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirChoice {
+    pub name: String,
+    pub variants: Vec<MirVariant>,
+    pub size: u32,
+}
+
+/// A whole lowered SAL module.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MirModule {
+    pub units: BTreeMap<String, MirType>,
+    pub records: BTreeMap<String, MirRecord>,
+    pub choices: BTreeMap<String, MirChoice>,
+    pub externs: Vec<MirExtern>,
+    pub functions: Vec<MirFunction>,
+}
+
+// @sace-calls lower_module
+// @sace-calls verify_mir
+// @sace-calls optimize_mir
+/// Lower a checked SAL module into `SAL-MIR`, verifying before and after optimization.
+///
+/// The module is namespace-resolved and then monomorphized ([`crate::monomorphize_module`])
+/// before lowering, so generic programs lower like their concrete instances.
+///
+/// With `entry_filter = Some(entries)`, only functions transitively reachable from `entries`
+/// (through bodies and contracts), the externs they call, and the records/choices they
+/// mention are kept.
+///
+/// # Errors
+/// Returns [`MirError`] if lowering, tree-shaking, or structural verification fails.
+pub fn lower_module_to_mir(
+    module: &Module,
+    entry_filter: Option<&[&str]>,
+) -> Result<MirModule, MirError> {
+    let mut mir = lower::lower_module(module, entry_filter)?;
+    verify_mir(&mir)?;
+    opt::optimize_mir(&mut mir)?;
+    Ok(mir)
+}
+
+/// Name prefix of the synthetic `SAL-MIR` function lowered for the `i`-th `test` item.
+pub const MIR_TEST_FN_PREFIX: &str = "__sal_test#";
+
+// @sace-calls monomorphize_module
+// @sace-calls lower_module_to_mir
+/// Lower every `test` item as a zero-parameter `Unit` function named `{MIR_TEST_FN_PREFIX}{i}`
+/// (declaration order), tree-shaken to the tests and their transitive callees.
+///
+/// Returns the module and the qualified test names: `names[i]` is the test lowered as function
+/// `{MIR_TEST_FN_PREFIX}{i}`. A failing `assert` / `assertEq` traps with [`TRAP_ASSERT`].
+///
+/// # Errors
+/// Returns [`MirError`] if monomorphization, lowering, or verification fails.
+pub fn lower_test_fns_to_mir(module: &Module) -> Result<(MirModule, Vec<String>), MirError> {
+    let mono = crate::mono::monomorphize_module(module)
+        .map_err(|e| MirError::Lower { function: "<monomorphize>".to_string(), message: e.to_string() })?;
+    let mut names = Vec::new();
+    let mut items = Vec::with_capacity(mono.items.len());
+    for item in mono.items {
+        if let Item::Test(test) = item {
+            let mut decl = test.as_fn();
+            decl.sig.name = format!("{MIR_TEST_FN_PREFIX}{}", names.len());
+            decl.sig.namespace.clear();
+            names.push(test.name);
+            items.push(Item::Fn(decl));
+        } else {
+            items.push(item);
+        }
+    }
+    let entries: Vec<String> = (0..names.len()).map(|i| format!("{MIR_TEST_FN_PREFIX}{i}")).collect();
+    let roots: Vec<&str> = entries.iter().map(String::as_str).collect();
+    let mir = lower_module_to_mir(&Module { items }, Some(&roots))?;
+    Ok((mir, names))
+}
+
+mod verify;
