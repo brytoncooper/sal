@@ -1,439 +1,429 @@
-use super::arrays::agg_local;
+//! Per-function `SAL-MIR` -> Cranelift IR lowering shared by the JIT and the AOT object backend.
+//!
+//! Scalar locals live in SSA [`Variable`]s; aggregates (records, choices, arrays, views) live
+//! in 8-byte-aligned stack slots or behind incoming parameter pointers, using the exact
+//! `MirRecord` / `MirChoice` byte offsets. Aggregates are passed by address and returned
+//! through a trailing `sret` pointer (the call itself returns `i64 0`). Traps branch to one
+//! shared block per code: an AOT hardware trap, or (JIT) the runtime's sticky error flag plus
+//! an immediate zero return that every caller propagates.
+
 use super::builtins::BuiltinCache;
-use super::checked::{ClifTargetMode, TrapSink};
-use super::choice::{ChoiceLayout, copy_slot_bytes, offset_ptr};
-use super::control::BranchSink;
-use super::dec_scope::{DecFrameMode, dec_frame_mode, emit_dec_mark, emit_dec_release, type_may_contain_decimal};
-use super::numeric::lower_zero_scalar;
-use super::{ClifScalar, JitError, JitType, clif_type_of, jit_type_of, scalar_of_type_expr};
-use cranelift_codegen::ir::{Block, Function, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type, Value, types};
+use super::driver::{ClifTargetMode, abi_type, scalar_type};
+use super::JitError;
+use crate::mir::{MirDecFrame, MirExpr, MirFunction, MirModule, MirPlace, MirStmt, MirType};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{Block, Function, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, TrapCode, Type, Value, types};
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Module as ClifModule};
-use sal_core::ast::{ChoiceDecl, Expr, FnDecl, FnSig, ParamMode, RecordDecl, Stmt, TypeExpr};
+use sal_core::ast::ParamMode;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone)]
-pub struct RecordFieldLayout { pub offset: i32, pub kind: JitType }
-
-#[derive(Debug, Clone)]
-pub struct RecordLayout { pub field_offsets: BTreeMap<String, RecordFieldLayout>, pub size_bytes: u32 }
-
-#[derive(Debug, Clone)]
-pub enum SlotAddr { Stack(StackSlot), Ptr(Variable) }
-
-#[derive(Debug, Clone)]
-pub enum LocalSlot {
-    Scalar { var: Variable, ty: ClifScalar },
-    EditScalar { ptr_var: Variable, ty: ClifScalar },
-    Record { rec_name: String, addr: SlotAddr },
-    Choice { choice_name: String, addr: SlotAddr },
-    /// A fixed-size array; `ty` is always a [`JitType::Array`].
-    Array { ty: JitType, addr: SlotAddr },
-}
-
-pub struct LowerEnv<'a> {
-    pub units: &'a BTreeMap<String, TypeExpr>,
-    pub records: &'a BTreeMap<String, RecordLayout>,
-    pub record_decls: &'a BTreeMap<String, RecordDecl>,
-    pub choice_decls: &'a BTreeMap<String, ChoiceDecl>,
-    pub choices: &'a BTreeMap<String, ChoiceLayout>,
-    pub variants: &'a BTreeMap<String, (String, usize)>,
+/// Module-wide lowering inputs.
+pub(crate) struct LowerEnv<'a> {
+    pub mir: &'a MirModule,
     pub func_ids: &'a BTreeMap<String, FuncId>,
-    pub fn_sigs: &'a BTreeMap<String, &'a FnSig>,
     pub ptr_ty: Type,
     pub frontend_config: TargetFrontendConfig,
-    pub module_uses_decimal: bool,
     pub mode: ClifTargetMode,
-    /// The module mentions `Own<T>`: enables the ownership (clone / drop) discipline.
-    pub uses_own: bool,
 }
 
-pub struct FnLowerer<'a, 'b, 'c, M: ClifModule> {
-    pub fn_name: &'a str,
-    pub builder: &'b mut FunctionBuilder<'c>,
-    pub jit_module: &'b mut M,
+/// Where a memory-resident value lives.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Addr {
+    Slot(StackSlot),
+    Ptr(Value),
+}
+
+/// Storage of a local: an SSA variable (scalars) or memory (aggregates, `edit` scalars).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Local {
+    Var(Variable),
+    Mem(Addr),
+}
+
+/// Resolved assignable place.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PlaceRef {
+    Var(Variable),
+    Mem(Value),
+}
+
+pub(crate) struct FnLowerer<'a, 'b, 'c, M: ClifModule> {
     pub env: &'a LowerEnv<'a>,
-    pub builtins: &'b mut BuiltinCache,
-    pub locals: BTreeMap<String, LocalSlot>,
-    pub ret_ty: JitType,
-    pub sret_ptr: Option<Value>,
-    pub dec_mode: DecFrameMode,
-    pub dec_mark: Option<Value>,
-    pub edit_dec_params: Vec<(Variable, JitType)>,
-    pub contracts: &'a [sal_core::ast::ContractClause],
-    pub param_locals: BTreeMap<String, LocalSlot>,
-    pub old_slots: BTreeMap<usize, LocalSlot>,
-    pub in_old_capture: bool,
+    pub f: &'a MirFunction,
+    pub b: &'b mut FunctionBuilder<'c>,
+    pub module: &'b mut M,
+    pub cache: &'b mut BuiltinCache,
+    pub locals: BTreeMap<String, (Local, MirType)>,
     pub terminated: bool,
     /// Innermost-last `(break target, continue target)` blocks of the enclosing loops.
     pub loop_stack: Vec<(Block, Block)>,
-    /// Source types of the locals in scope (for `Own`, typed containers and views).
-    pub local_types: BTreeMap<String, TypeExpr>,
-    /// Innermost-last managed values owned by each open lexical scope.
-    pub(crate) own_scopes: Vec<Vec<super::own_scope::Owned>>,
-    /// `own_scopes` depth at the entry of each enclosing loop (for `break` / `continue`).
-    pub own_loop_depths: Vec<usize>,
+    sret: Option<Value>,
+    dec_mark: Option<Value>,
+    trap_blocks: BTreeMap<u8, Block>,
 }
 
-impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
+/// Cranelift trap code reported by an AOT hardware trap for a `TRAP_*` code.
+fn trap_code(code: u8) -> TrapCode {
+    match code {
+        crate::mir::TRAP_DIV_ZERO => TrapCode::INTEGER_DIVISION_BY_ZERO,
+        crate::mir::TRAP_CAST => TrapCode::BAD_CONVERSION_TO_INTEGER,
+        crate::mir::TRAP_BOUNDS => TrapCode::HEAP_OUT_OF_BOUNDS,
+        crate::mir::TRAP_CONTRACT => TrapCode::user(4).unwrap_or(TrapCode::INTEGER_OVERFLOW),
+        crate::mir::TRAP_ASSERT => TrapCode::user(6).unwrap_or(TrapCode::INTEGER_OVERFLOW),
+        _ => TrapCode::INTEGER_OVERFLOW,
+    }
+}
+
+/// Pseudo trap code of the JIT "callee already reported an error" exit.
+const BAIL: u8 = 0;
+
+// @sace-calls emit_return
+// @sace-calls bind_params
+// @sace-calls finish_traps
+/// Lower one `SAL-MIR` function into `func` (whose signature is already set).
+pub(crate) fn lower_function<M: ClifModule>(
+    func: &mut Function,
+    fn_ctx: &mut FunctionBuilderContext,
+    module: &mut M,
+    env: &LowerEnv<'_>,
+    cache: &mut BuiltinCache,
+    f: &MirFunction,
+) -> Result<(), JitError> {
+    let mut b = FunctionBuilder::new(func, fn_ctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let params = b.block_params(entry).to_vec();
+    let mut l = FnLowerer {
+        env, f, b: &mut b, module, cache,
+        locals: BTreeMap::new(), terminated: false, loop_stack: Vec::new(),
+        sret: if f.ret.is_aggregate() { params.get(f.params.len()).copied() } else { None },
+        dec_mark: None, trap_blocks: BTreeMap::new(),
+    };
+    l.bind_params(&params)?;
+    if f.dec_frame != MirDecFrame::Skip {
+        l.dec_mark = Some(l.rt("sal_rt_dec_mark", &[])?);
+    }
+    l.stmts(&f.body)?;
+    if !l.terminated {
+        l.emit_return(None)?;
+    }
+    l.finish_traps()?;
+    b.seal_all_blocks();
+    b.finalize(env.frontend_config);
+    Ok(())
+}
+
+impl<'a, M: ClifModule> FnLowerer<'a, '_, '_, M> {
     pub fn err<T>(&self, msg: impl Into<String>) -> Result<T, JitError> {
-        Err(JitError::Lower { function: self.fn_name.to_string(), message: msg.into() })
+        Err(JitError::Lower { function: self.f.name.clone(), message: msg.into() })
     }
 
-    pub fn ret_clif_ty(&self) -> Type {
-        match self.ret_ty {
-            JitType::Scalar(s) => clif_type_of(s),
-            JitType::Record(_) | JitType::Choice(_) | JitType::Array(..) => types::I64,
-        }
+    pub fn mir(&self) -> &'a MirModule {
+        self.env.mir
     }
 
-    pub fn bail_if_arith_error(&mut self) -> Result<(), JitError> {
-        let (fn_name, ret_clif_ty) = (self.fn_name, self.ret_clif_ty());
-        let mut trap = TrapSink { mode: self.env.mode, fn_name, ret_clif_ty, module: self.jit_module, builtins: self.builtins };
-        trap.emit_bail_if_arith_error(self.builder)
-            .map_err(|message| JitError::Lower { function: fn_name.to_string(), message })
-    }
-
-    pub fn record_addr_val(&mut self, addr: &SlotAddr) -> Value {
-        match addr {
-            SlotAddr::Stack(slot) => self.builder.ins().stack_addr(self.env.ptr_ty, *slot, 0),
-            SlotAddr::Ptr(var) => self.builder.use_var(*var),
-        }
-    }
-
-    pub fn alloc_record_slot(&mut self, size_bytes: u32) -> (StackSlot, Value) {
-        let data = StackSlotData::new(StackSlotKind::ExplicitSlot, size_bytes, 3);
-        let slot = self.builder.create_sized_stack_slot(data);
-        (slot, self.builder.ins().stack_addr(self.env.ptr_ty, slot, 0))
-    }
-
-    pub fn expr_aggregate_kind(&self, expr: &Expr) -> Option<JitType> {
-        if let Some(kind) = self.compound_aggregate_kind(expr) {
-            return Some(kind);
-        }
-        match expr {
-            Expr::Var(vname, _) => match self.locals.get(vname) {
-                Some(LocalSlot::Record { rec_name, .. }) => Some(JitType::Record(rec_name.clone())),
-                Some(LocalSlot::Choice { choice_name, .. }) => Some(JitType::Choice(choice_name.clone())),
-                Some(LocalSlot::Array { ty, .. }) => Some(ty.clone()),
-                Some(LocalSlot::Scalar { .. } | LocalSlot::EditScalar { .. }) => None,
-                None => self.env.variants.get(vname).map(|(c, _)| JitType::Choice(c.clone())),
-            },
-            Expr::Call { callee, .. } => {
-                if self.env.records.contains_key(callee) {
-                    return Some(JitType::Record(callee.clone()));
-                }
-                if let Some((cname, _)) = self.env.variants.get(callee) {
-                    return Some(JitType::Choice(cname.clone()));
-                }
-                self.env.fn_sigs.get(callee).and_then(|sig| {
-                    let ret = jit_type_of(&sig.ret, self.env.units, self.env.records, self.env.choices);
-                    (!matches!(ret, JitType::Scalar(_))).then_some(ret)
-                })
-            }
-            Expr::FieldAccess { base, field, .. } => match self.expr_aggregate_kind(base)? {
-                JitType::Record(rec_name) => {
-                    let f = self.env.records.get(&rec_name)?.field_offsets.get(field)?;
-                    (!matches!(f.kind, JitType::Scalar(_))).then(|| f.kind.clone())
-                }
-                _ => None,
-            },
-            Expr::UnitWrap { expr: inner, .. } => self.expr_aggregate_kind(inner),
-            Expr::Old { expr: inner, .. } => {
-                if let Some(slot) = self.old_slots.get(&super::contracts::old_expr_key(expr)) {
-                    match slot {
-                        LocalSlot::Record { rec_name, .. } => Some(JitType::Record(rec_name.clone())),
-                        LocalSlot::Choice { choice_name, .. } => Some(JitType::Choice(choice_name.clone())),
-                        LocalSlot::Array { ty, .. } => Some(ty.clone()),
-                        LocalSlot::Scalar { .. } | LocalSlot::EditScalar { .. } => None,
-                    }
-                } else {
-                    self.expr_aggregate_kind(inner)
-                }
-            }
-            _ => None,
-        }
-    }
-
-    // @sace-calls infer_type
-    // @sace-calls lower_let_value
-    // @sace-calls note_local_type
-    // @sace-calls own_agg_sink
-    // @sace-calls own_register_local
-    // @sace-calls own_scalar_sink
-    fn lower_let(&mut self, name: &str, declared_ty: Option<&TypeExpr>, value: &Expr) -> Result<(), JitError> {
-        let src_ty = declared_ty.cloned().or_else(|| self.infer_type(value));
-        self.lower_let_value(name, declared_ty, value, src_ty.as_ref())?;
-        self.note_local_type(name, src_ty.clone());
-        match src_ty {
-            Some(ty) => self.own_register_local(name, &ty),
-            None => Ok(()),
-        }
-    }
-
-    fn lower_let_value(&mut self, name: &str, declared_ty: Option<&TypeExpr>, value: &Expr, src_ty: Option<&TypeExpr>) -> Result<(), JitError> {
-        let declared = declared_ty
-            .map(|t| jit_type_of(t, self.env.units, self.env.records, self.env.choices))
-            .filter(|k| !matches!(k, JitType::Scalar(_)));
-        match declared.or_else(|| self.expr_aggregate_kind(value)) {
-            Some(kind) => {
-                let (slot, dst) = self.alloc_record_slot(self.agg_size(&kind));
-                self.lower_agg_into(value, &kind, dst)?;
-                if let Some(ty) = src_ty {
-                    self.own_agg_sink(value, ParamMode::Read, ty, dst)?;
-                }
-                self.locals.insert(name.to_string(), agg_local(kind, SlotAddr::Stack(slot)));
-                Ok(())
-            }
-            None => {
-                let hint = declared_ty.map(|t| scalar_of_type_expr(t, self.env.units));
-                let (val, scalar) = self.lower_scalar_expr_hint(value, hint)?;
-                let final_scalar = hint.unwrap_or(scalar);
-                let expected_ty = clif_type_of(final_scalar);
-                let actual_ty = self.builder.func.dfg.value_type(val);
-                if actual_ty != expected_ty {
-                    return self.err(format!("let `{name}` type mismatch: expected {expected_ty}, got {actual_ty}"));
-                }
-                let val = self.own_scalar_sink(value, ParamMode::Read, val)?;
-                let var = self.builder.declare_var(expected_ty);
-                self.builder.def_var(var, val);
-                self.locals.insert(name.to_string(), LocalSlot::Scalar { var, ty: final_scalar });
-                Ok(())
-            }
-        }
-    }
-
-    // @sace-calls expr_managed
-    // @sace-calls own_replace
-    // @sace-calls own_store_agg
-    fn lower_assign(&mut self, target: &Expr, value: &Expr) -> Result<(), JitError> {
-        let managed = self.expr_managed(target)?;
-        if let Some(ty) = &managed
-            && self.own_store_agg(target, value, ty)?
-        {
-            return Ok(());
-        }
-        let managed = managed.is_some();
-        let eval_rhs = |this: &mut Self, ty: ClifScalar, label: &str| -> Result<Value, JitError> {
-            let (rhs, _) = this.lower_scalar_expr_hint(value, Some(ty))?;
-            let actual = this.builder.func.dfg.value_type(rhs);
-            if actual != clif_type_of(ty) {
-                return this.err(format!("cannot assign {actual} to {label} ({ty:?})"));
-            }
-            Ok(rhs)
-        };
-        match target {
-            Expr::Var(vname, _) => match self.locals.get(vname).cloned() {
-                Some(LocalSlot::Scalar { var, ty }) => {
-                    let rhs = eval_rhs(self, ty, vname)?;
-                    let old = self.builder.use_var(var);
-                    let rhs = self.own_replace(managed, value, rhs, old)?;
-                    self.builder.def_var(var, rhs);
-                    Ok(())
-                }
-                Some(LocalSlot::EditScalar { ptr_var, ty }) => {
-                    let rhs = eval_rhs(self, ty, vname)?;
-                    let ptr = self.builder.use_var(ptr_var);
-                    let old = self.builder.ins().load(clif_type_of(ty), MemFlagsData::trusted(), ptr, 0);
-                    let rhs = self.own_replace(managed, value, rhs, old)?;
-                    self.builder.ins().store(MemFlagsData::trusted(), rhs, ptr, 0);
-                    Ok(())
-                }
-                Some(LocalSlot::Record { rec_name, addr }) => {
-                    let dst = self.record_addr_val(&addr);
-                    self.lower_agg_into_safe(value, &JitType::Record(rec_name), dst)
-                }
-                Some(LocalSlot::Choice { choice_name, addr }) => {
-                    let dst = self.record_addr_val(&addr);
-                    self.lower_agg_into_safe(value, &JitType::Choice(choice_name), dst)
-                }
-                Some(LocalSlot::Array { ty, addr }) => {
-                    let dst = self.record_addr_val(&addr);
-                    self.lower_agg_into_safe(value, &ty, dst)
-                }
-                None => self.err(format!("cannot assign to unknown `{vname}`")),
-            },
-            Expr::FieldAccess { base, field, .. } => match self.resolve_field_place(base, field, false)? {
-                Some((ptr, off, JitType::Scalar(scalar))) => {
-                    let rhs = eval_rhs(self, scalar, field)?;
-                    let old = self.builder.ins().load(clif_type_of(scalar), MemFlagsData::trusted(), ptr, off);
-                    let rhs = self.own_replace(managed, value, rhs, old)?;
-                    self.builder.ins().store(MemFlagsData::trusted(), rhs, ptr, off);
-                    Ok(())
-                }
-                Some((ptr, off, target_ty)) => {
-                    let dst = offset_ptr(self.builder, ptr, off);
-                    self.lower_agg_into_safe(value, &target_ty, dst)
-                }
-                None => self.err("unsupported field assignment target"),
-            },
-            _ => self.err("unsupported assignment target"),
-        }
-    }
-
-    // @sace-calls own_drop_from
-    // @sace-calls own_return_mode
-    fn lower_return(&mut self, value: Option<&Expr>) -> Result<(), JitError> {
-        let ret_val = if let Some(sret) = self.sret_ptr {
-            let Some(expr) = value else {
-                return self.err("aggregate function must return a value");
+    fn bind_params(&mut self, params: &[Value]) -> Result<(), JitError> {
+        let f = self.f;
+        for (p, &incoming) in f.params.iter().zip(params) {
+            let local = if p.ty.is_aggregate() && p.mode == ParamMode::Take {
+                let slot = self.new_slot(&p.ty);
+                let dst = self.addr(Addr::Slot(slot));
+                self.copy_bytes(incoming, dst, self.mir().size_of(&p.ty));
+                Local::Mem(Addr::Slot(slot))
+            } else if p.ty.is_aggregate() || p.mode == ParamMode::Edit {
+                Local::Mem(Addr::Ptr(incoming))
+            } else {
+                let var = self.b.declare_var(scalar_type(&p.ty));
+                self.b.def_var(var, incoming);
+                Local::Var(var)
             };
-            let target = self.ret_ty.clone();
-            self.lower_agg_into_safe(expr, &target, sret)?;
-            if let Some(ty) = self.infer_type(expr) {
-                let mode = self.own_return_mode(expr, true);
-                self.own_agg_sink(expr, mode, &ty, sret)?;
-            }
-            self.builder.ins().iconst(types::I64, 0)
-        } else {
-            let expected_scalar = match self.ret_ty {
-                JitType::Scalar(s) => s,
-                _ => ClifScalar::Handle,
-            };
-            let expected = clif_type_of(expected_scalar);
-            match value {
-                Some(e) => {
-                    let (val, _) = self.lower_scalar_expr_hint(e, Some(expected_scalar))?;
-                    let actual = self.builder.func.dfg.value_type(val);
-                    if actual != expected {
-                        return self.err(format!("return type mismatch: expected {expected}, got {actual}"));
-                    }
-                    let mode = self.own_return_mode(e, true);
-                    self.own_scalar_sink(e, mode, val)?
-                }
-                None => lower_zero_scalar(self.builder, expected_scalar),
-            }
-        };
-        self.emit_ensures(ret_val)?;
-        self.own_drop_from(0)?;
-        emit_dec_release(self, Some(ret_val))?;
-        self.builder.ins().return_(&[ret_val]);
-        self.terminated = true;
+            self.locals.insert(p.name.clone(), (local, p.ty.clone()));
+        }
+        if params.len() < f.params.len() {
+            return self.err("signature has fewer parameters than the function");
+        }
         Ok(())
     }
 
-    // @sace-calls own_borrow_scalar
-    // @sace-calls own_temp_agg
-    pub fn lower_stmts(&mut self, stmts: &[Stmt]) -> Result<(), JitError> {
+    // @sace-calls zero_bytes
+    /// A fresh 8-byte-aligned stack slot big enough for one value of `ty`. Aggregate slots are
+    /// zeroed, so padding (narrow fields, shorter variants) never carries stale stack bytes
+    /// into word-wise copies such as `Own` boxes.
+    pub fn new_slot(&mut self, ty: &MirType) -> StackSlot {
+        let aggregate = ty.is_aggregate();
+        let size = if aggregate { self.mir().size_of(ty) } else { 8 };
+        let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
+        if aggregate {
+            let dst = self.b.ins().stack_addr(self.env.ptr_ty, slot, 0);
+            self.zero_bytes(dst, size);
+        }
+        slot
+    }
+
+    pub fn addr(&mut self, a: Addr) -> Value {
+        match a {
+            Addr::Slot(slot) => self.b.ins().stack_addr(self.env.ptr_ty, slot, 0),
+            Addr::Ptr(v) => v,
+        }
+    }
+
+    /// Address of a fresh temporary slot for one `ty` value.
+    pub fn temp(&mut self, ty: &MirType) -> Value {
+        let slot = self.new_slot(ty);
+        self.addr(Addr::Slot(slot))
+    }
+
+    pub fn at(&mut self, base: Value, offset: u32) -> Value {
+        if offset == 0 { base } else { self.b.ins().iadd_imm_s(base, i64::from(offset)) }
+    }
+
+    pub fn load(&mut self, ty: &MirType, ptr: Value) -> Value {
+        self.b.ins().load(scalar_type(ty), MemFlagsData::trusted(), ptr, 0)
+    }
+
+    pub fn load_word(&mut self, ptr: Value, offset: i32) -> Value {
+        self.b.ins().load(types::I64, MemFlagsData::trusted(), ptr, offset)
+    }
+
+    pub fn store(&mut self, v: Value, ptr: Value, offset: i32) {
+        self.b.ins().store(MemFlagsData::trusted(), v, ptr, offset);
+    }
+
+    /// Function result ABI type (aggregates return `i64 0`).
+    fn ret_abi(&self) -> Type {
+        abi_type(&self.f.ret, types::I64)
+    }
+
+    /// Branch to the shared trap block of `code` when `cond` is non-zero.
+    pub fn trap_if(&mut self, cond: Value, code: u8) {
+        let next = self.b.create_block();
+        let trap = *self.trap_blocks.entry(code).or_insert_with(|| self.b.create_block());
+        self.b.ins().brif(cond, trap, &[], next, &[]);
+        self.b.switch_to_block(next);
+    }
+
+    /// Trap (AOT) or return (JIT, flag kept) if the runtime's sticky error flag is set.
+    pub fn check_rt_error(&mut self) -> Result<(), JitError> {
+        let flag = self.rt("sal_rt_has_arith_error", &[])?;
+        let code = if self.env.mode == ClifTargetMode::Jit { BAIL } else { crate::mir::TRAP_OVERFLOW };
+        self.trap_if(flag, code);
+        Ok(())
+    }
+
+    // @sace-calls ret_abi
+    /// Fill every trap block used by this function.
+    fn finish_traps(&mut self) -> Result<(), JitError> {
+        let blocks = std::mem::take(&mut self.trap_blocks);
+        for (code, block) in blocks {
+            self.b.switch_to_block(block);
+            match self.env.mode {
+                ClifTargetMode::Aot => {
+                    self.b.ins().trap(trap_code(code));
+                }
+                ClifTargetMode::Jit => {
+                    if code != BAIL {
+                        self.rt("sal_rt_set_arith_error", &[])?;
+                    }
+                    let zero = self.zero_of(self.ret_abi());
+                    self.b.ins().return_(&[zero]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn zero_of(&mut self, ty: Type) -> Value {
+        match ty {
+            types::F32 => self.b.ins().f32const(0.0),
+            types::F64 => self.b.ins().f64const(0.0),
+            other => self.b.ins().iconst(other, 0),
+        }
+    }
+
+    /// Call an all-`i64` `sal_rt_*` runtime function.
+    pub fn rt(&mut self, symbol: &str, args: &[Value]) -> Result<Value, JitError> {
+        let params = vec![types::I64; args.len()];
+        self.rt_typed(symbol, args, &params, types::I64)
+    }
+
+    // @sace-calls import
+    pub fn rt_typed(&mut self, symbol: &str, args: &[Value], params: &[Type], ret: Type) -> Result<Value, JitError> {
+        let id = self.cache.import(self.module, symbol, params, ret).map_err(|m| self.lower_err(m))?;
+        let fref = self.module.declare_func_in_func(id, self.b.func);
+        let call = self.b.ins().call(fref, args);
+        match self.b.inst_results(call).first() {
+            Some(v) => Ok(*v),
+            None => self.err(format!("runtime `{symbol}` returned no value")),
+        }
+    }
+
+    pub fn lower_err(&self, message: String) -> JitError {
+        JitError::Lower { function: self.f.name.clone(), message }
+    }
+
+    pub fn stmts(&mut self, stmts: &[MirStmt]) -> Result<(), JitError> {
         for stmt in stmts {
             if self.terminated {
                 break;
             }
-            match stmt {
-                Stmt::Let { name, ty, value, .. } => self.lower_let(name, ty.as_ref(), value)?,
-                Stmt::Assign { target, value, .. } => self.lower_assign(target, value)?,
-                Stmt::If { cond, then_body, else_body, .. } => {
-                    let _ = self.lower_if(cond, then_body, else_body, &mut BranchSink::Stmt)?;
-                }
-                Stmt::While { cond, body, .. } => self.lower_while(cond, body)?,
-                Stmt::ForRange { var, start, end, body, .. } => self.lower_for_range(var, start, end, body)?,
-                Stmt::Break(_) => self.lower_loop_exit(true)?,
-                Stmt::Continue(_) => self.lower_loop_exit(false)?,
-                Stmt::Match { scrutinee, arms, .. } => {
-                    let _ = self.lower_match(scrutinee, arms, &mut BranchSink::Stmt)?;
-                }
-                Stmt::Return { value, .. } => self.lower_return(value.as_ref())?,
-                Stmt::Expr { expr, .. } => match self.expr_aggregate_kind(expr) {
-                    Some(kind) => {
-                        let _ = self.own_temp_agg(expr, &kind)?;
-                    }
-                    None => {
-                        let (val, _) = self.lower_scalar_expr(expr)?;
-                        let _ = self.own_borrow_scalar(expr, val)?;
-                    }
-                },
-            }
-        }
-        self.fill_unreachable_tail();
-        Ok(())
-    }
-
-    // @sace-calls note_local_type
-    // @sace-calls own_drop_from
-    // @sace-calls own_register_local
-    // @sace-calls own_scope_push
-    pub fn lower_body(&mut self, f: &FnDecl, block_params: &[Value]) -> Result<(), JitError> {
-        self.own_scope_push();
-        for (idx, p) in f.sig.params.iter().enumerate() {
-            let jty = jit_type_of(&p.ty, self.env.units, self.env.records, self.env.choices);
-            let is_edit = p.mode == ParamMode::Edit;
-            let is_take = p.mode == ParamMode::Take;
-            let slot = match jty {
-                kind if is_take && !matches!(kind, JitType::Scalar(_)) => {
-                    let size = self.agg_size(&kind);
-                    let (stack_slot, dst) = self.alloc_record_slot(size);
-                    copy_slot_bytes(self.builder, block_params[idx], dst, size);
-                    agg_local(kind, SlotAddr::Stack(stack_slot))
-                }
-                other => {
-                    let var_ty = match &other {
-                        JitType::Scalar(s) if !is_edit => clif_type_of(*s),
-                        _ => self.env.ptr_ty,
-                    };
-                    let var = self.builder.declare_var(var_ty);
-                    self.builder.def_var(var, block_params[idx]);
-                    if is_edit && type_may_contain_decimal(&p.ty, self.env) {
-                        self.edit_dec_params.push((var, other.clone()));
-                    }
-                    match other {
-                        JitType::Scalar(ty) if is_edit => LocalSlot::EditScalar { ptr_var: var, ty },
-                        JitType::Scalar(ty) => LocalSlot::Scalar { var, ty },
-                        agg => agg_local(agg, SlotAddr::Ptr(var)),
-                    }
-                }
-            };
-            self.locals.insert(p.name.clone(), slot);
-            self.note_local_type(&p.name, Some(p.ty.clone()));
-            if is_take {
-                self.own_register_local(&p.name, &p.ty)?;
-            }
-        }
-        self.param_locals = self.locals.clone();
-        self.emit_requires()?;
-        self.capture_old_snapshots()?;
-        self.lower_stmts(&f.body)?;
-        if !self.terminated {
-            let zero = match self.ret_ty {
-                JitType::Scalar(s) => lower_zero_scalar(self.builder, s),
-                _ => self.builder.ins().iconst(types::I64, 0),
-            };
-            self.emit_ensures(zero)?;
-            self.own_drop_from(0)?;
-            emit_dec_release(self, None)?;
-            self.builder.ins().return_(&[zero]);
+            self.stmt(stmt)?;
         }
         Ok(())
     }
-}
 
-pub fn lower_function<M: ClifModule>(
-    func: &mut Function,
-    fn_ctx: &mut FunctionBuilderContext,
-    jit_module: &mut M,
-    env: &LowerEnv<'_>,
-    builtins: &mut BuiltinCache,
-    f: &FnDecl,
-    ret_ty: JitType,
-) -> Result<(), JitError> {
-    let mut builder = FunctionBuilder::new(func, fn_ctx);
-    let entry = builder.create_block();
-    builder.append_block_params_for_function_params(entry);
-    builder.switch_to_block(entry);
-    builder.seal_block(entry);
-    let block_params: Vec<Value> = builder.block_params(entry).to_vec();
-    let returns_agg = matches!(ret_ty, JitType::Record(_) | JitType::Choice(_) | JitType::Array(..));
-    let dec_mode = dec_frame_mode(f, &ret_ty, env);
-    let dec_mark = emit_dec_mark(&f.sig.name, dec_mode, &mut builder, jit_module, builtins)?;
-    let mut lowerer = FnLowerer {
-        fn_name: &f.sig.name, builder: &mut builder, jit_module, env, builtins,
-        locals: BTreeMap::new(), ret_ty, dec_mode, dec_mark, edit_dec_params: Vec::new(),
-        contracts: &f.contracts, param_locals: BTreeMap::new(), old_slots: BTreeMap::new(),
-        in_old_capture: false, terminated: false, loop_stack: Vec::new(),
-        local_types: BTreeMap::new(), own_scopes: Vec::new(), own_loop_depths: Vec::new(),
-        sret_ptr: returns_agg.then(|| block_params[f.sig.params.len()]),
-    };
-    lowerer.lower_body(f, &block_params)?;
-    builder.finalize(env.frontend_config);
-    Ok(())
+    // @sace-calls emit_if
+    // @sace-calls emit_while
+    // @sace-calls emit_for_range
+    // @sace-calls emit_loop_exit
+    // @sace-calls emit_match
+    // @sace-calls lower_array_set
+    // @sace-calls emit_drop
+    // @sace-calls assign
+    fn stmt(&mut self, stmt: &MirStmt) -> Result<(), JitError> {
+        match stmt {
+            MirStmt::Let { name, ty, value } => {
+                let local = if ty.is_aggregate() {
+                    let slot = self.new_slot(ty);
+                    let dst = self.addr(Addr::Slot(slot));
+                    self.write_agg(value, dst)?;
+                    Local::Mem(Addr::Slot(slot))
+                } else {
+                    let v = self.scalar(value)?;
+                    let var = self.b.declare_var(scalar_type(ty));
+                    self.b.def_var(var, v);
+                    Local::Var(var)
+                };
+                self.locals.insert(name.clone(), (local, ty.clone()));
+            }
+            MirStmt::Assign { place, value } => self.assign(place, value)?,
+            MirStmt::If { cond, then_body, else_body } => self.emit_if(cond, then_body, else_body)?,
+            MirStmt::While { cond, body } => self.emit_while(cond, body)?,
+            MirStmt::ForRange { var, ty, start, end, body } => self.emit_for_range(var, ty, start, end, body)?,
+            MirStmt::Break => self.emit_loop_exit(true)?,
+            MirStmt::Continue => self.emit_loop_exit(false)?,
+            MirStmt::ArraySet { place, index, value } => self.lower_array_set(place, index, value)?,
+            MirStmt::Match { scrutinee, arms } => self.emit_match(scrutinee, arms)?,
+            MirStmt::TrapIf { cond, code } => {
+                let c = self.scalar(cond)?;
+                self.trap_if(c, *code);
+            }
+            MirStmt::Return(value) => self.emit_return(value.as_ref())?,
+            MirStmt::Expr(e) if e.ty.is_aggregate() => {
+                let tmp = self.temp(&e.ty);
+                self.write_agg(e, tmp)?;
+            }
+            MirStmt::Expr(e) => {
+                self.scalar(e)?;
+            }
+            MirStmt::Drop(place) => self.emit_drop(place)?,
+        }
+        Ok(())
+    }
+
+    /// Resolve `place` to its variable or address.
+    pub fn place_ref(&mut self, place: &MirPlace) -> Result<(PlaceRef, MirType), JitError> {
+        let Some((local, mut ty)) = self.locals.get(&place.local).cloned() else {
+            return self.err(format!("unknown place root `{}`", place.local));
+        };
+        let mut addr = match local {
+            Local::Var(var) if place.fields.is_empty() => return Ok((PlaceRef::Var(var), ty)),
+            Local::Var(_) => return self.err(format!("field path on scalar local `{}`", place.local)),
+            Local::Mem(a) => self.addr(a),
+        };
+        for field in &place.fields {
+            let Some(f) = self.mir().record_field(&ty, field) else {
+                return self.err(format!("unknown field `.{field}`"));
+            };
+            let (offset, fty) = (f.offset, f.ty.clone());
+            addr = self.at(addr, offset);
+            ty = fty;
+        }
+        Ok((PlaceRef::Mem(addr), ty))
+    }
+
+    /// Address of a memory-resident place (scalar SSA locals have none).
+    pub fn place_addr(&mut self, place: &MirPlace) -> Result<(Value, MirType), JitError> {
+        match self.place_ref(place)? {
+            (PlaceRef::Mem(addr), ty) => Ok((addr, ty)),
+            (PlaceRef::Var(_), _) => self.err(format!("place `{}` has no address", place.local)),
+        }
+    }
+
+    pub fn write_place(&mut self, pref: PlaceRef, v: Value) {
+        match pref {
+            PlaceRef::Var(var) => self.b.def_var(var, v),
+            PlaceRef::Mem(addr) => self.store(v, addr, 0),
+        }
+    }
+
+    // @sace-calls write_place
+    fn assign(&mut self, place: &MirPlace, value: &MirExpr) -> Result<(), JitError> {
+        let (pref, ty) = self.place_ref(place)?;
+        match pref {
+            PlaceRef::Mem(addr) if ty.is_aggregate() => {
+                let tmp = self.temp(&ty);
+                self.write_agg(value, tmp)?;
+                self.copy_bytes(tmp, addr, self.mir().size_of(&ty));
+            }
+            _ => {
+                let v = self.scalar(value)?;
+                self.write_place(pref, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// Store `value` (of type `ty`) at `addr`.
+    pub fn store_value(&mut self, ty: &MirType, value: &MirExpr, addr: Value) -> Result<(), JitError> {
+        if ty.is_aggregate() {
+            return self.write_agg(value, addr);
+        }
+        let v = self.scalar(value)?;
+        self.store(v, addr, 0);
+        Ok(())
+    }
+
+    // @sace-calls keep_frame_decimals
+    pub fn emit_return(&mut self, value: Option<&MirExpr>) -> Result<(), JitError> {
+        let f = self.f;
+        let ret_val = if f.ret.is_aggregate() {
+            if let (Some(v), Some(sret)) = (value, self.sret) {
+                self.write_agg(v, sret)?;
+            }
+            self.b.ins().iconst(types::I64, 0)
+        } else {
+            match value {
+                Some(v) => self.scalar(v)?,
+                None => self.zero_of(scalar_type(&f.ret)),
+            }
+        };
+        if let Some(mark) = self.dec_mark {
+            for name in &f.keep_decimals {
+                if let Some((Local::Mem(a), ty)) = self.locals.get(name).cloned() {
+                    let addr = self.addr(a);
+                    self.keep_frame_decimals(addr, &ty)?;
+                }
+            }
+            if let (Some(_), Some(sret)) = (value, self.sret) {
+                self.keep_frame_decimals(sret, &f.ret)?;
+            }
+            let keep = if f.dec_frame == MirDecFrame::KeepReturn && value.is_some() {
+                ret_val
+            } else {
+                self.b.ins().iconst(types::I64, -1)
+            };
+            self.rt("sal_rt_dec_release_from", &[mark, keep])?;
+        }
+        self.b.ins().return_(&[ret_val]);
+        self.terminated = true;
+        Ok(())
+    }
+
+    /// `true` iff integer `v` is non-zero, as an `i8` flag.
+    pub fn is_nonzero(&mut self, v: Value) -> Value {
+        self.b.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
+    }
 }

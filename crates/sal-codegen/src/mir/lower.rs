@@ -268,6 +268,8 @@ pub(super) struct FnLower<'m, 'a> {
     pub(super) temps: BTreeSet<String>,
     /// Local overwritten by the current assignment, so its one read in the value is a move.
     pub(super) move_candidate: Option<String>,
+    /// Owning `take` parameters `ensures` reads: source name -> entry snapshot `(local, type)`.
+    pub(super) ens_params: BTreeMap<String, (String, MirType)>,
 }
 
 pub(super) fn not(cond: MirExpr) -> MirExpr {
@@ -291,6 +293,7 @@ impl<'m, 'a> FnLower<'m, 'a> {
             loop_depths: Vec::new(),
             temps: BTreeSet::new(),
             move_candidate: None,
+            ens_params: BTreeMap::new(),
         }
     }
 
@@ -335,6 +338,7 @@ impl<'m, 'a> FnLower<'m, 'a> {
     // @sace-calls lower_stmts_into
     // @sace-calls own_local
     // @sace-calls owned_value
+    // @sace-calls snapshot_ensures_params
     fn lower_fn(&mut self) -> Result<MirFunction, MirError> {
         let mut params = self.m.mir_params(&self.decl.sig);
         for p in &mut params {
@@ -353,6 +357,7 @@ impl<'m, 'a> FnLower<'m, 'a> {
                 body.push(MirStmt::TrapIf { cond: not(cond), code: TRAP_CONTRACT });
             }
         }
+        self.snapshot_ensures_params(&mut body);
         self.in_old_capture = true;
         // Literal-only `old(1)` snapshots nothing: it is lowered in place with its use-site hint.
         for (key, inner) in collect_old_exprs(&decl.contracts).into_iter().filter(|(_, e)| !e.is_untyped_numeric()) {

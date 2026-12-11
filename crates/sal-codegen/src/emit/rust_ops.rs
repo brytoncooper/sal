@@ -1,11 +1,14 @@
-use super::rust_expr::{RsFnState, TARGET, emit_rs_expr, emit_rs_place, rs_type};
+//! Rust 2024 spelling of `SAL-MIR` names and literals, and exact checked casts: widening
+//! conversions are plain `as` / `From`, narrowing and float-to-int conversions trap.
+
 use super::rust_runtime::{RsUses, rs_int_info};
-use super::super::{
-    CastKind, EmitContext, EmitError, check_call_aliasing, classify_cast, parse_decimal_lit,
-    resolve_ctor_field, try_parse_decimal_expr, unsupported,
-};
-use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr};
+use super::super::common::parse_decimal_lit;
+use super::super::mir_common::mir_ident_mangle;
+use super::super::{EmitError, unsupported};
+use crate::mir::MirType;
 use sal_core::numeric::IntWidth;
+
+pub const TARGET: &str = "rust";
 
 /// Rust spelling of a SAL identifier: keywords get a `sal_` prefix, and the `__sal_` prefix of
 /// emitter temporaries is reserved (`__sal_x` becomes `__sal_u__sal_x`, which no temporary uses).
@@ -27,273 +30,125 @@ pub fn rs_ident(name: &str) -> String {
     }
 }
 
-pub fn rs_int_lit_typed(n: i128, width: Option<IntWidth>) -> Result<String, EmitError> {
-    if let Some(w) = width {
-        if !w.in_range(n) {
-            return Err(unsupported(TARGET, format!("integer literal `{n}` out of `{w:?}` range")));
-        }
-        let (rt, _) = rs_int_info(w);
-        return Ok(match (w, n) {
-            (IntWidth::Int8, -128) => "i8::MIN".to_string(),
-            (IntWidth::Int16, -32_768) => "i16::MIN".to_string(),
-            (IntWidth::Int32, -2_147_483_648) => "i32::MIN".to_string(),
-            (IntWidth::Int64, -9_223_372_036_854_775_808) => "i64::MIN".to_string(),
-            (_, v) if v < 0 => format!("({v}_{rt})"),
-            (_, v) => format!("{v}_{rt}"),
-        });
+/// Integer literal of width `w` (`MIN` values are spelled as constants, negatives in parens).
+// @sace-calls rs_int_info
+pub fn rs_int_lit(n: i128, w: IntWidth) -> Result<String, EmitError> {
+    if !w.in_range(n) {
+        return Err(unsupported(TARGET, format!("integer literal `{n}` out of `{w:?}` range")));
     }
-    if n == i128::from(i64::MIN) {
-        Ok("i64::MIN".to_string())
-    } else if !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&n) {
-        Err(unsupported(TARGET, format!("integer literal `{n}` out of 64-bit range")))
-    } else {
-        Ok(n.to_string())
+    let (rt, _) = rs_int_info(w);
+    Ok(match (w, n) {
+        (IntWidth::Int8, -128) => "i8::MIN".to_string(),
+        (IntWidth::Int16, -32_768) => "i16::MIN".to_string(),
+        (IntWidth::Int32, -2_147_483_648) => "i32::MIN".to_string(),
+        (IntWidth::Int64, -9_223_372_036_854_775_808) => "i64::MIN".to_string(),
+        (_, v) if v < 0 => format!("({v}_{rt})"),
+        (_, v) => format!("{v}_{rt}"),
+    })
+}
+
+/// Rust identifier of a `SAL-MIR` local: a source name keeps its [`rs_ident`] spelling, a
+/// shadowing copy `x.1` becomes `__sal_vx_1` and a lowering temporary `$t.2` becomes
+/// `__sal_dt_2` (`rs_ident` reserves `__sal_`, so neither ever meets a user name).
+// @sace-calls rs_ident
+pub fn rs_local(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix('$') {
+        return format!("__sal_d{}", rest.replace('.', "_"));
+    }
+    match name.split_once('.') {
+        Some((base, n)) => format!("__sal_v{base}_{n}"),
+        None => rs_ident(name),
     }
 }
 
-pub fn rs_decimal_lit(raw: &str, neg: bool, uses: &mut RsUses) -> Result<String, EmitError> {
-    let dec = parse_decimal_lit(raw, neg, TARGET)?;
+/// Rust name of a record, choice, or function (`a::b::f` is mangled like the native linkers).
+// @sace-calls mir_ident_mangle
+// @sace-calls rs_ident
+pub fn rs_item_name(name: &str) -> String {
+    rs_ident(&mir_ident_mangle(name))
+}
+
+/// Float literal of `ty` (`f32` values are exact in the `f64` that `SAL-MIR` stores).
+#[allow(clippy::cast_possible_truncation)]
+pub fn rs_float_lit(v: f64, f32_ty: bool) -> String {
+    let t = if f32_ty { "f32" } else { "f64" };
+    if v.is_nan() {
+        return format!("{t}::NAN");
+    }
+    if v.is_infinite() {
+        return format!("{t}::{}", if v > 0.0 { "INFINITY" } else { "NEG_INFINITY" });
+    }
+    let text = if f32_ty { format!("{:?}", v as f32) } else { format!("{v:?}") };
+    if text.starts_with('-') { format!("({text}_{t})") } else { format!("{text}_{t}") }
+}
+
+/// Exact `Decimal128` literal (`-1.25` included) as a `SalDecimal` value.
+// @sace-calls parse_decimal_lit
+pub fn rs_decimal_lit(text: &str, uses: &mut RsUses) -> Result<String, EmitError> {
+    let dec = parse_decimal_lit(text, false, TARGET)?;
     uses.uses_decimal = true;
     Ok(format!("SalDecimal {{ mantissa: {}_i128, scale: {}_u8 }}", dec.mantissa(), dec.scale()))
 }
 
-fn emit_rs_dec_builtin(
-    callee: &str,
-    args: &[CallArg],
-    ctx: &EmitContext,
-    st: &RsFnState<'_>,
-    uses: &mut RsUses,
-) -> Option<Result<String, EmitError>> {
-    let dec_ty = TypeExpr::named("Decimal");
-    let int_ty = TypeExpr::named("Int");
-    let res = match (callee, args.len()) {
-        ("decimalFromInt", 1) => {
-            uses.uses_decimal = true;
-            emit_rs_expr(&args[0].expr, Some(&int_ty), ctx, st, uses)
-                .map(|a| format!("SalDecimal::from_int({a})"))
-        }
-        ("decimalFromScaled", 2) => {
-            uses.uses_decimal = true;
-            emit_rs_expr(&args[0].expr, Some(&int_ty), ctx, st, uses).and_then(|m| {
-                emit_rs_expr(&args[1].expr, Some(&int_ty), ctx, st, uses)
-                    .map(|s| format!("SalDecimal::from_scaled({m}, {s})"))
-            })
-        }
-        ("decimalAdd" | "decimalSub" | "decimalMul" | "decimalEquals" | "decimalLessThan", 2) => {
-            uses.uses_decimal = true;
-            emit_rs_expr(&args[0].expr, Some(&dec_ty), ctx, st, uses).and_then(|a| {
-                emit_rs_expr(&args[1].expr, Some(&dec_ty), ctx, st, uses).map(|b| match callee {
-                    "decimalAdd" => format!("({a}).add({b})"),
-                    "decimalSub" => format!("({a}).sub({b})"),
-                    "decimalMul" => format!("({a}).mul({b})"),
-                    "decimalEquals" => format!("({a} == {b})"),
-                    _ => format!("({a} < {b})"),
-                })
-            })
-        }
-        ("decimalMantissa" | "decimalScale", 1) => {
-            uses.uses_decimal = true;
-            emit_rs_expr(&args[0].expr, Some(&dec_ty), ctx, st, uses).map(|d| {
-                if callee == "decimalMantissa" {
-                    format!("({d}).mantissa_i64()")
-                } else {
-                    format!("({d}).scale_i64()")
-                }
-            })
-        }
-        _ => return None,
-    };
-    Some(res)
+/// `true` when every `s` value fits `d` (a plain `as` conversion is then exact).
+fn int_widens(s: IntWidth, d: IntWidth) -> bool {
+    match (s.is_signed(), d.is_signed()) {
+        (true, true) | (false, false) => d.bit_width() >= s.bit_width(),
+        (false, true) => d.bit_width() > s.bit_width(),
+        (true, false) => false,
+    }
 }
 
-fn emit_rs_ctor_fields(
-    args: &[CallArg],
-    fields: &[Field],
-    ctx: &EmitContext,
-    st: &RsFnState<'_>,
-    uses: &mut RsUses,
-) -> Result<String, EmitError> {
-    let mut rendered = Vec::with_capacity(args.len());
-    for (idx, a) in args.iter().enumerate() {
-        let field = resolve_ctor_field(a, idx, fields);
-        let v = emit_rs_expr(&a.expr, field.map(|f| &f.ty), ctx, st, uses)?;
-        rendered.push(match field {
-            Some(f) => format!("{}: {v}", rs_ident(&f.name)),
-            None => v,
-        });
-    }
-    Ok(rendered.join(", "))
-}
-
-pub fn emit_rs_call(
-    callee: &str,
-    args: &[CallArg],
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    st: &RsFnState<'_>,
-    uses: &mut RsUses,
-) -> Result<String, EmitError> {
-    check_call_aliasing(args, TARGET)?;
-    if callee == "arrayLength" && args.len() == 1 {
-        let arr_ty = ctx
-            .infer_expr_type(&args[0].expr, &st.locals)
-            .ok_or_else(|| unsupported(TARGET, "arrayLength on unknown type"))?;
-        if matches!(ctx.resolve_base(&arr_ty), TypeExpr::Array { .. }) {
-            return Ok(format!("({}.len() as i64)", emit_rs_place(&args[0].expr, ctx, st, uses)?));
-        }
-        return Err(unsupported(TARGET, "arrayLength on non-Array"));
-    }
-    // @sace-calls emit_rs_p111_call
-    if let Some(res) = super::rust_p111::emit_rs_p111_call(callee, args, expected, ctx, st, uses) {
-        return res;
-    }
-    if let Some(res) = emit_rs_dec_builtin(callee, args, ctx, st, uses) {
-        return res;
-    }
-    if let Some(rec) = ctx.records.get(callee) {
-        let body = emit_rs_ctor_fields(args, &rec.fields, ctx, st, uses)?;
-        return Ok(format!("{} {{ {body} }}", rs_ident(callee)));
-    }
-    if let Some(choice) = ctx.variants.get(callee)
-        && let Some(ch) = ctx.choices.get(choice)
-        && let Some(variant) = ch.variants.iter().find(|v| v.name == callee)
-    {
-        let rc = rs_ident(choice);
-        let rv = rs_ident(callee);
-        if variant.fields.is_empty() {
-            return Ok(format!("{rc}::{rv}"));
-        }
-        let body = emit_rs_ctor_fields(args, &variant.fields, ctx, st, uses)?;
-        return Ok(format!("{rc}::{rv} {{ {body} }}"));
-    }
-    let Some(sig) = ctx.functions.get(callee) else {
-        return Err(unsupported(TARGET, format!("call to `{callee}`")));
-    };
-    let mut rendered = Vec::with_capacity(args.len());
-    for (idx, a) in args.iter().enumerate() {
-        let param = sig.params.get(idx);
-        let needs_read_ref =
-            param.is_some_and(|p| p.mode == ParamMode::Read && ctx.is_record_type(&p.ty));
-        let already_ref = matches!(
-            &a.expr,
-            Expr::Var(n, _) if st.scalar_muts.contains(n.as_str()) || st.ref_records.contains(n.as_str())
-        );
-        if (a.mode == ParamMode::Edit || needs_read_ref)
-            && already_ref
-            && let Expr::Var(n, _) = &a.expr
-        {
-            rendered.push(rs_ident(n));
-            continue;
-        }
-        if a.mode == ParamMode::Edit {
-            let place = emit_rs_place(&a.expr, ctx, st, uses)?;
-            rendered.push(format!("&mut {place}"));
-        } else if needs_read_ref {
-            let arg_s = if matches!(a.expr, Expr::Var(_, _) | Expr::FieldAccess { .. }) {
-                emit_rs_place(&a.expr, ctx, st, uses)?
-            } else {
-                emit_rs_expr(&a.expr, param.map(|p| &p.ty), ctx, st, uses)?
-            };
-            rendered.push(format!("&({arg_s})"));
-        } else {
-            rendered.push(emit_rs_expr(&a.expr, param.map(|p| &p.ty), ctx, st, uses)?);
-        }
-    }
-    Ok(format!("{}({})", rs_ident(callee), rendered.join(", ")))
-}
-
-pub fn emit_rs_cast(
-    expr: &Expr,
-    ty: &TypeExpr,
-    ctx: &EmitContext,
-    st: &RsFnState<'_>,
-    uses: &mut RsUses,
-) -> Result<String, EmitError> {
-    if ctx.is_decimal(ty)
-        && let Some(dec) = try_parse_decimal_expr(expr, TARGET)?
-    {
-        uses.uses_decimal = true;
-        return Ok(format!(
-            "SalDecimal {{ mantissa: {}_i128, scale: {}_u8 }}",
-            dec.mantissa(),
-            dec.scale()
-        ));
-    }
-    let dst_rs = rs_type(ty, ctx, uses)?;
-    match classify_cast(expr, ty, ctx, &st.locals) {
-        CastKind::Identity => {
-            let inner = emit_rs_expr(expr, None, ctx, st, uses)?;
-            if matches!(expr, Expr::IntLit(_, _) | Expr::Unary { .. }) {
-                return Ok(format!("(({inner}) as {dst_rs})"));
-            }
-            return Ok(inner);
-        }
-        CastKind::IntWiden { .. } | CastKind::FloatWiden => {
-            return Ok(format!("(({}) as {dst_rs})", emit_rs_expr(expr, None, ctx, st, uses)?));
-        }
-        CastKind::Unsupported => {}
-    }
-    let src_ty = ctx
-        .infer_expr_type(expr, &st.locals)
-        .ok_or_else(|| unsupported(TARGET, format!("cast to `{ty}`")))?;
-    let (TypeExpr::Named(sn), TypeExpr::Named(dn)) =
-        (ctx.resolve_base(&src_ty), ctx.resolve_base(ty))
-    else {
-        return Err(unsupported(TARGET, format!("cast to `{ty}`")));
-    };
-    let inner = emit_rs_expr(expr, Some(&src_ty), ctx, st, uses)?;
-    match (IntWidth::from_type_name(sn), IntWidth::from_type_name(dn), sn.as_str(), dn.as_str()) {
-        (Some(_), Some(dw), _, _) => {
+// @sace-calls rs_int_info
+/// `Decimal` -> integer: truncate toward zero, trapping outside the destination range.
+fn rs_dec_to_int(inner: &str, dw: IntWidth, uses: &mut RsUses) -> String {
+    let (dt, signed) = rs_int_info(dw);
+    match (dw, signed) {
+        (IntWidth::Int64, _) => format!("({inner}).to_i64()"),
+        (IntWidth::UInt64, _) => format!("({inner}).to_u64()"),
+        (_, true) => {
             uses.uses_narrow = true;
-            let (dt, _) = rs_int_info(dw);
-            Ok(format!("sal_narrow::<_, {dt}>({inner})"))
+            format!("sal_narrow::<i64, {dt}>(({inner}).to_i64())")
         }
-        (None, Some(dw), "Float32" | "Float64" | "Float", _) => {
-            let is_f32 = sn == "Float32";
-            uses.float_to_int.insert((is_f32, dw));
-            let ft = if is_f32 { "f32" } else { "f64" };
-            let (dt, _) = rs_int_info(dw);
-            Ok(format!("sal_{ft}_to_{dt}({inner})"))
+        (_, false) => {
+            uses.uses_narrow = true;
+            format!("sal_narrow::<u64, {dt}>(({inner}).to_u64())")
         }
-        (Some(_), None, _, "Float32" | "Float64" | "Float")
-        | (None, None, "Float64" | "Float", "Float32") => Ok(format!("(({inner}) as {dst_rs})")),
-        (Some(sw), None, _, "Decimal") => {
-            uses.uses_decimal = true;
-            if sw.is_signed() {
-                Ok(format!("SalDecimal::from_int(({inner}) as i64)"))
-            } else {
-                Ok(format!("SalDecimal::from_u64(({inner}) as u64)"))
-            }
-        }
-        (None, None, "Float32" | "Float64" | "Float", "Decimal") => {
-            uses.uses_decimal = true;
-            Ok(format!("SalDecimal::from_f64(({inner}) as f64)"))
-        }
-        (None, Some(dw), "Decimal", _) => {
-            uses.uses_decimal = true;
-            let (dt, signed) = rs_int_info(dw);
-            if dw == IntWidth::Int64 {
-                Ok(format!("({inner}).to_i64()"))
-            } else if dw == IntWidth::UInt64 {
-                Ok(format!("({inner}).to_u64()"))
-            } else if signed {
-                uses.uses_narrow = true;
-                Ok(format!("sal_narrow::<i64, {dt}>(({inner}).to_i64())"))
-            } else {
-                uses.uses_narrow = true;
-                Ok(format!("sal_narrow::<u64, {dt}>(({inner}).to_u64())"))
-            }
-        }
-        (None, None, "Decimal", "Float32" | "Float64" | "Float") => {
-            uses.uses_decimal = true;
-            if dn == "Float32" {
-                Ok(format!("(({inner}).to_f64() as f32)"))
-            } else {
-                Ok(format!("({inner}).to_f64()"))
-            }
-        }
-        _ => Err(unsupported(TARGET, format!("cast to `{ty}`"))),
     }
+}
+
+/// Checked conversion of the rendered `inner` from `src` to `dst` (`SAL-MIR` `Cast`).
+// @sace-calls int_widens
+// @sace-calls rs_int_info
+// @sace-calls rs_dec_to_int
+pub fn rs_cast(src: &MirType, dst: &MirType, inner: &str, uses: &mut RsUses) -> Result<String, EmitError> {
+    let float = |t: &MirType| if *t == MirType::Float32 { "f32" } else { "f64" };
+    let dec = matches!((src, dst), (MirType::Decimal, _) | (_, MirType::Decimal));
+    uses.uses_decimal |= dec && src != dst;
+    Ok(match (src, dst) {
+        _ if src == dst => inner.to_string(),
+        (MirType::Int(s), MirType::Int(d)) if int_widens(*s, *d) => format!("(({inner}) as {})", rs_int_info(*d).0),
+        (MirType::Int(_), MirType::Int(d)) => {
+            uses.uses_narrow = true;
+            format!("sal_narrow::<_, {}>({inner})", rs_int_info(*d).0)
+        }
+        (MirType::Int(_), MirType::Float32 | MirType::Float64) | (MirType::Float32 | MirType::Float64, MirType::Float32 | MirType::Float64) => {
+            format!("(({inner}) as {})", float(dst))
+        }
+        (MirType::Float32 | MirType::Float64, MirType::Int(d)) => {
+            uses.float_to_int.insert((*src == MirType::Float32, *d));
+            format!("sal_{}_to_{}({inner})", float(src), rs_int_info(*d).0)
+        }
+        (MirType::Bool, MirType::Int(d)) => format!("{}::from({inner})", rs_int_info(*d).0),
+        (MirType::Int(_), MirType::Bool) => format!("(({inner}) != 0)"),
+        (MirType::Int(w), MirType::Decimal) if w.is_signed() => format!("SalDecimal::from_int(({inner}) as i64)"),
+        (MirType::Int(_), MirType::Decimal) => format!("SalDecimal::from_u64(({inner}) as u64)"),
+        (MirType::Float32 | MirType::Float64, MirType::Decimal) => format!("SalDecimal::from_f64(({inner}) as f64)"),
+        (MirType::Decimal, MirType::Int(d)) => rs_dec_to_int(inner, *d, uses),
+        (MirType::Decimal, MirType::Float64) => format!("({inner}).to_f64()"),
+        (MirType::Decimal, MirType::Float32) => format!("(({inner}).to_f64() as f32)"),
+        _ => return Err(unsupported(TARGET, format!("cast from `{src:?}` to `{dst:?}`"))),
+    })
 }
 
 #[cfg(test)]

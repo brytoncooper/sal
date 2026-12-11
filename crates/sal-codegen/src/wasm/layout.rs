@@ -1,196 +1,142 @@
-//! Recursive value-type memory layout computation for nested `Record` and `Choice`
-//! declarations in WebAssembly 1.0, with cycle detection and stack-capacity bounds.
+//! WebAssembly 1.0 view of `SAL-MIR` types: scalar storage classes, linear-memory aggregates
+//! (records, choices, `Array<T, N>` and scalar `Slice<T>` views, all laid out by `SAL-MIR` in
+//! 8-byte slots), signature classification, and the fail-closed rejection of every type that
+//! needs the SAL heap runtime (`Own` boxes, typed containers, `StrSlice`, `List`-backed slices,
+//! `String`, `Bytes`), which WebAssembly 1.0 builds do not link.
 
-use super::encode::STACK_INIT_BYTES;
-use super::numeric::{peel_unit_with, scalar_kind_with};
-use super::{
-    AggKind, ChoiceShape, FieldSlot, MemoryShape, VariantShape, WasmError, WasmType,
-};
-use sal_core::ast::{ChoiceDecl, Field, RecordDecl, TypeExpr};
-use std::collections::{BTreeMap, BTreeSet};
+use super::encode::{FuncType, STACK_INIT_BYTES, ValType};
+use super::numeric::{WasmScalar, scalar_of, wasm_val_type};
+use super::WasmError;
+use crate::mir::{MirModule, MirParam, MirType};
+use sal_core::ast::ParamMode;
 
-pub struct AggLayouts {
-    pub shapes: BTreeMap<String, MemoryShape>,
-    pub choices: BTreeMap<String, ChoiceShape>,
-    pub variants: BTreeMap<String, (String, usize)>,
+/// How a function hands back its result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RetShape {
+    Void,
+    Scalar(WasmScalar),
+    /// Aggregate result written through a trailing `i32` pointer parameter.
+    Sret,
 }
 
-struct FieldsLayout {
-    fields: BTreeMap<String, FieldSlot>,
-    order: Vec<(String, FieldSlot)>,
-    end: u32,
-}
-
-struct LayoutState<'a> {
-    units: &'a BTreeMap<String, TypeExpr>,
-    record_decls: BTreeMap<String, &'a RecordDecl>,
-    choice_decls: BTreeMap<String, &'a ChoiceDecl>,
-    shapes: BTreeMap<String, MemoryShape>,
-    choices: BTreeMap<String, ChoiceShape>,
-    variants: BTreeMap<String, (String, usize)>,
-    visiting: BTreeSet<String>,
-}
-
-fn resolve_wasm_field(
-    st: &mut LayoutState<'_>,
-    owner: &str,
-    field_name: &str,
-    ty: &TypeExpr,
-) -> Result<(WasmType, u32), WasmError> {
-    if let Some(scalar) = scalar_kind_with(ty, st.units) {
-        return Ok((WasmType::Scalar(scalar), 8));
+/// SAL spelling of a `SAL-MIR` type for diagnostics (`Int64`, `Array<P, 3>`, `List<Int64>`).
+pub(super) fn type_name(ty: &MirType) -> String {
+    let list = |args: &[MirType]| args.iter().map(type_name).collect::<Vec<_>>().join(", ");
+    match ty {
+        MirType::Int(w) => format!("{w:?}"),
+        MirType::Record(n) | MirType::Choice(n) => n.clone(),
+        MirType::Array(elem, len) => format!("Array<{}, {len}>", type_name(elem)),
+        MirType::Own(inner) => format!("Own<{}>", type_name(inner)),
+        MirType::Slice(elem) => format!("Slice<{}>", type_name(elem)),
+        MirType::Container(family, args) => format!("{family}<{}>", list(args)),
+        other => format!("{other:?}"),
     }
-    if let TypeExpr::Array { elem, size } = peel_unit_with(ty, st.units) {
-        let (elem_ty, elem_len) = resolve_wasm_field(st, owner, field_name, elem)?;
-        let total = u32::try_from(*size)
-            .ok()
-            .and_then(|n| elem_len.checked_mul(n).map(|t| (n, t)))
-            .filter(|(_, t)| *t <= STACK_INIT_BYTES as u32);
-        let Some((len, total)) = total else {
-            return Err(WasmError::Lower {
-                function: owner.to_string(),
-                message: format!("array field `{owner}.{field_name}` exceeds WebAssembly stack capacity"),
-            });
-        };
-        return Ok((WasmType::Agg(AggKind::Array(Box::new(elem_ty), len)), total.max(8)));
+}
+
+/// `true` for values that live in linear memory and are passed by address.
+pub(super) const fn is_mem(ty: &MirType) -> bool {
+    matches!(ty, MirType::Record(_) | MirType::Choice(_) | MirType::Array(..) | MirType::Slice(_))
+}
+
+/// `true` if WebAssembly 1.0 can hold values of `ty` (scalars, aggregates of them, scalar slices).
+pub(super) fn wasm_supports(mir: &MirModule, ty: &MirType) -> bool {
+    match ty {
+        MirType::Record(n) => mir.records.get(n).is_some_and(|r| r.fields.iter().all(|f| wasm_supports(mir, &f.ty))),
+        MirType::Choice(n) => mir.choices.get(n).is_some_and(|c| {
+            c.variants.iter().all(|v| v.fields.iter().all(|f| wasm_supports(mir, &f.ty)))
+        }),
+        MirType::Array(elem, _) => wasm_supports(mir, elem),
+        MirType::Slice(elem) => scalar_of(elem).is_some(),
+        other => scalar_of(other).is_some(),
     }
-    if let TypeExpr::Named(name) = peel_unit_with(ty, st.units) {
-        if st.record_decls.contains_key(name) {
-            let len = resolve_wasm_record(st, name)?;
-            return Ok((WasmType::Agg(AggKind::Record(name.clone())), len));
+}
+
+/// Why `ty` is unsupported when it needs the SAL heap runtime; empty otherwise.
+pub(super) fn heap_note(ty: &MirType) -> &'static str {
+    let heap = match ty {
+        MirType::Own(_) | MirType::Container(..) | MirType::StrSlice | MirType::Handle => true,
+        MirType::Slice(elem) => scalar_of(elem).is_none(),
+        _ => false,
+    };
+    if heap { " (it needs the SAL heap runtime, which WebAssembly 1.0 builds do not link)" } else { "" }
+}
+
+fn lower_err(function: &str, message: String) -> WasmError {
+    WasmError::Lower { function: function.to_string(), message }
+}
+
+// @sace-calls heap_note
+/// Result shape of a function returning `ty`.
+pub(super) fn classify_ret(mir: &MirModule, fn_name: &str, ty: &MirType) -> Result<RetShape, WasmError> {
+    match ty {
+        MirType::Unit => Ok(RetShape::Void),
+        _ if is_mem(ty) && wasm_supports(mir, ty) => Ok(RetShape::Sret),
+        _ => match scalar_of(ty) {
+            Some(scalar) => Ok(RetShape::Scalar(scalar)),
+            None => Err(lower_err(fn_name, format!("unsupported WASM return type `{}`{}", type_name(ty), heap_note(ty)))),
+        },
+    }
+}
+
+// @sace-calls heap_note
+/// WebAssembly value type of one parameter (`edit` scalars and every aggregate are `i32` addresses).
+pub(super) fn classify_param(mir: &MirModule, fn_name: &str, ty: &MirType, mode: ParamMode) -> Result<ValType, WasmError> {
+    if is_mem(ty) && wasm_supports(mir, ty) {
+        return Ok(ValType::I32);
+    }
+    match scalar_of(ty) {
+        Some(_) if mode == ParamMode::Edit => Ok(ValType::I32),
+        Some(scalar) => Ok(wasm_val_type(scalar)),
+        None => Err(lower_err(fn_name, format!("unsupported WASM parameter type `{}`{}", type_name(ty), heap_note(ty)))),
+    }
+}
+
+/// Function type and result shape; `extern_abi` passes and returns `Bool` as `i32`.
+pub(super) fn func_type(
+    mir: &MirModule,
+    fn_name: &str,
+    params: &[MirParam],
+    ret: &MirType,
+    extern_abi: bool,
+) -> Result<(FuncType, RetShape), WasmError> {
+    let shape = classify_ret(mir, fn_name, ret)?;
+    let mut tys = Vec::with_capacity(params.len() + 1);
+    for p in params {
+        let by_value_bool = extern_abi && p.mode != ParamMode::Edit && p.ty == MirType::Bool;
+        tys.push(if by_value_bool { ValType::I32 } else { classify_param(mir, fn_name, &p.ty, p.mode)? });
+    }
+    let results = match &shape {
+        RetShape::Void => Vec::new(),
+        RetShape::Scalar(WasmScalar::Bool) if extern_abi => vec![ValType::I32],
+        RetShape::Scalar(s) => vec![wasm_val_type(*s)],
+        RetShape::Sret => {
+            tys.push(ValType::I32);
+            Vec::new()
         }
-        if st.choice_decls.contains_key(name) {
-            let len = resolve_wasm_choice(st, name)?;
-            return Ok((WasmType::Agg(AggKind::Choice(name.clone())), len));
+    };
+    Ok((FuncType { params: tys, results }, shape))
+}
+
+/// Every record / choice must hold WebAssembly-representable fields and fit the 64 KiB stack.
+pub(super) fn validate_layouts(mir: &MirModule) -> Result<(), WasmError> {
+    let limit = STACK_INIT_BYTES.unsigned_abs();
+    for (name, rec) in &mir.records {
+        if let Some(f) = rec.fields.iter().find(|f| !wasm_supports(mir, &f.ty)) {
+            return Err(lower_err(name, format!("unsupported field `{name}.{}` of type `{}`", f.name, type_name(&f.ty))));
+        }
+        if limit < rec.size {
+            return Err(lower_err(name, format!("record `{name}` exceeds WebAssembly stack capacity")));
         }
     }
-    Err(WasmError::Lower {
-        function: owner.to_string(),
-        message: format!("unsupported field `{owner}.{field_name}` of type `{ty}`"),
-    })
-}
-
-fn layout_wasm_fields(
-    st: &mut LayoutState<'_>,
-    owner: &str,
-    start_offset: u32,
-    decls: &[Field],
-) -> Result<FieldsLayout, WasmError> {
-    let mut fields = BTreeMap::new();
-    let mut order = Vec::with_capacity(decls.len());
-    let mut offset = start_offset;
-    for f in decls {
-        let (ty, byte_len) = resolve_wasm_field(st, owner, &f.name, &f.ty)?;
-        let next = offset.checked_add(byte_len).ok_or_else(|| WasmError::Lower {
-            function: owner.to_string(),
-            message: format!("aggregate `{owner}` layout size overflow"),
-        })?;
-        let slot = FieldSlot { offset, ty };
-        fields.insert(f.name.clone(), slot.clone());
-        order.push((f.name.clone(), slot));
-        offset = next;
+    for (name, choice) in &mir.choices {
+        for v in &choice.variants {
+            if let Some(f) = v.fields.iter().find(|f| !wasm_supports(mir, &f.ty)) {
+                return Err(lower_err(&v.name, format!("unsupported field `{}.{}` of type `{}`", v.name, f.name, type_name(&f.ty))));
+            }
+        }
+        if limit < choice.size {
+            return Err(lower_err(name, format!("choice `{name}` exceeds WebAssembly stack capacity")));
+        }
     }
-    Ok(FieldsLayout { fields, order, end: offset })
-}
-
-fn resolve_wasm_record(st: &mut LayoutState<'_>, name: &str) -> Result<u32, WasmError> {
-    if let Some(existing) = st.shapes.get(name) {
-        return Ok(existing.byte_len);
-    }
-    if !st.visiting.insert(name.to_string()) {
-        return Err(WasmError::Lower {
-            function: name.to_string(),
-            message: format!("cyclic value type `{name}` has infinite layout size"),
-        });
-    }
-    let Some(&decl) = st.record_decls.get(name) else {
-        st.visiting.remove(name);
-        return Err(WasmError::Lower {
-            function: name.to_string(),
-            message: format!("unknown record `{name}`"),
-        });
-    };
-    let laid = layout_wasm_fields(st, name, 0, &decl.fields)?;
-    let byte_len = laid.end.max(8);
-    st.visiting.remove(name);
-    if (STACK_INIT_BYTES as u32) < byte_len {
-        return Err(WasmError::Lower {
-            function: name.to_string(),
-            message: format!("record `{name}` exceeds WebAssembly stack capacity"),
-        });
-    }
-    st.shapes.insert(
-        name.to_string(),
-        MemoryShape { fields: laid.fields, order: laid.order, byte_len },
-    );
-    Ok(byte_len)
-}
-
-fn resolve_wasm_choice(st: &mut LayoutState<'_>, name: &str) -> Result<u32, WasmError> {
-    if let Some(existing) = st.choices.get(name) {
-        return Ok(existing.byte_len);
-    }
-    if !st.visiting.insert(name.to_string()) {
-        return Err(WasmError::Lower {
-            function: name.to_string(),
-            message: format!("cyclic value type `{name}` has infinite layout size"),
-        });
-    }
-    let Some(&decl) = st.choice_decls.get(name) else {
-        st.visiting.remove(name);
-        return Err(WasmError::Lower {
-            function: name.to_string(),
-            message: format!("unknown choice `{name}`"),
-        });
-    };
-    let mut variants = Vec::with_capacity(decl.variants.len());
-    let mut max_end = 8u32;
-    for (tag_idx, v) in decl.variants.iter().enumerate() {
-        let laid = layout_wasm_fields(st, &v.name, 8, &v.fields)?;
-        max_end = max_end.max(laid.end);
-        st.variants.insert(v.name.clone(), (name.to_string(), tag_idx));
-        variants.push(VariantShape {
-            name: v.name.clone(),
-            tag: tag_idx as i64,
-            fields: laid.fields,
-            order: laid.order,
-        });
-    }
-    st.visiting.remove(name);
-    if (STACK_INIT_BYTES as u32) < max_end {
-        return Err(WasmError::Lower {
-            function: name.to_string(),
-            message: format!("choice `{name}` exceeds WebAssembly stack capacity"),
-        });
-    }
-    st.choices
-        .insert(name.to_string(), ChoiceShape { variants, byte_len: max_end });
-    Ok(max_end)
-}
-
-pub fn build_agg_layouts(
-    units: &BTreeMap<String, TypeExpr>,
-    record_decls: &[&RecordDecl],
-    choice_decls: &[&ChoiceDecl],
-) -> Result<AggLayouts, WasmError> {
-    let mut st = LayoutState {
-        units,
-        record_decls: record_decls.iter().map(|r| (r.name.clone(), *r)).collect(),
-        choice_decls: choice_decls.iter().map(|c| (c.name.clone(), *c)).collect(),
-        shapes: BTreeMap::new(),
-        choices: BTreeMap::new(),
-        variants: BTreeMap::new(),
-        visiting: BTreeSet::new(),
-    };
-    for r in record_decls {
-        let _ = resolve_wasm_record(&mut st, &r.name)?;
-    }
-    for c in choice_decls {
-        let _ = resolve_wasm_choice(&mut st, &c.name)?;
-    }
-    Ok(AggLayouts {
-        shapes: st.shapes,
-        choices: st.choices,
-        variants: st.variants,
-    })
+    Ok(())
 }

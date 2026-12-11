@@ -22,9 +22,3 @@ pub use mir::{MirError, MirModule, lower_module_to_mir};
 pub use mono::{MonoError, monomorphize_module};
 pub use targets::{TARGET_SPECS, TargetCapabilities, TargetId, TargetSpec, TargetTier, target_spec};
 pub use wasm::{WasmArtifact, WasmError, compile_module_wasm};
-
-fn canonical_items(module: &sal_core::Module) -> Vec<&sal_core::ast::Item> {
-    let mut items: Vec<_> = module.items.iter().collect();
-    items.sort_unstable_by_key(|item| (item.name(), item.kind_name()));
-    items
-}

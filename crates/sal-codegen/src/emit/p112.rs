@@ -3,20 +3,18 @@
 //! * [`gate`] fails closed on constructs that need the SAL heap runtime (`Own<T>` boxes, typed
 //!   `List` / `Map` / `Set` / `Queue` / `Pool` containers, `StrSlice` views), and on borrowed
 //!   `Slice<T>` views and structural `hash` for the WGSL / Structured Text subsets.
-//! * [`strip_hash_externs`] drops the `sal_rt_hash_init` / `sal_rt_hash_mix` declarations that
-//!   monomorphization adds for structural `hash`; [`attach_hash_helpers`] then emits native
-//!   helpers, bit-identical to `runtime::own` (FNV-1a seed, SplitMix64 finalizer), only when
+//! * [`attach_hash_helpers`] emits native helpers for the `sal_rt_hash_init` /
+//!   `sal_rt_hash_mix` externs monomorphization adds for structural `hash`, bit-identical to `runtime::own` (FNV-1a seed, SplitMix64 finalizer), only when
 //!   the module referenced them, plus `sal_rt_dec_hash` (bit-identical to `runtime::decimal`)
 //!   when a `Decimal` is hashed.
 
 #![forbid(unsafe_code)]
 
 use super::EmitError;
-use super::common::{EmitContext, unsupported};
+use super::common::unsupported;
 use super::p111_walk::{Node, walk_expr, walk_stmts};
 use super::p112_views::VIEW_CALLS;
-use sal_core::ast::{CallArg, ContractClause, Expr, FnDecl, Item, Stmt, TypeExpr};
-use std::collections::BTreeMap;
+use sal_core::ast::{ContractClause, Expr, FnDecl, Item, Stmt, TypeExpr};
 
 /// The structural-hash runtime primitives monomorphization declares as externs.
 const HASH_FNS: [&str; 3] = ["sal_rt_hash_init", "sal_rt_hash_mix", DEC_HASH];
@@ -141,14 +139,6 @@ pub(super) fn gate(items: &[&Item], target: &'static str) -> Result<(), EmitErro
     Ok(())
 }
 
-/// `items` without the structural-hash externs, and which of them the module declared.
-pub(super) fn strip_hash_externs<'a>(items: &[&'a Item]) -> (Vec<&'a Item>, HashUse) {
-    let is_hash = |item: &&Item| matches!(item, Item::ExternFn(sig) if HASH_FNS.contains(&sig.name.as_str()));
-    let dec = items.iter().any(|item| matches!(item, Item::ExternFn(sig) if sig.name == DEC_HASH));
-    let uses = HashUse { mix: items.iter().any(is_hash), dec };
-    (items.iter().copied().filter(|item| !is_hash(item)).collect(), uses)
-}
-
 const C_HASH: &str = "#include <stdint.h>\n\
 static inline uint64_t sal_rt_hash_init(void) { return UINT64_C(0xcbf29ce484222325); }\n\
 static inline uint64_t sal_rt_hash_mix(uint64_t acc, int64_t word) {\n\
@@ -257,30 +247,4 @@ pub(super) fn attach_hash_helpers(target: &'static str, code: String, uses: Hash
     };
     let code = if uses.mix { code + helpers } else { code };
     if uses.dec { code + dec } else { code }
-}
-
-impl EmitContext {
-    /// Types of the slice builtins: `asSlice(array)` is a `Slice<T>`, `subSlice` keeps its
-    /// operand's type, `sliceGet` yields the element and `sliceLength` an `Int`.
-    pub(crate) fn infer_view_call(&self, callee: &str, args: &[CallArg], locals: &BTreeMap<String, TypeExpr>) -> Option<TypeExpr> {
-        let first = || self.infer_expr_type(&args.first()?.expr, locals);
-        match callee {
-            "asSlice" => match self.resolve_base(&first()?) {
-                TypeExpr::Array { elem, .. } => Some(TypeExpr::Generic { name: "Slice".into(), args: vec![(**elem).clone()] }),
-                _ => None,
-            },
-            "subSlice" => first(),
-            "sliceGet" => self.slice_elem(&first()?),
-            "sliceLength" => Some(TypeExpr::named("Int")),
-            _ => None,
-        }
-    }
-
-    /// The element type of a `Slice<T>`.
-    pub(crate) fn slice_elem(&self, ty: &TypeExpr) -> Option<TypeExpr> {
-        match self.resolve_base(ty) {
-            TypeExpr::Generic { name, args } if name == "Slice" && args.len() == 1 => args.first().cloned(),
-            _ => None,
-        }
-    }
 }

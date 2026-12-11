@@ -1,27 +1,57 @@
-use std::fmt::Write as _;
+//! Kotlin/JVM 21 source emitter over `SAL-MIR`: the checked module is lowered once by
+//! [`lower_for_emit`], screened by the Kotlin pre-gate (`kotlin_check`) and [`gate_mir`], then
+//! printed straight from the [`MirModule`]. Records are `data class`es with deep-copying value
+//! semantics, choices are `sealed class`es, `edit` records / arrays are shared JVM references,
+//! every checked operation throws on its trap, and `Decimal` is an exact `BigDecimal`.
 
-#[path = "kotlin_call.rs"]
-mod kotlin_call;
-
-#[path = "kotlin_expr.rs"]
-mod kotlin_expr;
-
-#[path = "kotlin_rt.rs"]
-mod kotlin_rt;
-
-#[path = "kotlin_p111.rs"]
-mod kotlin_p111;
+#![forbid(unsafe_code)]
 
 #[path = "kotlin_agg.rs"]
 mod kotlin_agg;
 
-use super::contracts::{lower_fn_contracts, stmts_always_returns};
-use super::{EmitContext, EmitError, unsupported};
-use kotlin_agg::{KT_EQ_RT, emit_kt_choice, emit_kt_record, kt_copy_value};
-use sal_core::ast::{Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr};
-use std::collections::{BTreeMap, BTreeSet};
+#[path = "kotlin_call.rs"]
+mod kotlin_call;
+
+#[path = "kotlin_check.rs"]
+mod kotlin_check;
+
+#[path = "kotlin_expr.rs"]
+mod kotlin_expr;
+
+#[path = "kotlin_names.rs"]
+mod kotlin_names;
+
+#[path = "kotlin_p111.rs"]
+mod kotlin_p111;
+
+#[path = "kotlin_rt.rs"]
+mod kotlin_rt;
+
+#[path = "kotlin_stmt.rs"]
+mod kotlin_stmt;
+
+use super::mir_common::{
+    MirTargetFeatures, gate_mir, lower_for_emit, mir_hash_use, mir_ident_mangle, mir_uses_decimal, mir_uses_views, topo_type_order,
+};
+use super::{EmitError, unsupported};
+use crate::mir::{MirModule, MirType};
+use sal_core::ast::Module;
+use sal_core::numeric::IntWidth;
+use std::fmt::Write as _;
 
 pub const TARGET: &str = "kotlin";
+
+/// Kotlin lowers every scalar width, `Decimal`, UTF-8 `String`, payload choices, `match`,
+/// recursion, effects, structural `hash`, `Slice<T>` views and externs. `Bytes` values are
+/// `ByteArray`s (no runtime builtin can build or mutate one, so they are shared, never copied);
+/// `Own<T>`, typed containers, handles and every runtime builtin but the `String` / `Decimal`
+/// ones fail closed (`kotlin_check` first, with SAL names, then [`gate_mir`]).
+const KOTLIN_FEATURES: MirTargetFeatures = MirTargetFeatures {
+    allow_64bit: true, allow_decimal: true, allow_string: true, allow_bytes: true,
+    allow_choice_payload: true, allow_match: true, allow_recursion: true, allow_impure: true,
+    allow_hash: true, allow_slice_scalar: true, allow_slice_agg: true, allow_own: false,
+    allow_containers: false, allow_externs: true,
+};
 
 pub fn kt_ident(name: &str) -> String {
     match name {
@@ -33,315 +63,83 @@ pub fn kt_ident(name: &str) -> String {
     }
 }
 
-pub struct KtFnCtx<'a> {
-    pub ctx: &'a EmitContext,
-    pub fn_ret: &'a TypeExpr,
-    pub locals: BTreeMap<String, TypeExpr>,
-    pub edit_records: BTreeSet<String>,
-    pub ensures: &'a [Expr],
-    pub result_name: &'a str,
-    pub match_seq: usize,
-    /// Enclosing loops; loop `d` is labelled `salLoop{d}@` so `break` escapes a `when`.
-    pub loop_depth: usize,
+/// Kotlin identifier of a `SAL-MIR` function / record / choice / variant name (namespaced names
+/// are mangled exactly like the native linkers).
+// @sace-calls mir_ident_mangle
+pub fn kt_name(name: &str) -> String {
+    kt_ident(&mir_ident_mangle(name))
+}
+
+const fn kt_int_type(w: IntWidth) -> &'static str {
+    match w {
+        IntWidth::Int8 => "Byte",
+        IntWidth::Int16 => "Short",
+        IntWidth::Int32 => "Int",
+        IntWidth::Int64 => "Long",
+        IntWidth::UInt8 => "UByte",
+        IntWidth::UInt16 => "UShort",
+        IntWidth::UInt32 => "UInt",
+        IntWidth::UInt64 => "ULong",
+    }
 }
 
 // @sace-calls view_type
-pub fn kt_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
-    match ctx.resolve_base(ty) {
-        TypeExpr::Named(n) => match n.as_str() {
-            "Int" | "Int64" => Ok("Long".to_string()),
-            "UInt64" => Ok("ULong".to_string()),
-            "Int32" => Ok("Int".to_string()),
-            "UInt32" => Ok("UInt".to_string()),
-            "Int16" => Ok("Short".to_string()),
-            "UInt16" => Ok("UShort".to_string()),
-            "Int8" => Ok("Byte".to_string()),
-            "UInt8" => Ok("UByte".to_string()),
-            "Float" | "Float64" => Ok("Double".to_string()),
-            "Float32" => Ok("Float".to_string()),
-            "Decimal" => Ok("BigDecimal".to_string()),
-            "Bytes" => Ok("ByteArray".to_string()),
-            "Bool" => Ok("Boolean".to_string()),
-            "Unit" => Ok("Unit".to_string()),
-            "String" => Ok("String".to_string()),
-            other if ctx.records.contains_key(other) || ctx.choices.contains_key(other) => {
-                Ok(kt_ident(other))
-            }
-            other => Err(unsupported(TARGET, format!("type `{other}`"))),
-        },
-        TypeExpr::Generic { name, args } => match (name.as_str(), args.as_slice()) {
-            ("Slice", [elem]) => Ok(super::p112_views::view_type(TARGET, &kt_type(elem, ctx)?)),
-            _ => Err(unsupported(TARGET, format!("generic type `{name}`"))),
-        },
-        TypeExpr::Array { elem, size } => {
-            if *size == 0 {
-                return Err(unsupported(TARGET, "zero-length Array"));
-            }
-            Ok(format!("Array<{}>", kt_type(elem, ctx)?))
-        }
-    }
+// @sace-calls kt_int_type
+pub fn kt_type(ty: &MirType) -> Result<String, EmitError> {
+    Ok(match ty {
+        MirType::Int(w) => kt_int_type(*w).to_string(),
+        MirType::Float32 => "Float".to_string(),
+        MirType::Float64 => "Double".to_string(),
+        MirType::Decimal => "BigDecimal".to_string(),
+        MirType::Bool => "Boolean".to_string(),
+        MirType::String => "String".to_string(),
+        MirType::Bytes => "ByteArray".to_string(),
+        MirType::Unit => "Unit".to_string(),
+        MirType::Record(n) | MirType::Choice(n) => kt_name(n),
+        MirType::Array(_, 0) => return Err(unsupported(TARGET, "zero-length Array")),
+        MirType::Array(elem, _) => format!("Array<{}>", kt_type(elem)?),
+        MirType::Slice(elem) => super::p112_views::view_type(TARGET, &kt_type(elem)?),
+        other => return Err(unsupported(TARGET, format!("type `{other:?}`"))),
+    })
 }
 
-pub fn emit_kt_if(
-    out: &mut String,
-    cond: &Expr,
-    then_body: &[Stmt],
-    else_body: &[Stmt],
-    indent: usize,
-    is_else_if: bool,
-    fc: &mut KtFnCtx<'_>,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    let c = kotlin_expr::emit_kt_expr(cond, Some(&TypeExpr::named("Bool")), fc.ctx, &fc.locals)?;
-    if is_else_if {
-        let _ = writeln!(out, "{pad}}} else if ({c}) {{");
-    } else {
-        let _ = writeln!(out, "{pad}if ({c}) {{");
+/// Units, records, choices and (non-hash) externs, in deterministic declaration order.
+// @sace-calls emit_kt_record
+// @sace-calls emit_kt_choice
+fn emit_decls(out: &mut String, mir: &MirModule) -> Result<(), EmitError> {
+    for (name, ty) in &mir.units {
+        let _ = writeln!(out, "typealias {} = {}\n", kt_name(name), kt_type(ty)?);
     }
-    let saved = fc.locals.clone();
-    let saved_e = fc.edit_records.clone();
-    for s in then_body {
-        emit_kt_stmt(out, s, indent + 4, fc)?;
+    for (name, is_choice) in topo_type_order(mir) {
+        match (mir.choices.get(name), mir.records.get(name)) {
+            (Some(c), _) if is_choice => kotlin_agg::emit_kt_choice(out, c)?,
+            (_, Some(r)) if !is_choice => kotlin_agg::emit_kt_record(out, r)?,
+            _ => return Err(unsupported(TARGET, format!("unknown type `{name}`"))),
+        }
     }
-    fc.locals = saved.clone();
-    fc.edit_records = saved_e.clone();
-    if else_body.len() == 1
-        && let Stmt::If { cond: ec, then_body: et, else_body: ee, .. } = &else_body[0]
-    {
-        return emit_kt_if(out, ec, et, ee, indent, true, fc);
-    }
-    if !else_body.is_empty() {
-        let _ = writeln!(out, "{pad}}} else {{");
-        for s in else_body {
-            emit_kt_stmt(out, s, indent + 4, fc)?;
+    let mut externs: Vec<_> = mir.externs.iter().filter(|e| !kotlin_check::HASH_EXTERNS.contains(&e.name.as_str())).collect();
+    externs.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in externs {
+        let mut params = Vec::with_capacity(e.params.len());
+        for p in &e.params {
+            params.push(format!("{}: {}", kt_ident(&p.name), kt_type(&p.ty)?));
         }
-        fc.locals = saved;
-        fc.edit_records = saved_e;
-    }
-    let _ = writeln!(out, "{pad}}}");
-    Ok(())
-}
-
-pub fn emit_kt_match(
-    out: &mut String,
-    scrutinee: &Expr,
-    arms: &[MatchArm],
-    indent: usize,
-    fc: &mut KtFnCtx<'_>,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    let scr_ty = fc.ctx.infer_expr_type(scrutinee, &fc.locals);
-    let scr = kotlin_expr::emit_kt_expr(scrutinee, None, fc.ctx, &fc.locals)?;
-    let tmp = format!("__sal_m{}", fc.match_seq);
-    fc.match_seq += 1;
-    let _ = writeln!(out, "{pad}val {tmp} = {scr}");
-    let _ = writeln!(out, "{pad}when ({tmp}) {{");
-    for arm in arms {
-        let saved = fc.locals.clone();
-        let saved_e = fc.edit_records.clone();
-        match &arm.pattern {
-            Pattern::Wildcard => {
-                let _ = writeln!(out, "{pad}    else -> {{");
-            }
-            Pattern::Bool(b) => {
-                let _ = writeln!(out, "{pad}    {b} -> {{");
-            }
-            Pattern::Int(n) => {
-                let lit = kotlin_expr::emit_kt_int_lit(*n, scr_ty.as_ref(), fc.ctx)?;
-                let _ = writeln!(out, "{pad}    {lit} -> {{");
-            }
-            Pattern::Variant { name, bindings } => {
-                let scr_t = scr_ty
-                    .as_ref()
-                    .ok_or_else(|| unsupported(TARGET, format!("unknown variant `{name}`")))?;
-                let (choice, variant) = fc.ctx.resolve_variant_pattern(scr_t, name, TARGET)?;
-                let _ = writeln!(
-                    out,
-                    "{pad}    is {}.{} -> {{",
-                    kt_ident(&choice.name),
-                    kt_ident(name)
-                );
-                if !bindings.is_empty() {
-                    if bindings.len() != variant.fields.len() {
-                        return Err(unsupported(
-                            TARGET,
-                            format!("variant `{name}` pattern arity mismatch"),
-                        ));
-                    }
-                    for (b, f) in bindings.iter().zip(&variant.fields) {
-                        if b != "_" {
-                            let fty = kt_type(&f.ty, fc.ctx)?;
-                            let fname = kt_ident(&f.name);
-                            // Payload records and arrays are copied out: bindings own their value.
-                            let rhs = kt_copy_value(&format!("{tmp}.{fname}"), &f.ty, fc.ctx);
-                            let _ = writeln!(out, "{pad}        val {}: {fty} = {rhs}", kt_ident(b));
-                            fc.locals.insert(b.clone(), f.ty.clone());
-                            fc.edit_records.remove(b.as_str());
-                        }
-                    }
-                }
-            }
-        }
-        for s in &arm.body {
-            emit_kt_stmt(out, s, indent + 8, fc)?;
-        }
-        let _ = writeln!(out, "{pad}    }}");
-        fc.locals = saved;
-        fc.edit_records = saved_e;
-    }
-    let _ = writeln!(out, "{pad}}}");
-    Ok(())
-}
-
-pub fn emit_kt_stmt(
-    out: &mut String,
-    stmt: &Stmt,
-    indent: usize,
-    fc: &mut KtFnCtx<'_>,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    match stmt {
-        Stmt::Let { mutable, name, ty, value, .. } => {
-            let (var_ty, raw) = match ty {
-                Some(t) => {
-                    let _ = kt_type(t, fc.ctx)?;
-                    let r = kotlin_expr::emit_kt_expr(value, Some(t), fc.ctx, &fc.locals)?;
-                    (t.clone(), r)
-                }
-                None => {
-                    let r = kotlin_expr::emit_kt_expr(value, None, fc.ctx, &fc.locals)?;
-                    let inferred = fc.ctx.infer_expr_type(value, &fc.locals)
-                        .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?;
-                    let _ = kt_type(&inferred, fc.ctx)?;
-                    (inferred, r)
-                }
-            };
-            let rhs = kotlin_call::kt_copy_if_record(value, &var_ty, raw, fc.ctx);
-            if name == "_" {
-                let _ = writeln!(out, "{pad}{rhs}");
-            } else {
-                let kw = if *mutable { "var" } else { "val" };
-                let kty = kt_type(&var_ty, fc.ctx)?;
-                let _ = writeln!(out, "{pad}{kw} {}: {kty} = {rhs}", kt_ident(name));
-                fc.locals.insert(name.clone(), var_ty);
-                fc.edit_records.remove(name.as_str());
-            }
-        }
-        Stmt::Assign { target, value, .. } => {
-            let tgt_ty = fc.ctx.infer_expr_type(target, &fc.locals);
-            let raw = kotlin_expr::emit_kt_expr(value, tgt_ty.as_ref(), fc.ctx, &fc.locals)?;
-            if let Expr::Var(v, _) = target
-                && fc.edit_records.contains(v.as_str())
-            {
-                // `edit` arrays are shared references: whole assignment copies the elements in.
-                let _ = match tgt_ty.as_ref().filter(|t| fc.ctx.array_parts(t).is_some()) {
-                    Some(ty) => writeln!(out, "{pad}{}.copyInto({})", kotlin_call::kt_copy_if_record(value, ty, raw, fc.ctx), kt_ident(v)),
-                    None => writeln!(out, "{pad}{}.assignFrom({raw})", kt_ident(v)),
-                };
-            } else {
-                let lhs = kotlin_expr::emit_kt_expr(target, None, fc.ctx, &fc.locals)?;
-                let rhs = match tgt_ty.as_ref() {
-                    Some(ty) => kotlin_call::kt_copy_if_record(value, ty, raw, fc.ctx),
-                    None => raw,
-                };
-                let _ = writeln!(out, "{pad}{lhs} = {rhs}");
-            }
-        }
-        Stmt::If { cond, then_body, else_body, .. } => {
-            emit_kt_if(out, cond, then_body, else_body, indent, false, fc)?;
-        }
-        Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` range without an integer type")),
-        Stmt::Break(_) | Stmt::Continue(_) => {
-            let depth = fc.loop_depth.checked_sub(1).ok_or_else(|| unsupported(TARGET, "`break` / `continue` outside a loop"))?;
-            let kw = if matches!(stmt, Stmt::Break(_)) { "break" } else { "continue" };
-            let _ = writeln!(out, "{pad}{kw}@salLoop{depth}");
-        }
-        Stmt::While { cond, body, .. } => {
-            let c = kotlin_expr::emit_kt_expr(cond, Some(&TypeExpr::named("Bool")), fc.ctx, &fc.locals)?;
-            let _ = writeln!(out, "{pad}salLoop{}@ while ({c}) {{", fc.loop_depth);
-            let saved = fc.locals.clone();
-            let saved_e = fc.edit_records.clone();
-            fc.loop_depth += 1;
-            for s in body {
-                emit_kt_stmt(out, s, indent + 4, fc)?;
-            }
-            fc.loop_depth -= 1;
-            fc.locals = saved;
-            fc.edit_records = saved_e;
-            let _ = writeln!(out, "{pad}}}");
-        }
-        Stmt::Match { scrutinee, arms, .. } => emit_kt_match(out, scrutinee, arms, indent, fc)?,
-        Stmt::Return { value, .. } => {
-            kotlin_rt::emit_kt_return(out, value.as_ref(), indent, fc)?;
-        }
-        Stmt::Expr { expr, .. } => {
-            let v = kotlin_expr::emit_kt_expr(expr, None, fc.ctx, &fc.locals)?;
-            let _ = writeln!(out, "{pad}{v}");
-        }
+        let _ = writeln!(out, "external fun {}({}): {}\n", kt_name(&e.name), params.join(", "), kt_type(&e.ret)?);
     }
     Ok(())
 }
 
-pub fn emit_kt_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(), EmitError> {
-    // @sace-calls lower_fn_contracts
-    // @sace-calls stmts_always_returns
-    let lc = lower_fn_contracts(f, "sal_old_", "sal_res");
-    let mut fc = KtFnCtx {
-        ctx,
-        fn_ret: &f.sig.ret,
-        locals: BTreeMap::new(),
-        edit_records: BTreeSet::new(),
-        ensures: &lc.ensures,
-        result_name: &lc.result_name,
-        match_seq: 0,
-        loop_depth: 0,
-    };
-    let mut params = Vec::with_capacity(f.sig.params.len());
-    for p in &f.sig.params {
-        if p.mode == ParamMode::Edit {
-            fc.edit_records.insert(p.name.clone());
-        }
-        let pt = kt_type(&p.ty, ctx)?;
-        fc.locals.insert(p.name.clone(), p.ty.clone());
-        params.push(format!("{}: {pt}", kt_ident(&p.name)));
-    }
-    let ret = kt_type(&f.sig.ret, ctx)?;
-    let _ = writeln!(
-        out,
-        "fun {}({}): {ret} {{",
-        kt_ident(&f.sig.name),
-        params.join(", ")
-    );
-    if !lc.requires.is_empty() || !lc.old_bindings.is_empty() {
-        kotlin_rt::emit_kt_entry_contracts(out, &lc, &mut fc)?;
-    }
-    for s in &f.body {
-        emit_kt_stmt(out, s, 4, &mut fc)?;
-    }
-    if matches!(ctx.resolve_base(&f.sig.ret), TypeExpr::Named(n) if n == "Unit")
-        && !lc.ensures.is_empty()
-        && !stmts_always_returns(&f.body)
-    {
-        kotlin_rt::emit_kt_ensures_checks(out, &lc.ensures, 4, ctx, &fc.locals)?;
-    }
-    out.push_str("}\n\n");
-    Ok(())
-}
-
-pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
-    // Check parameter modes before a caller can report a secondary alias error.
-    for sig in ctx.functions.values() {
-        for p in &sig.params {
-            if p.mode == ParamMode::Edit && !ctx.is_record_type(&p.ty) && ctx.array_parts(&p.ty).is_none() {
-                return Err(unsupported(TARGET, format!("scalar `edit` parameter `{}`", p.name)));
-            }
-        }
-    }
-
-    let mut out = String::new();
-    out.push_str("// Generated by SAL Stage 0 — Kotlin checked executable source\n\n");
-    let has_fn = items.iter().copied().any(|i| matches!(i, Item::Fn(_)));
-    let uses_dec = kotlin_rt::kt_module_needs_dec(items, ctx);
+/// Prints `mir` (already gated) as one Kotlin source file.
+// @sace-calls emit_kt_arith_rt
+// @sace-calls emit_kt_decimal_rt
+// @sace-calls emit_kt_fn
+// @sace-calls uses_text
+// @sace-calls attach_view_helpers
+// @sace-calls attach_hash_helpers
+fn emit_mir(mir: &MirModule) -> Result<String, EmitError> {
+    let mut out = String::from("// Generated by SAL Stage 0 — Kotlin checked executable source\n\n");
+    let uses_dec = mir_uses_decimal(mir) || mir.units.values().any(|t| mir.contains_decimal(t));
+    let has_fn = !mir.functions.is_empty();
     if uses_dec {
         out.push_str("import java.math.BigDecimal\nimport java.math.BigInteger\nimport java.math.RoundingMode\n\n");
     }
@@ -351,36 +149,31 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
             kotlin_rt::emit_kt_decimal_rt(&mut out);
         }
     }
-    if has_fn || items.iter().any(|i| matches!(i, Item::Record(_) | Item::Choice(_))) {
-        out.push_str(KT_EQ_RT);
+    if has_fn || !mir.records.is_empty() || !mir.choices.is_empty() {
+        out.push_str(kotlin_agg::KT_EQ_RT);
     }
-    for &item in items {
-        match item {
-            Item::Unit(u) => {
-                let _ = writeln!(out, "typealias {} = {}\n", kt_ident(&u.name), kt_type(&u.base, ctx)?);
-            }
-            Item::Record(r) => emit_kt_record(&mut out, r, ctx)?,
-            Item::Choice(c) => emit_kt_choice(&mut out, c, ctx)?,
-            Item::Fn(f) => emit_kt_fn(&mut out, f, ctx)?,
-            Item::ExternFn(sig) => {
-                let mut params = Vec::with_capacity(sig.params.len());
-                for p in &sig.params {
-                    params.push(format!("{}: {}", kt_ident(&p.name), kt_type(&p.ty, ctx)?));
-                }
-                let ret = kt_type(&sig.ret, ctx)?;
-                let _ = writeln!(
-                    out,
-                    "external fun {}({}): {ret}\n",
-                    kt_ident(&sig.name),
-                    params.join(", ")
-                );
-            }
-            // Tests run only in the interpreter; targets never emit them.
-            Item::Test(_) => {}
-            Item::Interface(i) => {
-                return Err(unsupported(TARGET, format!("interface `{}`", i.name)));
-            }
-        }
+    emit_decls(&mut out, mir)?;
+    // Name order, like the declarations: the output never depends on source order.
+    let mut functions: Vec<_> = mir.functions.iter().collect();
+    functions.sort_by(|a, b| a.name.cmp(&b.name));
+    for f in functions {
+        kotlin_stmt::emit_kt_fn(&mut out, f, mir)?;
     }
-    Ok(out)
+    let views = mir_uses_views(mir) || kotlin_check::uses_text(mir);
+    let out = super::p112_views::attach_view_helpers(TARGET, out, views);
+    Ok(super::p112::attach_hash_helpers(TARGET, out, mir_hash_use(mir)))
+}
+
+/// Emit `module` for `kotlin` (`emit::emit_module` dispatches here): source-level `edit` /
+/// aliasing checks, `SAL-MIR` lowering, the Kotlin heap pre-gate, [`gate_mir`], then printing.
+// @sace-calls check_source
+// @sace-calls explain
+// @sace-calls check_mir
+// @sace-calls emit_mir
+pub fn emit_kotlin_from_module(module: &Module) -> Result<String, EmitError> {
+    kotlin_check::check_source(module)?;
+    let mir = lower_for_emit(module, TARGET).map_err(|e| kotlin_check::explain(module, e))?;
+    kotlin_check::check_mir(&mir)?;
+    gate_mir(&mir, TARGET, &KOTLIN_FEATURES)?;
+    emit_mir(&mir)
 }

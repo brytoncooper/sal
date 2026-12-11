@@ -1,322 +1,257 @@
-use super::swift_call::emit_swift_call;
-use super::{TARGET, swift_ident, swift_type};
-use crate::emit::{EmitContext, EmitError, escape_quoted_str, unsupported};
-use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
-use sal_core::numeric::IntWidth;
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+//! `SAL-MIR` expression printer for the Swift 6 emitter: locals and fields, calls (`&place`
+//! for `edit`, with field-path aliasing failing closed), records / variants in declaration
+//! order, bounds-checked arrays, `ArraySlice` views, the UTF-8 text and exact `Decimal`
+//! runtime builtins, and the zero value of every lowered type.
 
-pub fn swift_int_name(w: IntWidth) -> &'static str {
-    match w {
-        IntWidth::Int8 => "Int8",
-        IntWidth::Int16 => "Int16",
-        IntWidth::Int32 => "Int32",
-        IntWidth::Int64 => "Int64",
-        IntWidth::UInt8 => "UInt8",
-        IntWidth::UInt16 => "UInt16",
-        IntWidth::UInt32 => "UInt32",
-        IntWidth::UInt64 => "UInt64",
+#![forbid(unsafe_code)]
+
+use super::swift_ops::{float_lit, int_lit, int_name, str_lit};
+use super::swift_rt::swift_ident;
+use super::swift_stmt::FnCx;
+use super::{TARGET, TEMP_VIEW, heap_error, swift_ty, type_ident};
+use crate::emit::EmitError;
+use crate::emit::common::unsupported;
+use crate::mir::{MirArg, MirExpr, MirExprKind, MirPlace, MirType, ViewOp};
+use sal_core::ast::ParamMode;
+use sal_core::builtins::BUILTIN_SPECS;
+
+/// `x`, `x.a`, `x.a.b` as its local and field path.
+fn local_path(e: &MirExpr) -> Option<Vec<&str>> {
+    match &e.kind {
+        MirExprKind::Local(n) => Some(vec![n.as_str()]),
+        MirExprKind::Field { base, field } => local_path(base).map(|mut p| {
+            p.push(field.as_str());
+            p
+        }),
+        _ => None,
     }
 }
 
-pub fn emit_swift_str_lit(s: &str) -> String {
-    escape_quoted_str(s, |out, c| match c {
-        '\0' => {
-            out.push_str("\\0");
-            true
-        }
-        c if c.is_control() => {
-            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
-            true
-        }
-        _ => false,
-    })
+/// `true` for a literal or a local / field read (evaluating it can neither trap nor mutate).
+// @sace-calls local_path
+pub(super) fn is_plain_read(e: &MirExpr) -> bool {
+    matches!(e.kind, MirExprKind::Int(_) | MirExprKind::Float(_) | MirExprKind::Bool(_) | MirExprKind::Str(_)) || local_path(e).is_some()
 }
 
-pub fn format_swift_width_lit(w: IntWidth, n: i128) -> String {
-    match w {
-        IntWidth::Int64 if n == i128::from(i64::MIN) => "Int64.min".to_string(),
-        IntWidth::Int32 if n == i128::from(i32::MIN) => "Int32.min".to_string(),
-        IntWidth::Int16 if n == i128::from(i16::MIN) => "Int16.min".to_string(),
-        IntWidth::Int8 if n == i128::from(i8::MIN) => "Int8.min".to_string(),
-        _ => format!("{}({n})", swift_int_name(w)),
-    }
+/// `true` if `value` reads exactly `place` (an assignment of a place to itself).
+// @sace-calls local_path
+pub(super) fn reads_place(value: &MirExpr, place: &MirPlace) -> bool {
+    local_path(value).is_some_and(|p| p.first() == Some(&place.local.as_str()) && p[1..].iter().copied().eq(place.fields.iter().map(String::as_str)))
 }
 
-pub fn emit_swift_int_lit(
-    n: i128,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-) -> Result<String, EmitError> {
-    if let Some(exp) = expected {
-        match ctx.resolve_base(exp) {
-            TypeExpr::Named(name) if name == "Decimal" => {
-                return Ok(format!("salDecLit(\"{n}\")"));
-            }
-            TypeExpr::Named(name) if name == "Float32" => return Ok(format!("Float({n})")),
-            TypeExpr::Named(name) if matches!(name.as_str(), "Float" | "Float64") => {
-                return Ok(format!("Double({n})"));
-            }
-            TypeExpr::Named(name) => {
-                if let Some(w) = IntWidth::from_type_name(name) {
-                    if !w.in_range(n) {
-                        return Err(unsupported(
-                            TARGET,
-                            format!("integer literal `{n}` out of `{name}` range"),
-                        ));
-                    }
-                    return Ok(format_swift_width_lit(w, n));
-                }
-            }
-            _ => {}
-        }
-    }
-    if !IntWidth::Int64.in_range(n) {
-        return Err(unsupported(
-            TARGET,
-            format!("integer literal `{n}` out of 64-bit signed range"),
-        ));
-    }
-    Ok(format_swift_width_lit(IntWidth::Int64, n))
-}
-
-pub fn emit_swift_float_lit(
-    v: f64,
-    raw: &str,
-    neg: bool,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-) -> Result<String, EmitError> {
-    if !v.is_finite() {
-        return Err(unsupported(TARGET, "non-finite float literal"));
-    }
-    let signed = if neg { format!("-{raw}") } else { raw.to_string() };
-    if expected.is_some_and(|e| ctx.is_decimal(e)) {
-        return Ok(format!("salDecLit(\"{signed}\")"));
-    }
-    if expected.is_some_and(|e| ctx.is_float32(e)) {
-        return Ok(format!("Float({signed})"));
-    }
-    Ok(format!("Double({signed})"))
-}
-
-pub fn emit_swift_cast(
-    expr: &Expr,
-    ty: &TypeExpr,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<String, EmitError> {
-    let dst_swift = swift_type(ty, ctx)?;
-    let dst_base = ctx.resolve_base(ty);
-    if ctx.is_decimal(dst_base) {
-        if let Expr::FloatLit(v, raw, _) = expr {
-            return emit_swift_float_lit(*v, raw, false, Some(dst_base), ctx);
-        }
-        if let Expr::Unary {
-            op: UnaryOp::Neg,
-            expr: inner,
-            ..
-        } = expr
-            && let Expr::FloatLit(v, raw, _) = inner.as_ref()
-        {
-            return emit_swift_float_lit(*v, raw, true, Some(dst_base), ctx);
-        }
-    }
-    let Some(src_ty) = ctx.infer_expr_type(expr, locals) else {
-        return Err(unsupported(TARGET, format!("cast to `{ty}`")));
-    };
-    let src_base = ctx.resolve_base(&src_ty);
-    let inner = emit_swift_expr(expr, None, ctx, locals)?;
-    if src_base == dst_base {
-        return Ok(inner);
-    }
-    let (TypeExpr::Named(sn), TypeExpr::Named(dn)) = (src_base, dst_base) else {
-        return Err(unsupported(TARGET, format!("cast to `{ty}`")));
-    };
-    let src_int = IntWidth::from_type_name(sn);
-    let dst_int = IntWidth::from_type_name(dn);
-    let src_flt = matches!(sn.as_str(), "Float" | "Float32" | "Float64");
-    let dst_flt = matches!(dn.as_str(), "Float" | "Float32" | "Float64");
-    match (src_int, dst_int, sn.as_str(), dn.as_str()) {
-        (Some(sw), Some(dw), _, _) if sw == dw => Ok(inner),
-        (Some(_), Some(_), _, _) => Ok(format!("{dst_swift}(exactly: ({inner}))!")),
-        (_, Some(_), "Float" | "Float32" | "Float64", _) => {
-            Ok(format!("{dst_swift}(({inner}))"))
-        }
-        (_, Some(_), "Decimal", _) => Ok(format!("salDecToInt(({inner}), {dst_swift}.self)")),
-        (Some(_), _, _, "Decimal") => Ok(format!("salCheckDec(Decimal(({inner})))")),
-        (_, _, "Decimal", _) if dst_flt => {
-            Ok(format!("{dst_swift}(truncating: NSDecimalNumber(decimal: ({inner})))"))
-        }
-        (_, _, _, "Decimal") if src_flt => Ok(format!("salFloatToDec(Double(({inner})))")),
-        (Some(_), _, _, _) if dst_flt => Ok(format!("{dst_swift}(({inner}))")),
-        _ if src_flt && dst_flt => Ok(format!("{dst_swift}(({inner}))")),
-        _ => Err(unsupported(TARGET, format!("cast from `{sn}` to `{dn}`"))),
-    }
-}
-
-fn emit_swift_checked_int(width: IntWidth, operation: &str) -> String {
-    let ty = swift_int_name(width);
-    format!(
-        "({{ (checked: (partialValue: {ty}, overflow: Bool)) in precondition(!checked.overflow, \"SAL integer overflow\"); return checked.partialValue }})({operation})"
-    )
-}
-
-// @sace-calls emit_swift_checked_int
-// @sace-calls swift_value_compare
-pub fn emit_swift_binary(
-    op: BinOp,
-    lhs: &Expr,
-    rhs: &Expr,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<String, EmitError> {
-    if matches!(op, BinOp::And | BinOp::Or) {
-        let l = emit_swift_expr(lhs, Some(&TypeExpr::named("Bool")), ctx, locals)?;
-        let r = emit_swift_expr(rhs, Some(&TypeExpr::named("Bool")), ctx, locals)?;
-        let tok = if op == BinOp::And { "&&" } else { "||" };
-        return Ok(format!("(({l}) {tok} ({r}))"));
-    }
-    let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, locals);
-    let l = emit_swift_expr(lhs, op_ty.as_ref(), ctx, locals)?;
-    let r = emit_swift_expr(rhs, op_ty.as_ref(), ctx, locals)?;
-    if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
-        match op {
-            BinOp::Add => return Ok(format!("salDecAdd({l}, {r})")),
-            BinOp::Sub => return Ok(format!("salDecSub({l}, {r})")),
-            BinOp::Mul => return Ok(format!("salDecMul({l}, {r})")),
-            BinOp::Div | BinOp::Rem => {
-                return Err(unsupported(TARGET, format!("Decimal operator `{op}`")));
-            }
-            _ => {}
-        }
-    }
-    if matches!(op, BinOp::Div | BinOp::Rem)
-        && !op_ty.as_ref().is_some_and(|t| {
-            matches!(
-                ctx.resolve_base(t),
-                TypeExpr::Named(n) if matches!(n.as_str(), "Float" | "Float32" | "Float64")
-            )
-        })
-    {
-        let helper = if op == BinOp::Div { "salDiv" } else { "salRem" };
-        return Ok(format!("{helper}({l}, {r})"));
-    }
-    if let Some(width) = op_ty.as_ref().and_then(|ty| ctx.int_width(ty)) {
-        // Swift diagnoses a guaranteed overflow in a literal operator at compile
-        // time. Reporting overflow explicitly keeps SAL's runtime fault semantics.
-        let method = match op {
-            BinOp::Add => Some(format!("addingReportingOverflow({r})")),
-            BinOp::Sub => Some(format!("subtractingReportingOverflow({r})")),
-            BinOp::Mul => Some(format!("multipliedReportingOverflow(by: {r})")),
-            _ => None,
+/// Fails closed when two arguments of one call overlap (one field path a prefix of the other)
+/// and at least one is an `edit` place or a `take` (by the callee's parameter `modes`; a `take`
+/// moves its whole root variable): Swift forbids overlapping `inout` access, and SAL forbids
+/// reading a value moved in the same call.
+// @sace-calls local_path
+fn check_aliasing(args: &[MirArg], modes: &[ParamMode]) -> Result<(), EmitError> {
+    let mut seen: Vec<(Vec<&str>, bool)> = Vec::with_capacity(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let (mut path, mode) = match arg {
+            MirArg::Place(p) => (std::iter::once(p.local.as_str()).chain(p.fields.iter().map(String::as_str)).collect(), ParamMode::Edit),
+            MirArg::Value(v) => match local_path(v) {
+                Some(path) => (path, modes.get(i).copied().unwrap_or(ParamMode::Read)),
+                None => continue,
+            },
         };
-        if let Some(method) = method {
-            return Ok(emit_swift_checked_int(width, &format!("({l}).{method}")));
+        if mode == ParamMode::Take {
+            path.truncate(1);
         }
+        let exclusive = mode != ParamMode::Read;
+        if seen.iter().any(|(prev, prev_excl)| (exclusive || *prev_excl) && prev.iter().zip(&path).all(|(a, b)| a == b)) {
+            return Err(unsupported(TARGET, format!("aliased `edit` / `take` argument `{}`", path.join("."))));
+        }
+        seen.push((path, exclusive));
     }
-    if let Some(cmp) = super::swift_p111::swift_value_compare(op, op_ty.as_ref(), &l, &r, ctx) {
-        return Ok(cmp);
-    }
-    let tok = match op {
-        BinOp::Add => "+",
-        BinOp::Sub => "-",
-        BinOp::Mul => "*",
-        BinOp::Div => "/",
-        BinOp::Rem => "%",
-        BinOp::Eq => "==",
-        BinOp::Ne => "!=",
-        BinOp::Lt => "<",
-        BinOp::Le => "<=",
-        BinOp::Gt => ">",
-        BinOp::Ge => ">=",
-        BinOp::And => "&&",
-        BinOp::Or => "||",
-        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => return Err(unsupported(TARGET, format!("bitwise `{op}`"))),
-    };
-    Ok(format!("(({l}) {tok} ({r}))"))
+    Ok(())
 }
 
-// @sace-calls emit_swift_checked_int
-// @sace-calls emit_swift_bit_not
-// @sace-calls emit_swift_bitwise
-// @sace-calls emit_swift_array_lit
-pub fn emit_swift_expr(
-    expr: &Expr,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<String, EmitError> {
-    match expr {
-        Expr::IntLit(n, _) => emit_swift_int_lit(*n, expected, ctx),
-        Expr::FloatLit(v, raw, _) => emit_swift_float_lit(*v, raw, false, expected, ctx),
-        Expr::BoolLit(b, _) => Ok(b.to_string()),
-        Expr::StrLit(s, _) => Ok(emit_swift_str_lit(s)),
-        Expr::Var(v, _) => {
-            if v == "Unit" {
-                return Ok("()".to_string());
+/// Runtime builtins the Swift printer lowers natively (UTF-8 text and exact `Decimal`).
+pub(super) const SWIFT_RUNTIME: [&str; 13] = [
+    "sal_rt_str_eq", "sal_rt_str_len", "sal_rt_str_byte_at", "sal_rt_str_concat", "sal_rt_dec_from_int",
+    "sal_rt_dec_from_scaled", "sal_rt_dec_add", "sal_rt_dec_sub", "sal_rt_dec_mul", "sal_rt_dec_eq",
+    "sal_rt_dec_lt", "sal_rt_dec_mantissa", "sal_rt_dec_scale",
+];
+
+/// Fail-closed error for a runtime builtin outside [`SWIFT_RUNTIME`], named as in SAL (`listNew`).
+// @sace-calls unsupported
+pub(super) fn swift_runtime_error(symbol: &str) -> EmitError {
+    let name = BUILTIN_SPECS.iter().find(|s| s.rt_symbol == symbol).map_or(symbol, |s| s.name);
+    let why = "runtime builtins other than text and `Decimal` need the SAL heap runtime, which source emitters do not link yet";
+    unsupported(TARGET, format!("call to `{name}`: {why}"))
+}
+
+impl FnCx<'_> {
+    // @sace-calls int_lit
+    // @sace-calls float_lit
+    // @sace-calls str_lit
+    // @sace-calls zero
+    // @sace-calls local
+    // @sace-calls swift_ident
+    // @sace-calls unary
+    // @sace-calls binary
+    // @sace-calls cast
+    // @sace-calls call
+    // @sace-calls runtime
+    // @sace-calls aggregate
+    // @sace-calls array_len
+    // @sace-calls view
+    // @sace-calls heap_error
+    pub(super) fn expr(&self, e: &MirExpr) -> Result<String, EmitError> {
+        Ok(match &e.kind {
+            MirExprKind::Int(n) => int_lit(&e.ty, *n)?,
+            MirExprKind::Float(v) => float_lit(&e.ty, *v),
+            MirExprKind::Bool(b) => b.to_string(),
+            MirExprKind::Str(s) => str_lit(s),
+            MirExprKind::DecLit(text) => format!("salDecLit(\"{text}\")"),
+            MirExprKind::Zero => self.zero(&e.ty)?,
+            MirExprKind::Local(n) => self.local(n),
+            MirExprKind::Field { base, field } => format!("{}.{}", self.expr(base)?, swift_ident(field)),
+            MirExprKind::Unary { op, operand } => self.unary(*op, operand)?,
+            MirExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs)?,
+            MirExprKind::Cast(inner) => self.cast(inner, &e.ty)?,
+            MirExprKind::Call { callee, args } => self.call(callee, args)?,
+            MirExprKind::Runtime { symbol, args, .. } => self.runtime(symbol, args)?,
+            MirExprKind::Record { .. } | MirExprKind::Variant { .. } => self.aggregate(e)?,
+            MirExprKind::ArrayLit(items) => {
+                let items: Result<Vec<String>, EmitError> = items.iter().map(|x| self.expr(x)).collect();
+                format!("[{}]", items?.join(", "))
             }
-            if !locals.contains_key(v)
-                && let Some(choice) = ctx.variants.get(v)
-            {
-                return Ok(format!("{}.{}", swift_ident(choice), swift_ident(v)));
+            MirExprKind::ArrayGet { array, index } => format!("({})[salIdx({}, {})]", self.expr(array)?, self.expr(index)?, array_len(&array.ty)?),
+            MirExprKind::Rotate { left, value, count } => format!("salRot({}, {}, left: {left})", self.expr(value)?, self.expr(count)?),
+            MirExprKind::View { op, args } => self.view(*op, args)?,
+            MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => return Err(heap_error("`own` / `unbox`")),
+        })
+    }
+
+    /// A `Bool` condition (integer conditions test `!= 0`).
+    // @sace-calls expr
+    pub(super) fn cond(&self, e: &MirExpr) -> Result<String, EmitError> {
+        let c = self.expr(e)?;
+        Ok(if e.ty == MirType::Bool { c } else { format!("(({c}) != 0)") })
+    }
+
+    /// `f(a, &place)` for a user function or extern.
+    // @sace-calls check_aliasing
+    // @sace-calls expr
+    // @sace-calls place
+    // @sace-calls type_ident
+    fn call(&self, callee: &str, args: &[MirArg]) -> Result<String, EmitError> {
+        let fns = self.mir.functions.iter().filter(|f| f.name == callee).map(|f| &f.params);
+        let params = fns.chain(self.mir.externs.iter().filter(|e| e.name == callee).map(|e| &e.params)).next();
+        let modes: Vec<ParamMode> = params.map_or_else(Vec::new, |ps| ps.iter().map(|p| p.mode).collect());
+        check_aliasing(args, &modes)?;
+        let rendered: Result<Vec<String>, EmitError> = args.iter().map(|a| match a {
+            MirArg::Value(v) => self.expr(v),
+            MirArg::Place(p) => Ok(format!("&{}", self.place(p))),
+        }).collect();
+        Ok(format!("{}({})", type_ident(callee), rendered?.join(", ")))
+    }
+
+    /// `Record(f: v, ..)` / `Choice.Variant(f: v, ..)` with fields in declaration order.
+    // @sace-calls expr
+    // @sace-calls type_ident
+    // @sace-calls swift_ident
+    fn aggregate(&self, e: &MirExpr) -> Result<String, EmitError> {
+        let (prefix, decl, given) = match &e.kind {
+            MirExprKind::Record { name, fields } => (type_ident(name), self.mir.records.get(name).map(|r| &r.fields), fields),
+            MirExprKind::Variant { choice, tag, fields } => {
+                let v = self.mir.choices.get(choice).and_then(|c| c.variants.iter().find(|v| v.tag == *tag));
+                let prefix = format!("{}.{}", type_ident(choice), v.map_or_else(String::new, |v| type_ident(&v.name)));
+                (prefix, v.map(|v| &v.fields), fields)
             }
-            Ok(swift_ident(v))
+            _ => return Err(unsupported(TARGET, "aggregate literal")),
+        };
+        let decl = decl.ok_or_else(|| unsupported(TARGET, format!("unknown aggregate `{prefix}`")))?;
+        if decl.is_empty() && matches!(e.kind, MirExprKind::Variant { .. }) {
+            return Ok(prefix);
         }
-        Expr::UnitWrap { expr, unit, .. } => {
-            let base = ctx
-                .units
-                .get(unit)
-                .ok_or_else(|| unsupported(TARGET, format!("unknown unit `{unit}`")))?;
-            let _ = swift_type(base, ctx)?;
-            emit_swift_expr(expr, Some(base), ctx, locals)
+        let mut parts = Vec::with_capacity(decl.len());
+        for f in decl {
+            let value = given.iter().find(|(n, _)| *n == f.name).ok_or_else(|| unsupported(TARGET, format!("missing field `{}` in `{prefix}`", f.name)))?;
+            parts.push(format!("{}: {}", swift_ident(&f.name), self.expr(&value.1)?));
         }
-        Expr::Cast { expr, ty, .. } => emit_swift_cast(expr, ty, ctx, locals),
-        Expr::Unary { op, expr, .. } => match op {
-            UnaryOp::Not => Ok(format!("!({})", emit_swift_expr(expr, None, ctx, locals)?)),
-            UnaryOp::BitNot => super::swift_p111::emit_swift_bit_not(expr, expected, ctx, locals),
-            UnaryOp::Neg => {
-                if let Expr::IntLit(n, _) = expr.as_ref() {
-                    let neg = n
-                        .checked_neg()
-                        .ok_or_else(|| unsupported(TARGET, "integer literal negation overflow"))?;
-                    return emit_swift_int_lit(neg, expected, ctx);
-                }
-                if let Expr::FloatLit(v, raw, _) = expr.as_ref() {
-                    return emit_swift_float_lit(*v, raw, true, expected, ctx);
-                }
-                let inner_ty = ctx.infer_expr_type(expr, locals).or_else(|| expected.cloned());
-                let inner = emit_swift_expr(expr, inner_ty.as_ref(), ctx, locals)?;
-                if inner_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
-                    Ok(format!("salCheckDec(-({inner}))"))
-                } else if let Some(width) = inner_ty.as_ref().and_then(|ty| ctx.int_width(ty)) {
-                    Ok(emit_swift_checked_int(
-                        width,
-                        &format!("({inner}).multipliedReportingOverflow(by: -1)"),
-                    ))
-                } else {
-                    Ok(format!("-({inner})"))
-                }
+        Ok(format!("{prefix}({})", parts.join(", ")))
+    }
+
+    /// The UTF-8 text and exact `Decimal` builtins; any other runtime builtin fails closed.
+    // @sace-calls expr
+    // @sace-calls swift_runtime_error
+    fn runtime(&self, symbol: &str, args: &[MirExpr]) -> Result<String, EmitError> {
+        let ops: Result<Vec<String>, EmitError> = args.iter().map(|a| self.expr(a)).collect();
+        Ok(match (symbol, ops?.as_slice()) {
+            ("sal_rt_str_eq", [a, b]) => format!("(({a}).utf8.elementsEqual(({b}).utf8))"),
+            ("sal_rt_str_len", [s]) => format!("Int64(({s}).utf8.count)"),
+            ("sal_rt_str_byte_at", [s, i]) => format!("salStrByteAt({s}, {i})"),
+            ("sal_rt_str_concat", [a, b]) => format!("(({a}) + ({b}))"),
+            ("sal_rt_dec_from_int", [v]) => format!("salCheckDec(Decimal(({v})))"),
+            ("sal_rt_dec_from_scaled", [m, s]) => format!("salDecFromScaled(({m}), ({s}))"),
+            ("sal_rt_dec_add", [a, b]) => format!("salDecAdd(({a}), ({b}))"),
+            ("sal_rt_dec_sub", [a, b]) => format!("salDecSub(({a}), ({b}))"),
+            ("sal_rt_dec_mul", [a, b]) => format!("salDecMul(({a}), ({b}))"),
+            ("sal_rt_dec_eq", [a, b]) => format!("(({a}) == ({b}))"),
+            ("sal_rt_dec_lt", [a, b]) => format!("(({a}) < ({b}))"),
+            ("sal_rt_dec_mantissa", [v]) => format!("salDecMantissa(({v}))"),
+            ("sal_rt_dec_scale", [v]) => format!("salDecScale(({v}))"),
+            _ => return Err(swift_runtime_error(symbol)),
+        })
+    }
+
+    /// `Slice<T>` views as `ArraySlice<T>` (bounds-checked by `salSubSlice` / `salSliceGet`).
+    // @sace-calls expr
+    // @sace-calls local_path
+    // @sace-calls heap_error
+    fn view(&self, op: ViewOp, args: &[MirExpr]) -> Result<String, EmitError> {
+        Ok(match (op, args) {
+            (ViewOp::AsSlice, [a]) if local_path(a).is_none() => {
+                return Err(unsupported(TARGET, TEMP_VIEW));
             }
-        },
-        Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => {
-            super::swift_p111::emit_swift_bitwise((*op, lhs, rhs), expected, ctx, locals)
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            emit_swift_binary(*op, lhs, rhs, expected, ctx, locals)
-        }
-        Expr::FieldAccess { base, field, .. } => {
-            let b = emit_swift_expr(base, None, ctx, locals)?;
-            Ok(format!("{b}.{}", swift_ident(field)))
-        }
-        Expr::Call { callee, args, .. } => emit_swift_call(callee, args, expected, ctx, locals),
-        Expr::MethodCall { method, .. } => {
-            Err(unsupported(TARGET, format!("method call `.{method}(...)`")))
-        }
-        Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
-        Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
-        Expr::If { .. } | Expr::Match { .. } => Err(unsupported(TARGET, "if/match expressions")),
-        Expr::ArrayLit { elements, .. } => super::swift_p111::emit_swift_array_lit(elements, expected, ctx, locals),
+            (ViewOp::AsSlice, [a]) if matches!(a.ty, MirType::Array(..)) => format!("({})[...]", self.expr(a)?),
+            (ViewOp::SubSlice, [s, lo, hi]) => format!("salSubSlice({}, {}, {})", self.expr(s)?, self.expr(lo)?, self.expr(hi)?),
+            (ViewOp::SliceGet, [s, i]) => format!("salSliceGet({}, Int64({}))", self.expr(s)?, self.expr(i)?),
+            (ViewOp::SliceLength, [s]) => format!("Int64(({}).count)", self.expr(s)?),
+            (ViewOp::AsSlice, _) => return Err(heap_error("`asSlice` over a non-Array")),
+            _ => return Err(heap_error("`StrSlice` views")),
+        })
+    }
+
+    /// The all-zero value of `ty` (a fallthrough default or a branch result before its arm).
+    // @sace-calls int_name
+    // @sace-calls swift_ty
+    // @sace-calls type_ident
+    // @sace-calls swift_ident
+    // @sace-calls heap_error
+    pub(super) fn zero(&self, ty: &MirType) -> Result<String, EmitError> {
+        let fields = |prefix: String, fs: &[crate::mir::MirField]| -> Result<String, EmitError> {
+            let parts: Result<Vec<String>, EmitError> = fs.iter().map(|f| Ok(format!("{}: {}", swift_ident(&f.name), self.zero(&f.ty)?))).collect();
+            Ok(format!("{prefix}({})", parts?.join(", ")))
+        };
+        Ok(match ty {
+            MirType::Int(w) => format!("{}(0)", int_name(*w)),
+            MirType::Float32 => "Float(0)".to_string(),
+            MirType::Float64 => "Double(0)".to_string(),
+            MirType::Decimal => "Decimal(0)".to_string(),
+            MirType::Bool => "false".to_string(),
+            MirType::String => "\"\"".to_string(),
+            MirType::Unit => "()".to_string(),
+            MirType::Record(n) => fields(type_ident(n), self.mir.records.get(n).map_or(&[], |r| r.fields.as_slice()))?,
+            MirType::Choice(n) => match self.mir.choices.get(n).and_then(|c| c.variants.first()) {
+                Some(v) if v.fields.is_empty() => format!("{}.{}", type_ident(n), type_ident(&v.name)),
+                Some(v) => fields(format!("{}.{}", type_ident(n), type_ident(&v.name)), &v.fields)?,
+                None => return Err(unsupported(TARGET, format!("empty choice `{n}`"))),
+            },
+            MirType::Array(elem, len) => format!("Array(repeating: {}, count: {len})", self.zero(elem)?),
+            MirType::Slice(elem) => format!("ArraySlice<{}>()", swift_ty(elem)?),
+            MirType::Bytes => "[UInt8]()".to_string(),
+            other => return Err(heap_error(&format!("`{other:?}`"))),
+        })
+    }
+}
+
+/// The length of a fixed-size array type.
+fn array_len(ty: &MirType) -> Result<usize, EmitError> {
+    match ty {
+        MirType::Array(_, len) => Ok(*len),
+        other => Err(unsupported(TARGET, format!("array access on `{other:?}`"))),
     }
 }

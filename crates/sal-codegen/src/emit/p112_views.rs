@@ -11,21 +11,12 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{EmitContext, unsupported};
 use super::EmitError;
-use super::p111_walk::Node;
-use sal_core::ast::{CallArg, Expr, Item, TypeExpr};
-use std::collections::BTreeMap;
-
-/// Emits one operand: `(expr, expected type, whether a borrowed place is wanted)`.
-pub(super) type EmitOperand<'a> = dyn FnMut(&Expr, Option<&TypeExpr>, bool) -> Result<String, EmitError> + 'a;
+use super::common::unsupported;
+use sal_core::ast::Expr;
 
 /// The slice builtins every view-capable emitter lowers.
 pub(super) const VIEW_CALLS: [&str; 4] = ["asSlice", "subSlice", "sliceGet", "sliceLength"];
-
-/// UTF-8 text builtins monomorphization emits for `String` `==`, ordering and `hash`; the
-/// Rust / Swift / Kotlin / JavaScript emitters lower them next to the views.
-pub(super) const TEXT_CALLS: [&str; 3] = ["stringEquals", "stringLength", "stringByteAt"];
 
 /// Fails closed unless `asSlice` borrows a variable or field (`x`, `x.a`), exactly the operands
 /// the checker admits: a view over an rvalue array would dangle once its C11 compound literal's
@@ -35,11 +26,6 @@ pub(super) fn require_view_place(target: &'static str, array: &Expr) -> Result<(
         return Ok(());
     }
     Err(unsupported(target, "`asSlice` over a temporary array (bind it with `let` and borrow the variable)"))
-}
-
-/// True for a slice or text builtin handled by [`emit_view_call`].
-pub(super) fn is_view_or_text(callee: &str) -> bool {
-    VIEW_CALLS.contains(&callee) || TEXT_CALLS.contains(&callee)
 }
 
 /// Rust view helpers (they diverge through the emitted `sal_trap`).
@@ -78,21 +64,6 @@ function salSliceGet(s, i) {\n\
   if (!(k >= 0 && k < s.n)) throw new RangeError('SAL slice index out of bounds');\n\
   return s.b[s.o + k];\n}\n\
 function salUtf8(s) { return new TextEncoder().encode(s); }\n";
-
-/// True when any function body or contract calls a slice or text builtin.
-// @sace-calls is_view_or_text
-// @sace-calls walk_fn
-pub(super) fn uses_views(items: &[&Item]) -> bool {
-    let mut found = false;
-    for item in items {
-        if let Item::Fn(f) = item {
-            super::p112::walk_fn(f, &mut |node| {
-                found |= matches!(node, Node::Expr(Expr::Call { callee, .. }) if is_view_or_text(callee));
-            });
-        }
-    }
-    found
-}
 
 /// `code` plus the Swift / Kotlin / JavaScript view helpers when `uses` (C11 and Rust register
 /// theirs with their own helper sets).
@@ -150,81 +121,4 @@ pub(super) fn render_view(target: &str, callee: &str, ops: &[String], c_slice: &
         },
         _ => return None,
     })
-}
-
-fn int_ty() -> TypeExpr {
-    TypeExpr::named("Int")
-}
-
-/// `stringEquals` / `stringLength` / `stringByteAt` (UTF-8 bytes, bounds-checked through the
-/// view helpers) over rendered operands.
-fn render_text(target: &str, callee: &str, ops: &[String]) -> Option<String> {
-    Some(match (target, callee, ops) {
-        ("js", "stringEquals", [a, b]) => format!("(({a}) === ({b}))"),
-        ("swift", "stringEquals", [a, b]) => format!("(({a}).utf8.elementsEqual(({b}).utf8))"),
-        (_, "stringEquals", [a, b]) => format!("(({a}) == ({b}))"),
-        ("rust", "stringLength", [s]) => format!("(({s}).len() as i64)"),
-        ("swift", "stringLength", [s]) => format!("Int64(({s}).utf8.count)"),
-        ("kotlin", "stringLength", [s]) => format!("({s}).toByteArray(Charsets.UTF_8).size.toLong()"),
-        ("js", "stringLength", [s]) => format!("BigInt(salUtf8({s}).length)"),
-        ("rust", "stringByteAt", [s, i]) => format!("i64::from(sal_slice_get(({s}).as_bytes(), ({i}) as i64))"),
-        ("swift", "stringByteAt", [s, i]) => format!("Int64(salSliceGet(ArraySlice(Array(({s}).utf8)), Int64({i})))"),
-        ("kotlin", "stringByteAt", [s, i]) => format!("(salSliceGet(({s}).toByteArray(Charsets.UTF_8).asList(), ({i}).toLong()).toLong() and 0xFFL)"),
-        ("js", "stringByteAt", [s, i]) => format!("BigInt(salSliceGet(salSlice(salUtf8({s})), {i}))"),
-        _ => return None,
-    })
-}
-
-/// A slice builtin for the Rust / Swift / Kotlin / JavaScript emitters (`None` for any other
-/// callee): the view operand first, then integer operands typed as `Int` when untyped.
-// @sace-calls int_ty
-// @sace-calls render_text
-// @sace-calls render_view
-// @sace-calls array_parts
-// @sace-calls typed_or
-// @sace-calls require_int
-// @sace-calls require_view_place
-pub(super) fn emit_view_call(
-    target: &'static str,
-    callee: &str,
-    args: &[CallArg],
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-    emit: &mut EmitOperand<'_>,
-) -> Option<Result<String, EmitError>> {
-    if TEXT_CALLS.contains(&callee) {
-        let (text, int) = (TypeExpr::named("String"), int_ty());
-        let ops: Result<Vec<String>, EmitError> = args
-            .iter()
-            .enumerate()
-            .map(|(k, a)| emit(&a.expr, Some(if callee == "stringByteAt" && k == 1 { &int } else { &text }), false))
-            .collect();
-        return Some(ops.and_then(|ops| {
-            render_text(target, callee, &ops).ok_or_else(|| unsupported(target, format!("`{callee}` with {} operand(s)", args.len())))
-        }));
-    }
-    if !VIEW_CALLS.contains(&callee) {
-        return None;
-    }
-    let int = int_ty();
-    let mut run = || -> Result<String, EmitError> {
-        let mut ops = Vec::with_capacity(args.len());
-        for (k, arg) in args.iter().enumerate() {
-            if k > 0 {
-                let ty = ctx.typed_or(&arg.expr, &int, locals);
-                ctx.require_int(&ty, target, "slice index")?;
-                ops.push(emit(&arg.expr, Some(&ty), false)?);
-            } else if callee == "asSlice" {
-                require_view_place(target, &arg.expr)?;
-                if ctx.infer_expr_type(&arg.expr, locals).and_then(|t| ctx.array_parts(&t)).is_none() {
-                    return Err(unsupported(target, "`asSlice` over a non-Array (List-backed views need the SAL heap runtime)"));
-                }
-                ops.push(emit(&arg.expr, None, true)?);
-            } else {
-                ops.push(emit(&arg.expr, None, false)?);
-            }
-        }
-        render_view(target, callee, &ops, "", 0).ok_or_else(|| unsupported(target, format!("`{callee}` with {} operand(s)", args.len())))
-    };
-    Some(run())
 }

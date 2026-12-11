@@ -148,8 +148,11 @@ end
     assert!(sub_i32.contains("bitcast<u32>") && sub_i32.contains("0x80000000u"), "{sub_i32}");
     let neg_i32 = helper_block(&wgsl, "fn sal_neg_i32(a: i32) -> i32");
     assert!(neg_i32.contains("bitcast<u32>") && neg_i32.contains("0x80000000u"), "{neg_i32}");
-    assert!(wgsl.contains("sal_mul_i32(i32(46341), i32(46341))"), "{wgsl}");
-    assert!(wgsl.contains("sal_mul_i32(i32(-2147483648), i32(-1))"), "{wgsl}");
+    // Overflowing constant products are never folded: they still trap through the helper.
+    assert!(wgsl.contains("sal_mul_i32(46341, 46341)"), "{wgsl}");
+    assert!(wgsl.contains("sal_mul_i32(-2147483648, -1)"), "{wgsl}");
+    assert!(wgsl.contains("acc = sal_mul_i32(acc, b);"), "{wgsl}");
+    assert!(wgsl.contains("var<private> sal_fault: u32 = 0u;"), "{wgsl}");
 }
 
 #[test]
@@ -170,8 +173,11 @@ end
     assert!(rem_i32.contains("bitcast<u32>(a) == 0x80000000u && b == -1i"), "{rem_i32}");
     assert!(rem_i32.contains("let q: i32 = a / b;"), "{rem_i32}");
     assert!(rem_i32.contains("return a - q * b;"), "{rem_i32}");
-    assert!(wgsl.contains("sal_rem_i32(i32(-17), i32(5))"), "{wgsl}");
-    assert!(wgsl.contains("sal_rem_i32(i32(17), i32(-5))"), "{wgsl}");
+    // SAL-MIR folds the constant remainders with truncating semantics; `a % b` uses the helper.
+    assert!(wgsl.contains("let r1: i32 = -2;"), "{wgsl}");
+    assert!(wgsl.contains("let r2: i32 = 2;"), "{wgsl}");
+    assert!(wgsl.contains("let r3: i32 = -2;"), "{wgsl}");
+    assert!(wgsl.contains("sal_rem_i32(a, b)"), "{wgsl}");
 }
 
 #[test]
@@ -204,7 +210,7 @@ end
     assert!(wgsl.contains("uMax = 2147483648u;"), "{wgsl}");
     assert!(wgsl.contains("BoxU32(4294967295u)"), "{wgsl}");
     assert!(wgsl.contains("takeU32(4294967295u)"), "{wgsl}");
-    assert!(wgsl.contains("u32(4294967295u)"), "{wgsl}");
+    assert!(wgsl.contains("let d: u32 = 4294967295u;"), "{wgsl}");
     assert!(wgsl.contains("(x == 4294967295u)"), "{wgsl}");
     assert!(wgsl.contains("(uMax < 2147483648u)"), "{wgsl}");
     assert!(wgsl.contains("return 4294967295u;"), "{wgsl}");
@@ -233,7 +239,8 @@ end
     assert!(div_f32.contains("bitcast<f32>(0x7fc00000u)"), "{div_f32}");
     assert!(div_f32.contains("bitcast<f32>(0x7f800000u)"), "{div_f32}");
     assert!(div_f32.contains("bitcast<f32>(0xff800000u)"), "{div_f32}");
-    assert!(wgsl.contains("let nan: f32 = sal_div_f32(0.0, 0.0);"), "{wgsl}");
+    // SAL-MIR folds `0.0 / 0.0` to the exact quiet-NaN bits; `a / b` still uses `sal_div_f32`.
+    assert!(wgsl.contains("let nan: f32 = bitcast<f32>(0x7fc00000u);"), "{wgsl}");
     assert!(wgsl.contains("return sal_f32_to_i32(nan);"), "{wgsl}");
     assert!(wgsl.contains("return sal_div_f32(a, b);"), "{wgsl}");
 

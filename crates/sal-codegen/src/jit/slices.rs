@@ -1,289 +1,223 @@
-//! Zero-copy, non-escaping `Slice<T>` and `StrSlice` views as a synthetic 4-word record
-//! `{ base, start, len, kind }`: `kind` 0 views a fixed-size array in memory (`base` is its
-//! address), 1 a `List<T>` handle and 2 a `String` handle. Every element access is bounds
-//! checked against the view (trapping on `i < 0 || i >= len`), sub-views on
-//! `start < 0 || stop < start || stop > len`; no operation allocates.
+//! Zero-allocation `Slice<T>` / `StrSlice` views in Cranelift IR (the `SAL-MIR` layout).
+//!
+//! A slice is three words `{base, len, list}`: over an inline array `list == 0` and `base` is
+//! the address of element 0; over a `List` handle `base` is the first list index. A string
+//! view is `{string handle, start, len}`. `subSlice` / `strSubSlice` trap unless
+//! `0 <= start <= stop <= len`; element reads trap unless `0 <= i < len` (one unsigned compare
+//! of the widened index), all with `TRAP_BOUNDS` like array bounds.
 
-use super::lower::{FnLowerer, RecordFieldLayout, RecordLayout};
-use super::src_types::slice_elem;
-use super::{ClifScalar, JitError, JitType, clif_type_of, jit_type_of};
+use super::JitError;
+use super::lower::FnLowerer;
+use crate::mir::{MirExpr, MirExprKind, MirType, TRAP_BOUNDS, ViewOp};
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, TrapCode, Value, types};
+use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module as ClifModule;
-use sal_core::ast::{CallArg, Expr, TypeExpr};
-use sal_core::numeric::IntWidth;
-use std::collections::BTreeMap;
-
-/// Name of the synthetic record laying out every `Slice<T>` / `StrSlice` value.
-pub(crate) const SLICE_RECORD: &str = "__sal_slice";
-
-const BASE: i32 = 0;
-const START: i32 = 8;
-const LEN: i32 = 16;
-const KIND: i32 = 24;
-const KIND_ARRAY: i64 = 0;
-const KIND_LIST: i64 = 1;
-const KIND_STRING: i64 = 2;
-
-/// The 32-byte layout of [`SLICE_RECORD`].
-pub(crate) fn slice_layout() -> RecordLayout {
-    let word = |offset| RecordFieldLayout { offset, kind: JitType::Scalar(ClifScalar::Int(IntWidth::Int64)) };
-    let field_offsets: BTreeMap<String, RecordFieldLayout> =
-        [("base", BASE), ("start", START), ("len", LEN), ("kind", KIND)].into_iter().map(|(n, o)| (n.to_string(), word(o))).collect();
-    RecordLayout { field_offsets, size_bytes: 32 }
-}
-
-/// True for the view-producing builtins (whose value is a [`SLICE_RECORD`]).
-pub(crate) fn is_view_ctor(callee: &str) -> bool {
-    matches!(callee, "asSlice" | "subSlice" | "asStrSlice" | "strSubSlice")
-}
-
-/// True for `Slice<T>` / `StrSlice`.
-pub(crate) fn is_view_type(ty: &TypeExpr) -> bool {
-    matches!(ty, TypeExpr::Named(n) if n == "StrSlice") || slice_elem(ty).is_some()
-}
 
 impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
-    fn store_word(&mut self, val: Value, dst: Value, off: i32) {
-        self.builder.ins().store(MemFlagsData::trusted(), val, dst, off);
+    /// The three words of the view at `addr`.
+    fn view_words(&mut self, addr: Value) -> [Value; 3] {
+        [self.load_word(addr, 0), self.load_word(addr, 8), self.load_word(addr, 16)]
     }
 
-    fn load_word(&mut self, src: Value, off: i32) -> Value {
-        self.builder.ins().load(types::I64, MemFlagsData::trusted(), src, off)
-    }
-
-    /// An `Int` / `Int32` / `UInt32` operand widened to `i64`.
-    fn view_index(&mut self, expr: &Expr) -> Result<Value, JitError> {
-        let (val, scalar) = self.lower_scalar_expr_hint(expr, Some(ClifScalar::Int(IntWidth::Int64)))?;
-        match scalar {
-            ClifScalar::Int(_) => Ok(super::numeric::widen_int_to_i64(self.builder, val, scalar)),
-            other => self.err(format!("slice index must be an integer, got {other:?}")),
+    fn store_view(&mut self, dst: Value, words: [Value; 3]) {
+        for (off, w) in [0, 8, 16].into_iter().zip(words) {
+            self.store(w, dst, off);
         }
     }
 
-    /// Address of a view value (a local view in place, any other view in a temporary).
-    // @sace-calls own_temp_agg
-    fn view_addr(&mut self, expr: &Expr) -> Result<Value, JitError> {
-        self.own_temp_agg(expr, &JitType::Record(SLICE_RECORD.to_string()))
+    /// Trap unless `0 <= start <= stop <= len`.
+    fn check_range(&mut self, start: Value, stop: Value, len: Value) {
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, start, 0);
+        let rev = self.b.ins().icmp(IntCC::SignedGreaterThan, start, stop);
+        let past = self.b.ins().icmp(IntCC::SignedGreaterThan, stop, len);
+        let bad = self.b.ins().bor(neg, rev);
+        let bad = self.b.ins().bor(bad, past);
+        self.trap_if(bad, TRAP_BOUNDS);
     }
 
-    /// Writes the view built by `asSlice` / `subSlice` / `asStrSlice` / `strSubSlice` to `dst`.
-    // @sace-calls array_base
-    // @sace-calls infer_type
-    // @sace-calls load_word
-    // @sace-calls rt_plain
-    // @sace-calls store_word
-    // @sace-calls view_addr
+    /// View operand `s` (its address) and the widened index `i`, trapping unless `i` is below
+    /// the view's length word `len_word`.
+    fn view_index(&mut self, s: &MirExpr, i: &MirExpr, len_word: i32) -> Result<(Value, Value), JitError> {
+        let addr = self.agg_ptr(s)?;
+        let raw = self.scalar(i)?;
+        let idx = self.widen_i64(raw, &i.ty);
+        let len = self.load_word(addr, len_word * 8);
+        let oob = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+        self.trap_if(oob, TRAP_BOUNDS);
+        Ok((addr, idx))
+    }
+
+    /// The pointer base word of an array-backed view.
+    fn view_base(&mut self, addr: Value) -> Value {
+        let w = self.load_word(addr, 0);
+        if self.env.ptr_ty == types::I64 { w } else { self.b.ins().ireduce(self.env.ptr_ty, w) }
+    }
+
+    /// A pointer as one 64-bit view word.
+    fn ptr_word(&mut self, p: Value) -> Value {
+        if self.env.ptr_ty == types::I64 { p } else { self.b.ins().uextend(types::I64, p) }
+    }
+
     // @sace-calls view_index
-    pub(crate) fn lower_view_into(&mut self, callee: &str, args: &[CallArg], dst: Value) -> Result<(), JitError> {
-        let Some(first) = args.first() else { return self.err(format!("`{callee}` needs an argument")) };
-        let (base, start, len, kind) = match callee {
-            "asSlice" => match self.infer_type(&first.expr).map(|t| self.base_type(&t)) {
-                Some(TypeExpr::Array { size, .. }) => {
-                    let (addr, _) = self.array_base(&first.expr, true)?;
-                    let addr = if self.env.ptr_ty == types::I64 { addr } else { self.builder.ins().uextend(types::I64, addr) };
-                    let len = self.builder.ins().iconst(types::I64, i64::try_from(size).unwrap_or(i64::MAX));
-                    (addr, None, len, KIND_ARRAY)
-                }
-                Some(TypeExpr::Generic { name, .. }) if name == "List" => {
-                    let (h, _) = self.lower_scalar_expr(&first.expr)?;
-                    let len = self.rt_plain("sal_rt_list_len", &[h])?;
-                    (h, None, len, KIND_LIST)
-                }
-                other => return self.err(format!("`asSlice` of unsupported `{}`", other.map_or_else(|| "?".to_string(), |t| t.to_string()))),
-            },
-            "asStrSlice" => {
-                let (h, _) = self.lower_scalar_expr(&first.expr)?;
-                let len = self.rt_plain("sal_rt_str_len", &[h])?;
-                (h, None, len, KIND_STRING)
-            }
-            _ => {
-                let [_, lo, hi] = args else { return self.err(format!("`{callee}` expects 3 arguments")) };
-                let src = self.view_addr(&first.expr)?;
-                let (lo, hi) = (self.view_index(&lo.expr)?, self.view_index(&hi.expr)?);
-                let len = self.load_word(src, LEN);
-                let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, lo, 0);
-                let back = self.builder.ins().icmp(IntCC::SignedLessThan, hi, lo);
-                let over = self.builder.ins().icmp(IntCC::SignedGreaterThan, hi, len);
-                let bad = self.builder.ins().bor(neg, back);
-                let bad = self.builder.ins().bor(bad, over);
-                self.trap_if(bad, TrapCode::HEAP_OUT_OF_BOUNDS)?;
-                let (base, start, kind) = (self.load_word(src, BASE), self.load_word(src, START), self.load_word(src, KIND));
-                let start = self.builder.ins().iadd(start, lo);
-                let len = self.builder.ins().isub(hi, lo);
-                for (val, off) in [(base, BASE), (start, START), (len, LEN), (kind, KIND)] {
-                    self.store_word(val, dst, off);
-                }
-                return Ok(());
-            }
+    // @sace-calls view_base
+    /// Address of an aggregate `sliceGet` element (only array-backed slices hold aggregates).
+    pub fn slice_elem_ptr(&mut self, e: &MirExpr) -> Result<Value, JitError> {
+        let MirExprKind::View { op: ViewOp::SliceGet, args } = &e.kind else {
+            return self.err("expected `sliceGet`");
         };
-        let start = start.unwrap_or_else(|| self.builder.ins().iconst(types::I64, 0));
-        let kind = self.builder.ins().iconst(types::I64, kind);
-        for (val, off) in [(base, BASE), (start, START), (len, LEN), (kind, KIND)] {
-            self.store_word(val, dst, off);
+        let [s, i] = args.as_slice() else { return self.err("`sliceGet` expects 2 operands") };
+        let (addr, idx) = self.view_index(s, i, 1)?;
+        let base = self.view_base(addr);
+        let stride = self.mir().size_of(&e.ty);
+        Ok(self.index_addr(base, idx, stride))
+    }
+
+    // @sace-calls check_range
+    // @sace-calls view_base
+    // @sace-calls ptr_word
+    /// `subSlice` of the view at `addr` into `dst`: range check, then the shifted base (bytes
+    /// over an array, list indices over a list) with `len = stop - start` and the same list.
+    fn sub_slice_into(&mut self, elem: &MirType, addr: Value, start: Value, stop: Value, dst: Value) {
+        let (count, list) = (self.load_word(addr, 8), self.load_word(addr, 16));
+        self.check_range(start, stop, count);
+        let len = self.b.ins().isub(stop, start);
+        let first = self.load_word(addr, 0);
+        let stride = i64::from(self.mir().size_of(elem));
+        let bytes = self.b.ins().imul_imm_s(start, stride);
+        let is_array = self.b.ins().icmp_imm_s(IntCC::Equal, list, 0);
+        let step = self.b.ins().select(is_array, bytes, start);
+        let from = self.b.ins().iadd(first, step);
+        self.store_view(dst, [from, len, list]);
+    }
+
+    // @sace-calls view_words
+    // @sace-calls store_view
+    // @sace-calls check_range
+    // @sace-calls sub_slice_into
+    // @sace-calls slice_elem_ptr
+    /// Materialize a view-valued operation (or an aggregate slice element) into `dst`.
+    pub fn view_agg_into(&mut self, e: &MirExpr, dst: Value) -> Result<(), JitError> {
+        let MirExprKind::View { op, args } = &e.kind else { return self.err("expected a view operation") };
+        match (op, args.as_slice()) {
+            (ViewOp::AsSlice, [src]) => {
+                if let MirType::Array(_, len) = &src.ty {
+                    let ptr = self.agg_ptr(src)?;
+                    let base = self.ptr_word(ptr);
+                    let count = self.b.ins().iconst(types::I64, i64::try_from(*len).unwrap_or(i64::MAX));
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    self.store_view(dst, [base, count, zero]);
+                } else {
+                    let list = self.scalar(src)?;
+                    let count = self.rt("sal_rt_list_len", &[list])?;
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    self.store_view(dst, [zero, count, list]);
+                }
+            }
+            (ViewOp::StrSubSlice, [view, lo, hi]) => {
+                let addr = self.agg_ptr(view)?;
+                let (start, stop) = (self.scalar(lo)?, self.scalar(hi)?);
+                let [w0, w1, w2] = self.view_words(addr);
+                self.check_range(start, stop, w2);
+                let len = self.b.ins().isub(stop, start);
+                let from = self.b.ins().iadd(w1, start);
+                self.store_view(dst, [w0, from, len]);
+            }
+            (ViewOp::SubSlice, [view, lo, hi]) => {
+                let MirType::Slice(elem) = &view.ty else { return self.err("`subSlice` of a non-slice") };
+                let addr = self.agg_ptr(view)?;
+                let (start, stop) = (self.scalar(lo)?, self.scalar(hi)?);
+                self.sub_slice_into(elem, addr, start, stop, dst);
+            }
+            (ViewOp::AsStrSlice, [text]) => {
+                let text = self.scalar(text)?;
+                let count = self.rt("sal_rt_str_len", &[text])?;
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.store_view(dst, [text, zero, count]);
+            }
+            (ViewOp::SliceGet, _) => {
+                let src = self.slice_elem_ptr(e)?;
+                self.copy_bytes(src, dst, self.mir().size_of(&e.ty));
+            }
+            _ => return self.err(format!("view `{op:?}` does not produce {:?}", e.ty)),
         }
         Ok(())
     }
 
-    /// Bounds-checks `index` against view `src`, returning `(base, absolute index)`.
-    // @sace-calls load_word
     // @sace-calls view_index
-    fn view_element(&mut self, src: Value, index: &Expr) -> Result<(Value, Value), JitError> {
-        let i = self.view_index(index)?;
-        let len = self.load_word(src, LEN);
-        let oob = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, i, len);
-        self.trap_if(oob, TrapCode::HEAP_OUT_OF_BOUNDS)?;
-        let start = self.load_word(src, START);
-        Ok((self.load_word(src, BASE), self.builder.ins().iadd(start, i)))
-    }
-
-    /// `sliceLength`, `strSliceLength`, `sliceGet`, `strSliceByteAt` and `strSliceEquals`.
-    // @sace-calls infer_type
-    // @sace-calls load_word
-    // @sace-calls lower_slice_get
-    // @sace-calls lower_str_view_eq
-    // @sace-calls rt_checked
-    // @sace-calls view_addr
-    // @sace-calls view_element
-    pub(crate) fn lower_view_scalar(&mut self, callee: &str, args: &[CallArg]) -> Result<(Value, ClifScalar), JitError> {
-        let int = ClifScalar::Int(IntWidth::Int64);
-        match (callee, args) {
-            ("sliceLength" | "strSliceLength", [s]) => {
-                let src = self.view_addr(&s.expr)?;
-                Ok((self.load_word(src, LEN), int))
+    // @sace-calls view_words
+    // @sace-calls view_base
+    // @sace-calls str_view_equals
+    /// A scalar view operation: lengths, element / byte reads, and `strSliceEquals`.
+    pub fn view_scalar(&mut self, e: &MirExpr) -> Result<Value, JitError> {
+        let MirExprKind::View { op, args } = &e.kind else { return self.err("expected a view operation") };
+        match (op, args.as_slice()) {
+            (ViewOp::SliceLength | ViewOp::StrLength, [view]) => {
+                let addr = self.agg_ptr(view)?;
+                Ok(self.load_word(addr, if *op == ViewOp::SliceLength { 8 } else { 16 }))
             }
-            ("strSliceByteAt", [s, i]) => {
-                let src = self.view_addr(&s.expr)?;
-                let (base, at) = self.view_element(src, &i.expr)?;
-                Ok((self.rt_checked("sal_rt_str_byte_at", &[base, at])?, int))
+            (ViewOp::StrByteAt, [view, index]) => {
+                let (addr, idx) = self.view_index(view, index, 2)?;
+                let [text, start, _] = self.view_words(addr);
+                let at = self.b.ins().iadd(start, idx);
+                let byte = self.rt("sal_rt_str_byte_at", &[text, at])?;
+                self.check_rt_error()?;
+                Ok(byte)
             }
-            ("sliceGet", [s, i]) => {
-                let Some(elem) = self.infer_type(&s.expr).and_then(|t| slice_elem(&self.base_type(&t)).cloned()) else {
-                    return self.err("`sliceGet` of a value that is not a `Slice<T>`");
-                };
-                let src = self.view_addr(&s.expr)?;
-                let (base, at) = self.view_element(src, &i.expr)?;
-                self.lower_slice_get(src, base, at, &elem)
+            (ViewOp::SliceGet, [view, index]) => {
+                let (addr, idx) = self.view_index(view, index, 1)?;
+                let list = self.load_word(addr, 16);
+                let (arr_b, list_b, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let out = self.b.append_block_param(done, super::driver::scalar_type(&e.ty));
+                self.b.ins().brif(list, list_b, &[], arr_b, &[]);
+                self.b.switch_to_block(arr_b);
+                let base = self.view_base(addr);
+                let stride = self.mir().size_of(&e.ty);
+                let elem = self.index_addr(base, idx, stride);
+                let from_array = self.load(&e.ty, elem);
+                self.b.ins().jump(done, &[from_array.into()]);
+                self.b.switch_to_block(list_b);
+                let first = self.load_word(addr, 0);
+                let at = self.b.ins().iadd(first, idx);
+                let word = self.rt("sal_rt_list_get", &[list, at])?;
+                self.check_rt_error()?;
+                let from_list = self.narrow_i64(word, &e.ty);
+                self.b.ins().jump(done, &[from_list.into()]);
+                self.b.switch_to_block(done);
+                Ok(out)
             }
-            ("strSliceEquals", [a, b]) => {
-                let (a, b) = (self.view_addr(&a.expr)?, self.view_addr(&b.expr)?);
-                Ok((self.lower_str_view_eq(a, b)?, ClifScalar::Bool))
-            }
-            _ => self.err(format!("`{callee}`: unexpected arguments")),
+            (ViewOp::StrEquals, [lhs, rhs]) => self.str_view_equals(lhs, rhs),
+            _ => self.err(format!("view `{op:?}` is not a scalar {:?}", e.ty)),
         }
     }
 
-    /// Element `at` of a view over an array in memory (`kind` 0) or a `List<T>` handle.
-    // @sace-calls load_word
-    // @sace-calls rt_checked
-    // @sace-calls word_to_scalar
-    fn lower_slice_get(&mut self, src: Value, base: Value, at: Value, elem: &TypeExpr) -> Result<(Value, ClifScalar), JitError> {
-        let kind = jit_type_of(elem, self.env.units, self.env.records, self.env.choices);
-        let JitType::Scalar(scalar) = kind else {
-            return self.err(format!("`sliceGet` of aggregate elements `{elem}` is not supported natively yet"));
-        };
-        let (array, list, merge) = (self.builder.create_block(), self.builder.create_block(), self.builder.create_block());
-        let out = self.builder.append_block_param(merge, clif_type_of(scalar));
-        let tag = self.load_word(src, KIND);
-        let is_list = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, KIND_LIST);
-        self.builder.ins().brif(is_list, list, &[], array, &[]);
-        self.builder.switch_to_block(array);
-        self.builder.seal_block(array);
-        let stride = i64::from(self.agg_size(&kind));
-        let mut off = self.builder.ins().imul_imm_s(at, stride);
-        let mut ptr = base;
-        if self.env.ptr_ty != types::I64 {
-            off = self.builder.ins().ireduce(self.env.ptr_ty, off);
-            ptr = self.builder.ins().ireduce(self.env.ptr_ty, base);
-        }
-        let addr = self.builder.ins().iadd(ptr, off);
-        let val = self.builder.ins().load(clif_type_of(scalar), MemFlagsData::trusted(), addr, 0);
-        self.builder.ins().jump(merge, &[BlockArg::Value(val)]);
-        self.builder.switch_to_block(list);
-        self.builder.seal_block(list);
-        let word = self.rt_checked("sal_rt_list_get", &[base, at])?;
-        let val = self.word_to_scalar(word, scalar);
-        self.builder.ins().jump(merge, &[BlockArg::Value(val)]);
-        self.builder.switch_to_block(merge);
-        self.builder.seal_block(merge);
-        Ok((out, scalar))
-    }
-
-    /// Byte-wise equality of two string views (lengths first, then every byte).
-    // @sace-calls load_word
-    // @sace-calls rt_checked
-    pub(crate) fn lower_str_view_eq(&mut self, a: Value, b: Value) -> Result<Value, JitError> {
-        let (la, lb) = (self.load_word(a, LEN), self.load_word(b, LEN));
-        let (ha, hb, sa, sb) = (self.load_word(a, BASE), self.load_word(b, BASE), self.load_word(a, START), self.load_word(b, START));
-        let (header, body, step, done) =
-            (self.builder.create_block(), self.builder.create_block(), self.builder.create_block(), self.builder.create_block());
-        let i = self.builder.append_block_param(header, types::I64);
-        let result = self.builder.append_block_param(done, types::I64);
-        let (zero, one) = (self.builder.ins().iconst(types::I64, 0), self.builder.ins().iconst(types::I64, 1));
-        let same_len = self.builder.ins().icmp(IntCC::Equal, la, lb);
-        self.builder.ins().brif(same_len, header, &[BlockArg::Value(zero)], done, &[BlockArg::Value(zero)]);
-        self.builder.switch_to_block(header);
-        let more = self.builder.ins().icmp(IntCC::SignedLessThan, i, la);
-        self.builder.ins().brif(more, body, &[], done, &[BlockArg::Value(one)]);
-        self.builder.switch_to_block(body);
-        self.builder.seal_block(body);
-        let (ia, ib) = (self.builder.ins().iadd(sa, i), self.builder.ins().iadd(sb, i));
-        let x = self.rt_checked("sal_rt_str_byte_at", &[ha, ia])?;
-        let y = self.rt_checked("sal_rt_str_byte_at", &[hb, ib])?;
-        let eq = self.builder.ins().icmp(IntCC::Equal, x, y);
-        let zero = self.builder.ins().iconst(types::I64, 0);
-        self.builder.ins().brif(eq, step, &[], done, &[BlockArg::Value(zero)]);
-        self.builder.switch_to_block(step);
-        self.builder.seal_block(step);
-        let next = self.builder.ins().iadd_imm_s(i, 1);
-        self.builder.ins().jump(header, &[BlockArg::Value(next)]);
-        self.builder.seal_block(header);
-        self.builder.switch_to_block(done);
-        self.builder.seal_block(done);
-        Ok(result)
-    }
-
-    /// Element-wise equality of two `Slice<elem>` views over arrays or lists (lengths first);
-    /// their base pointers and start offsets are never compared.
-    // @sace-calls emit_scalar_eq
-    // @sace-calls load_word
-    // @sace-calls lower_slice_get
-    pub(crate) fn lower_slice_eq(&mut self, a: Value, b: Value, elem: &TypeExpr) -> Result<Value, JitError> {
-        let JitType::Scalar(scalar) = jit_type_of(elem, self.env.units, self.env.records, self.env.choices) else {
-            return self.err(format!("`assertEq` on slices of aggregate elements `{elem}` is not supported natively yet"));
-        };
-        let (la, lb) = (self.load_word(a, LEN), self.load_word(b, LEN));
-        let (header, body, step, done) =
-            (self.builder.create_block(), self.builder.create_block(), self.builder.create_block(), self.builder.create_block());
-        let i = self.builder.append_block_param(header, types::I64);
-        let result = self.builder.append_block_param(done, types::I64);
-        let (zero, one) = (self.builder.ins().iconst(types::I64, 0), self.builder.ins().iconst(types::I64, 1));
-        let same_len = self.builder.ins().icmp(IntCC::Equal, la, lb);
-        self.builder.ins().brif(same_len, header, &[BlockArg::Value(zero)], done, &[BlockArg::Value(zero)]);
-        self.builder.switch_to_block(header);
-        let more = self.builder.ins().icmp(IntCC::SignedLessThan, i, la);
-        self.builder.ins().brif(more, body, &[], done, &[BlockArg::Value(one)]);
-        self.builder.switch_to_block(body);
-        self.builder.seal_block(body);
-        let mut vals = Vec::with_capacity(2);
-        for view in [a, b] {
-            let (base, start) = (self.load_word(view, BASE), self.load_word(view, START));
-            let at = self.builder.ins().iadd(start, i);
-            vals.push(self.lower_slice_get(view, base, at, elem)?.0);
-        }
-        let &[x, y] = vals.as_slice() else {
-            return self.err("`assertEq` slice operands");
-        };
-        let eq = self.emit_scalar_eq(x, y, scalar)?;
-        let zero = self.builder.ins().iconst(types::I64, 0);
-        self.builder.ins().brif(eq, step, &[], done, &[BlockArg::Value(zero)]);
-        self.builder.switch_to_block(step);
-        self.builder.seal_block(step);
-        let next = self.builder.ins().iadd_imm_s(i, 1);
-        self.builder.ins().jump(header, &[BlockArg::Value(next)]);
-        self.builder.seal_block(header);
-        self.builder.switch_to_block(done);
-        self.builder.seal_block(done);
+    // @sace-calls view_words
+    /// `strSliceEquals(a, b)`: equal lengths, then a byte loop that stops at the first mismatch.
+    fn str_view_equals(&mut self, lhs: &MirExpr, rhs: &MirExpr) -> Result<Value, JitError> {
+        let (pa, pb) = (self.agg_ptr(lhs)?, self.agg_ptr(rhs)?);
+        let [ha, sa, la] = self.view_words(pa);
+        let [hb, sb, lb] = self.view_words(pb);
+        let index = self.b.declare_var(types::I64);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        self.b.def_var(index, zero);
+        let (head, body, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let result = self.b.append_block_param(done, types::I64);
+        let (yes, no) = (self.b.ins().iconst(types::I64, 1), self.b.ins().iconst(types::I64, 0));
+        let same = self.b.ins().icmp(IntCC::Equal, la, lb);
+        self.b.ins().brif(same, head, &[], done, &[no.into()]);
+        self.b.switch_to_block(head);
+        let cur = self.b.use_var(index);
+        let more = self.b.ins().icmp(IntCC::SignedLessThan, cur, la);
+        self.b.ins().brif(more, body, &[], done, &[yes.into()]);
+        self.b.switch_to_block(body);
+        let (ka, kb) = (self.b.ins().iadd(sa, cur), self.b.ins().iadd(sb, cur));
+        let byte_a = self.rt("sal_rt_str_byte_at", &[ha, ka])?;
+        let byte_b = self.rt("sal_rt_str_byte_at", &[hb, kb])?;
+        let next = self.b.ins().iadd_imm_s(cur, 1);
+        self.b.def_var(index, next);
+        let ne = self.b.ins().icmp(IntCC::NotEqual, byte_a, byte_b);
+        self.b.ins().brif(ne, done, &[no.into()], head, &[]);
+        self.b.switch_to_block(done);
+        self.check_rt_error()?;
         Ok(result)
     }
 }

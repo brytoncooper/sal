@@ -1,333 +1,250 @@
+//! Rust 2024 emitter over `SAL-MIR`: [`lower_for_emit`] + [`gate_mir`], then declarations and
+//! functions printed straight from the [`MirModule`] (MVS maps to `&T` / `&mut T` / `T`; only a
+//! function returning a `Slice` view names one lifetime `'a`), `-D warnings` clean under
+//! `#![forbid(unsafe_code)]`.
+
+#[path = "rust_call.rs"]
+mod rust_call;
+
 #[path = "rust_expr.rs"]
 mod rust_expr;
 
 #[path = "rust_ops.rs"]
 mod rust_ops;
 
-#[path = "rust_p111.rs"]
-mod rust_p111;
-
 #[path = "rust_runtime.rs"]
 mod rust_runtime;
 
-use super::contracts::{lower_fn_contracts, stmts_always_returns};
-use super::{EmitContext, EmitError, unsupported};
-use rust_expr::{
-    RsFnState, TARGET, emit_rs_contract_checks, emit_rs_entry_contracts, emit_rs_expr,
-    emit_rs_place, emit_rs_return, rs_type,
-};
-use rust_ops::{rs_ident, rs_int_lit_typed};
+#[path = "rust_stmt.rs"]
+mod rust_stmt;
+
+use super::common::{check_call_aliasing, unsupported};
+use super::mir_common::{MirTargetFeatures, gate_mir, lower_for_emit, mir_hash_use, mir_uses_views};
+use super::p111_walk::Node;
+use super::p112::{attach_hash_helpers, walk_fn};
+use super::p112_views::{attach_view_helpers, require_view_place};
+use super::EmitError;
+use crate::mir::{MirArg, MirExpr, MirExprKind, MirFunction, MirModule, MirStmt, MirType};
+use rust_expr::{RsCx, rs_ty};
+use rust_ops::{TARGET, rs_ident, rs_item_name, rs_local};
 use rust_runtime::{RsUses, emit_rs_preamble};
-use sal_core::ast::{Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr};
+use rust_stmt::rs_block;
+use sal_core::ast::{Expr, Item, Module, ParamMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-fn emit_rs_match_arm(
-    out: &mut String,
-    arm: &MatchArm,
-    scr_ty: &TypeExpr,
-    indent: usize,
-    ctx: &EmitContext,
-    st: &mut RsFnState<'_>,
-    uses: &mut RsUses,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    let saved_l = st.locals.clone();
-    let saved_m = st.scalar_muts.clone();
-    let saved_r = st.ref_records.clone();
-    match &arm.pattern {
-        Pattern::Wildcard => {
-            let _ = writeln!(out, "{pad}_ => {{");
-        }
-        Pattern::Bool(b) => {
-            let _ = writeln!(out, "{pad}{b} => {{");
-        }
-        Pattern::Int(n) => {
-            let lit = rs_int_lit_typed(*n, ctx.int_width(scr_ty))?;
-            let pat = lit.trim_start_matches('(').trim_end_matches(')');
-            let _ = writeln!(out, "{pad}{pat} => {{");
-        }
-        Pattern::Variant { name, bindings } => {
-            let (ch, variant) = ctx.resolve_variant_pattern(scr_ty, name, TARGET)?;
-            let cname = rs_ident(&ch.name);
-            let vname = rs_ident(name);
-            if variant.fields.is_empty() {
-                let _ = writeln!(out, "{pad}{cname}::{vname} => {{");
-            } else {
-                let mut pats = Vec::with_capacity(variant.fields.len());
-                for (bname, field) in bindings.iter().zip(variant.fields.iter()) {
-                    let rf = rs_ident(&field.name);
-                    if bname == "_" {
-                        pats.push(format!("{rf}: _"));
-                    } else {
-                        st.scalar_muts.remove(bname.as_str());
-                        st.ref_records.remove(bname.as_str());
-                        st.locals.insert(bname.clone(), field.ty.clone());
-                        let rb = rs_ident(bname);
-                        if rb == rf {
-                            pats.push(rf);
-                        } else {
-                            pats.push(format!("{rf}: {rb}"));
-                        }
-                    }
-                }
-                let _ = writeln!(out, "{pad}{cname}::{vname} {{ {} }} => {{", pats.join(", "));
+/// What Rust lowers: everything but `Bytes` builtins, `Own<T>` boxes, runtime containers, and
+/// user externs (an `extern` block needs `unsafe`, which the emitted crate forbids). `Bytes`
+/// values themselves are `Vec<u8>`.
+const RUST_FEATURES: MirTargetFeatures = MirTargetFeatures {
+    allow_64bit: true, allow_decimal: true, allow_string: true, allow_bytes: true,
+    allow_choice_payload: true, allow_match: true, allow_recursion: true, allow_impure: true,
+    allow_hash: true, allow_slice_scalar: true, allow_slice_agg: true, allow_own: false,
+    allow_containers: false, allow_externs: false,
+};
+
+/// Source-level fail-closed checks `SAL-MIR` no longer sees: aliased `edit` arguments (Rust
+/// would reject the overlapping borrows) and `asSlice` over a temporary (a dropped borrow).
+// @sace-calls walk_fn
+// @sace-calls check_call_aliasing
+// @sace-calls require_view_place
+// @sace-calls require_view_place
+fn check_source(module: &Module) -> Result<(), EmitError> {
+    let mut found = Ok(());
+    for item in &module.items {
+        let Item::Fn(f) = item else { continue };
+        walk_fn(f, &mut |node| {
+            if found.is_ok()
+                && let Node::Expr(Expr::Call { callee, args, .. }) = node
+            {
+                found = check_call_aliasing(args, TARGET).and_then(|()| match (callee.as_str(), args.first()) {
+                    ("asSlice", Some(a)) => require_view_place(TARGET, &a.expr),
+                    _ => Ok(()),
+                });
             }
-        }
+        });
     }
-    for s in &arm.body {
-        emit_rs_stmt(out, s, indent + 4, ctx, st, uses)?;
-    }
-    st.locals = saved_l;
-    st.scalar_muts = saved_m;
-    st.ref_records = saved_r;
-    let _ = writeln!(out, "{pad}}}");
-    Ok(())
+    found
 }
 
-fn emit_rs_match(
-    out: &mut String,
-    scrutinee: &Expr,
-    arms: &[MatchArm],
-    indent: usize,
-    ctx: &EmitContext,
-    st: &mut RsFnState<'_>,
-    uses: &mut RsUses,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    let scr_ty = ctx
-        .infer_expr_type(scrutinee, &st.locals)
-        .ok_or_else(|| unsupported(TARGET, "match on unknown scrutinee type"))?;
-    let scr_expr = emit_rs_expr(scrutinee, Some(&scr_ty), ctx, st, uses)?;
-    if scr_expr.contains('{') {
-        let _ = writeln!(out, "{pad}match ({scr_expr}) {{");
-    } else {
-        let _ = writeln!(out, "{pad}match {scr_expr} {{");
+/// Records the locals `body` assigns or lends as `edit`.
+// @sace-calls scan_expr
+fn scan_block(body: &[MirStmt], mutated: &mut BTreeSet<String>) {
+    for stmt in body {
+        let (exprs, blocks): (Vec<&MirExpr>, Vec<&[MirStmt]>) = match stmt {
+            MirStmt::Let { value: e, .. } | MirStmt::TrapIf { cond: e, .. } | MirStmt::Expr(e) | MirStmt::Return(Some(e)) => (vec![e], Vec::new()),
+            MirStmt::Assign { place, value } => {
+                mutated.insert(place.local.clone());
+                (vec![value], Vec::new())
+            }
+            MirStmt::ArraySet { place, index, value } => {
+                mutated.insert(place.local.clone());
+                (vec![index, value], Vec::new())
+            }
+            MirStmt::If { cond, then_body, else_body } => (vec![cond], vec![then_body.as_slice(), else_body.as_slice()]),
+            MirStmt::While { cond, body } => (vec![cond], vec![body.as_slice()]),
+            MirStmt::ForRange { start, end, body, .. } => (vec![start, end], vec![body.as_slice()]),
+            MirStmt::Match { scrutinee, arms } => (vec![scrutinee], arms.iter().map(|a| a.body.as_slice()).collect()),
+            MirStmt::Break | MirStmt::Continue | MirStmt::Return(None) | MirStmt::Drop(_) => (Vec::new(), Vec::new()),
+        };
+        exprs.into_iter().for_each(|e| scan_expr(e, mutated));
+        blocks.into_iter().for_each(|b| scan_block(b, mutated));
     }
-    for arm in arms {
-        emit_rs_match_arm(out, arm, &scr_ty, indent + 4, ctx, st, uses)?;
-    }
-    let _ = writeln!(out, "{pad}}}");
-    Ok(())
 }
 
-// @sace-calls emit_rs_return
-fn emit_rs_stmt(
-    out: &mut String,
-    stmt: &Stmt,
-    indent: usize,
-    ctx: &EmitContext,
-    st: &mut RsFnState<'_>,
-    uses: &mut RsUses,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    match stmt {
-        Stmt::Let { mutable, name, ty, value, .. } => {
-            let m = if *mutable { "mut " } else { "" };
-            let rname = rs_ident(name);
-            let rhs = emit_rs_expr(value, ty.as_ref(), ctx, st, uses)?;
-            if let Some(t) = ty {
-                let t_rs = rs_type(t, ctx, uses)?;
-                let _ = writeln!(out, "{pad}let {m}{rname}: {t_rs} = {rhs};");
-                st.scalar_muts.remove(name.as_str());
-                st.ref_records.remove(name.as_str());
-                st.locals.insert(name.clone(), t.clone());
-            } else {
-                let inferred = ctx
-                    .infer_expr_type(value, &st.locals)
-                    .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?;
-                let _ = rs_type(&inferred, ctx, uses)?;
-                let _ = writeln!(out, "{pad}let {m}{rname} = {rhs};");
-                st.scalar_muts.remove(name.as_str());
-                st.ref_records.remove(name.as_str());
-                st.locals.insert(name.clone(), inferred);
-            }
-        }
-        Stmt::Assign { target, value, .. } => {
-            let target_ty = ctx.infer_expr_type(target, &st.locals);
-            let lhs = match target {
-                Expr::Var(v, _) if st.ref_records.contains(v.as_str()) => {
-                    format!("*{}", rs_ident(v))
+fn scan_expr(e: &MirExpr, mutated: &mut BTreeSet<String>) {
+    let kids: Vec<&MirExpr> = match &e.kind {
+        MirExprKind::Field { base: x, .. } | MirExprKind::Unary { operand: x, .. } | MirExprKind::Cast(x) | MirExprKind::OwnNew(x) | MirExprKind::Unbox { boxed: x, .. } | MirExprKind::DeepClone(x) => vec![&**x],
+        MirExprKind::Binary { lhs: a, rhs: b, .. } | MirExprKind::ArrayGet { array: a, index: b } | MirExprKind::Rotate { value: a, count: b, .. } => vec![&**a, &**b],
+        MirExprKind::Call { args, .. } => args
+            .iter()
+            .filter_map(|arg| match arg {
+                MirArg::Value(v) => Some(v),
+                MirArg::Place(p) => {
+                    mutated.insert(p.local.clone());
+                    None
                 }
-                _ => emit_rs_place(target, ctx, st, uses)?,
-            };
-            let rhs = emit_rs_expr(value, target_ty.as_ref(), ctx, st, uses)?;
-            let _ = writeln!(out, "{pad}{lhs} = {rhs};");
-        }
-        Stmt::If { cond, then_body, else_body, .. } => {
-            let bt = TypeExpr::named("Bool");
-            let _ = writeln!(out, "{pad}if ({}) {{", emit_rs_expr(cond, Some(&bt), ctx, st, uses)?);
-            let saved_l = st.locals.clone();
-            let saved_m = st.scalar_muts.clone();
-            let saved_r = st.ref_records.clone();
-            for s in then_body {
-                emit_rs_stmt(out, s, indent + 4, ctx, st, uses)?;
-            }
-            st.locals = saved_l.clone();
-            st.scalar_muts = saved_m.clone();
-            st.ref_records = saved_r.clone();
-            if !else_body.is_empty() {
-                let _ = writeln!(out, "{pad}}} else {{");
-                for s in else_body {
-                    emit_rs_stmt(out, s, indent + 4, ctx, st, uses)?;
-                }
-                st.locals = saved_l;
-                st.scalar_muts = saved_m;
-                st.ref_records = saved_r;
-            }
-            let _ = writeln!(out, "{pad}}}");
-        }
-        Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` range without an integer type")),
-        Stmt::Break(_) => out.push_str(&format!("{pad}break;\n")),
-        Stmt::Continue(_) => out.push_str(&format!("{pad}continue;\n")),
-        Stmt::While { cond, body, .. } => {
-            let bt = TypeExpr::named("Bool");
-            let _ = writeln!(out, "{pad}while ({}) {{", emit_rs_expr(cond, Some(&bt), ctx, st, uses)?);
-            let saved_l = st.locals.clone();
-            let saved_m = st.scalar_muts.clone();
-            let saved_r = st.ref_records.clone();
-            for s in body {
-                emit_rs_stmt(out, s, indent + 4, ctx, st, uses)?;
-            }
-            st.locals = saved_l;
-            st.scalar_muts = saved_m;
-            st.ref_records = saved_r;
-            let _ = writeln!(out, "{pad}}}");
-        }
-        Stmt::Return { value, .. } => {
-            emit_rs_return(out, value.as_ref(), indent, ctx, st, uses)?;
-        }
-        Stmt::Expr { expr, .. } => {
-            let _ = writeln!(out, "{pad}{};", emit_rs_expr(expr, None, ctx, st, uses)?);
-        }
-        Stmt::Match { scrutinee, arms, .. } => {
-            emit_rs_match(out, scrutinee, arms, indent, ctx, st, uses)?;
-        }
-    }
-    Ok(())
-}
-
-fn emit_rs_fn(
-    out: &mut String,
-    f: &FnDecl,
-    ctx: &EmitContext,
-    uses: &mut RsUses,
-) -> Result<(), EmitError> {
-    // @sace-calls lower_fn_contracts
-    // @sace-calls stmts_always_returns
-    let lc = lower_fn_contracts(f, "sal_old_", "sal_res");
-    let mut params = Vec::with_capacity(f.sig.params.len());
-    let mut state = RsFnState {
-        scalar_muts: BTreeSet::new(),
-        ref_records: BTreeSet::new(),
-        locals: BTreeMap::new(),
-        ret_ty: &f.sig.ret,
-        ensures: &lc.ensures,
-        result_name: &lc.result_name,
+            })
+            .collect(),
+        MirExprKind::Runtime { args, .. } | MirExprKind::ArrayLit(args) | MirExprKind::View { args, .. } => args.iter().collect(),
+        MirExprKind::Record { fields, .. } | MirExprKind::Variant { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
+        _ => Vec::new(),
     };
-    for p in &f.sig.params {
-        let t = rs_type(&p.ty, ctx, uses)?;
-        let is_rec = ctx.is_record_type(&p.ty);
-        let pname = rs_ident(&p.name);
-        state.locals.insert(p.name.clone(), p.ty.clone());
-        match (p.mode, is_rec) {
-            (ParamMode::Edit, true) => {
-                state.ref_records.insert(p.name.as_str());
-                params.push(format!("{pname}: &mut {t}"));
-            }
-            (ParamMode::Edit, false) => {
-                state.scalar_muts.insert(p.name.as_str());
-                params.push(format!("{pname}: &mut {t}"));
-            }
-            (ParamMode::Read, true) => {
-                state.ref_records.insert(p.name.as_str());
-                params.push(format!("{pname}: &{t}"));
-            }
-            _ => params.push(format!("{pname}: {t}")),
+    kids.into_iter().for_each(|k| scan_expr(k, mutated));
+}
+
+/// `unit` aliases, records, and choices (Rust resolves items in any order).
+// @sace-calls rs_item_name
+// @sace-calls rs_ident
+// @sace-calls rs_ty
+fn emit_types(mir: &MirModule, out: &mut String, uses: &mut RsUses) -> Result<(), EmitError> {
+    for (name, ty) in &mir.units {
+        let _ = writeln!(out, "pub type {} = {};", rs_item_name(name), rs_ty(ty, uses)?);
+    }
+    for r in mir.records.values() {
+        let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq)]\npub struct {} {{", rs_item_name(&r.name));
+        for f in &r.fields {
+            let _ = writeln!(out, "    pub {}: {},", rs_ident(&f.name), rs_ty(&f.ty, uses)?);
         }
+        out.push_str("}\n\n");
     }
-    let ret = rs_type(&f.sig.ret, ctx, uses)?;
-    let _ = writeln!(out, "pub fn {}({}) -> {ret} {{", rs_ident(&f.sig.name), params.join(", "));
-    if !lc.requires.is_empty() || !lc.old_bindings.is_empty() {
-        emit_rs_entry_contracts(out, &lc, ctx, &mut state, uses)?;
+    for c in mir.choices.values() {
+        let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq)]\npub enum {} {{", rs_item_name(&c.name));
+        for v in &c.variants {
+            let fields = v.fields.iter().map(|f| Ok(format!("{}: {}", rs_ident(&f.name), rs_ty(&f.ty, uses)?)));
+            let fields = fields.collect::<Result<Vec<String>, EmitError>>()?;
+            if fields.is_empty() {
+                let _ = writeln!(out, "    {},", rs_item_name(&v.name));
+            } else {
+                let _ = writeln!(out, "    {} {{ {} }},", rs_item_name(&v.name), fields.join(", "));
+            }
+        }
+        out.push_str("}\n\n");
     }
-    for s in &f.body {
-        emit_rs_stmt(out, s, 4, ctx, &mut state, uses)?;
+    Ok(())
+}
+
+/// `&T` / `&mut T` / `&[T]` as `&'a ..` (`lt`: `"'a "` or empty).
+fn with_lifetime(ty: &str, lt: &str) -> String {
+    match ty.strip_prefix('&') {
+        Some(rest) if !lt.is_empty() => format!("&{lt}{rest}"),
+        _ => ty.to_string(),
     }
-    if ctx.resolve_base(&f.sig.ret) == &TypeExpr::named("Unit")
-        && !lc.ensures.is_empty()
-        && !stmts_always_returns(&f.body)
-    {
-        emit_rs_contract_checks(out, &lc.ensures, 4, ctx, &state, uses)?;
+}
+
+/// `pub fn`: `edit` parameters are `&mut T`, `read` records `&T`, everything else by value. A
+/// function returning a `Slice` view ties it and every borrowed parameter to one `'a` (with no
+/// borrowed parameter there is nothing the view could borrow, so it fails closed).
+// @sace-calls rs_ty
+// @sace-calls rs_local
+// @sace-calls rs_item_name
+// @sace-calls rs_block
+// @sace-calls with_lifetime
+// @sace-calls unsupported
+fn emit_fn(cx: &mut RsCx<'_>, out: &mut String, f: &MirFunction, mutated: BTreeSet<String>) -> Result<(), EmitError> {
+    cx.refs = BTreeMap::new();
+    cx.mutated = mutated;
+    cx.temps = 0;
+    let borrows = |p: &crate::mir::MirParam| p.mode == ParamMode::Edit || matches!(p.ty, MirType::Slice(_) | MirType::StrSlice) || (p.mode == ParamMode::Read && matches!(p.ty, MirType::Record(_)));
+    let lt = if matches!(f.ret, MirType::Slice(_)) { "'a " } else { "" };
+    if !lt.is_empty() && !f.params.iter().any(borrows) {
+        return Err(unsupported(TARGET, format!("function `{}` returns a Slice view without borrowing any parameter", f.name)));
     }
+    let mut params = Vec::with_capacity(f.params.len());
+    for p in &f.params {
+        let (t, name) = (rs_ty(&p.ty, &mut cx.uses)?, rs_local(&p.name));
+        params.push(match p.mode {
+            ParamMode::Edit => {
+                cx.refs.insert(p.name.clone(), true);
+                format!("{name}: &{lt}mut {t}")
+            }
+            ParamMode::Read if matches!(p.ty, MirType::Record(_)) => {
+                cx.refs.insert(p.name.clone(), false);
+                format!("{name}: &{lt}{t}")
+            }
+            _ if cx.mutated.contains(&p.name) => format!("mut {name}: {}", with_lifetime(&t, lt)),
+            _ => format!("{name}: {}", with_lifetime(&t, lt)),
+        });
+    }
+    let ret = match f.ret {
+        MirType::Unit => String::new(),
+        _ => format!(" -> {}", with_lifetime(&rs_ty(&f.ret, &mut cx.uses)?, lt)),
+    };
+    let generics = if lt.is_empty() { "" } else { "<'a>" };
+    let _ = writeln!(out, "pub fn {}{generics}({}){ret} {{", rs_item_name(&f.name), params.join(", "));
+    rs_block(cx, out, &f.body, 4)?;
     out.push_str("}\n\n");
     Ok(())
 }
 
-pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
-    let mut uses = RsUses::default();
-    let mut body = String::new();
-    for &item in items {
-        match item {
-            Item::Unit(u) => {
-                let _ = writeln!(
-                    body,
-                    "pub type {} = {};",
-                    rs_ident(&u.name),
-                    rs_type(&u.base, ctx, &mut uses)?
-                );
-            }
-            Item::Record(r) => {
-                let _ = writeln!(
-                    body,
-                    "#[derive(Debug, Clone, PartialEq)]\npub struct {} {{",
-                    rs_ident(&r.name)
-                );
-                for f in &r.fields {
-                    let _ = writeln!(
-                        body,
-                        "    pub {}: {},",
-                        rs_ident(&f.name),
-                        rs_type(&f.ty, ctx, &mut uses)?
-                    );
-                }
-                body.push_str("}\n\n");
-            }
-            Item::Choice(c) => {
-                let _ = writeln!(
-                    body,
-                    "#[derive(Debug, Clone, PartialEq)]\npub enum {} {{",
-                    rs_ident(&c.name)
-                );
-                for v in &c.variants {
-                    let vname = rs_ident(&v.name);
-                    if v.fields.is_empty() {
-                        let _ = writeln!(body, "    {vname},");
-                    } else {
-                        let mut fs = Vec::with_capacity(v.fields.len());
-                        for f in &v.fields {
-                            fs.push(format!(
-                                "{}: {}",
-                                rs_ident(&f.name),
-                                rs_type(&f.ty, ctx, &mut uses)?
-                            ));
-                        }
-                        let _ = writeln!(body, "    {vname} {{ {} }},", fs.join(", "));
-                    }
-                }
-                body.push_str("}\n\n");
-            }
-            Item::Fn(f) => emit_rs_fn(&mut body, f, ctx, &mut uses)?,
-            Item::ExternFn(sig) => {
-                return Err(unsupported(TARGET, format!("extern function `{}`", sig.name)));
-            }
-            // Tests run only in the interpreter; targets never emit them.
-            Item::Test(_) => {}
-            Item::Interface(i) => return Err(unsupported(TARGET, format!("interface `{}`", i.name))),
+/// Emit `module` for `rust` (`emit::emit_module` dispatches here). A failure on a module that
+/// uses `Own<T>`, typed containers, or `StrSlice` reports that heap-runtime root cause.
+// @sace-calls check_source
+// @sace-calls emit_mir
+// @sace-calls gate
+pub fn emit_rust_from_module(module: &Module) -> Result<String, EmitError> {
+    check_source(module)?;
+    emit_mir(module).map_err(|e| {
+        let items: Vec<&Item> = module.items.iter().collect();
+        match super::p112::gate(&items, TARGET) {
+            Err(heap) => heap,
+            Ok(()) => e,
         }
+    })
+}
+
+// @sace-calls lower_for_emit
+// @sace-calls gate_mir
+// @sace-calls scan_block
+// @sace-calls mir_hash_use
+// @sace-calls mir_uses_views
+// @sace-calls emit_types
+// @sace-calls emit_fn
+// @sace-calls emit_rs_preamble
+// @sace-calls attach_view_helpers
+// @sace-calls attach_hash_helpers
+fn emit_mir(module: &Module) -> Result<String, EmitError> {
+    let mir = lower_for_emit(module, TARGET)?;
+    let mutated: Vec<BTreeSet<String>> = mir.functions.iter().map(|f| {
+        let mut set = BTreeSet::new();
+        scan_block(&f.body, &mut set);
+        set
+    }).collect();
+    gate_mir(&mir, TARGET, &RUST_FEATURES)?;
+    let hash = mir_hash_use(&mir);
+    let mut cx = RsCx { mir: &mir, uses: RsUses::default(), refs: BTreeMap::new(), mutated: BTreeSet::new(), temps: 0 };
+    let mut body = String::new();
+    emit_types(&mir, &mut body, &mut cx.uses)?;
+    // Name order, like the records and choices: the output never depends on source order.
+    let mut fns: Vec<(&MirFunction, BTreeSet<String>)> = mir.functions.iter().zip(mutated).collect();
+    fns.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    for (f, set) in fns {
+        emit_fn(&mut cx, &mut body, f, set)?;
     }
+    cx.uses.uses_decimal |= hash.dec;
     let mut out = String::with_capacity(body.len() + 512);
-    emit_rs_preamble(&mut out, &uses);
+    emit_rs_preamble(&mut out, &cx.uses);
     out.push_str(&body);
-    Ok(out)
+    let out = attach_view_helpers(TARGET, out, mir_uses_views(&mir));
+    Ok(attach_hash_helpers(TARGET, out, hash))
 }

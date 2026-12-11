@@ -1,12 +1,17 @@
-//! SAL binding, stack-frame aggregate layout, mutation, and function lowering entry to WebAssembly 1.0.
+//! Per-function `SAL-MIR` → WebAssembly 1.0 lowering state: wasm locals for scalar MIR locals,
+//! linear-memory stack-frame slots for aggregates, `edit` / aggregate parameters behind `i32`
+//! addresses, the shadow-stack prologue / restore, and the frame-scoped `Decimal128` mark.
 
 use super::encode::{CodeBuf, RawFuncBody, SP_GLOBAL_IDX, STACK_INIT_BYTES, ValType};
-use super::numeric::{WasmScalar, emit_narrow_mask, wasm_val_type};
-use super::{AggKind, FnDescriptor, RetShape, WasmEnv, WasmError, WasmType};
-use sal_core::ast::{Expr, ParamMode, Pattern, Stmt, TypeExpr};
-use sal_core::numeric::IntWidth;
+use super::layout::{RetShape, is_mem};
+use super::checked::TrapExit;
+use super::numeric::{WasmScalar, emit_narrow_mask, scalar_of};
+use super::{ModCtx, WasmError};
+use crate::mir::{MirDecFrame, MirFunction, MirModule, MirType};
+use sal_core::ast::ParamMode;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Linear-memory location: a stack-frame offset, or an address held in a wasm local plus offset.
 #[derive(Debug, Clone)]
 pub(super) enum MemLoc {
     Frame(u32),
@@ -22,45 +27,40 @@ impl MemLoc {
     }
 }
 
+/// Storage of one `SAL-MIR` local.
 #[derive(Debug, Clone)]
 pub(super) enum Binding {
     Scalar { idx: u32, scalar: WasmScalar },
+    /// `edit` scalar parameter: the wasm local holds the address of the caller's slot.
     EditScalar { addr_local: u32, scalar: WasmScalar },
-    Aggregate { kind: AggKind, loc: MemLoc },
+    Mem { ty: MirType, loc: MemLoc },
 }
 
 pub(super) struct WasmEmitter<'a> {
-    pub(super) env: &'a WasmEnv<'a>,
-    pub(super) fn_name: &'a str,
-    pub(super) ret_shape: RetShape,
+    pub(super) ctx: &'a ModCtx<'a>,
+    pub(super) mir: &'a MirModule,
+    pub(super) f: &'a MirFunction,
+    pub(super) ret: RetShape,
     pub(super) code: CodeBuf,
     pub(super) next_local: u32,
     pub(super) extra_locals: Vec<ValType>,
-    pub(super) bindings: BTreeMap<String, Binding>,
+    pub(super) locals: BTreeMap<String, Binding>,
     pub(super) sret_local: Option<u32>,
-    pub(super) frame_ptr: Option<u32>,
-    pub(super) saved_sp: Option<u32>,
+    pub(super) frame_ptr: u32,
+    pub(super) saved_sp: u32,
     pub(super) used_restore: bool,
     pub(super) frame_used: u32,
     pub(super) dec_mark: Option<u32>,
-    pub(super) edit_dec_params: Vec<(u32, WasmType)>,
     pub(super) used_imports: BTreeSet<String>,
     pub(super) scratch_i32: Option<(u32, u32)>,
     pub(super) scratch_i64: Option<(u32, u32, u32)>,
-    pub(super) contracts: &'a [sal_core::ast::ContractClause],
-    pub(super) param_bindings: BTreeMap<String, Binding>,
-    pub(super) old_bindings: BTreeMap<usize, Binding>,
-    pub(super) in_old_capture: bool,
     /// Enclosing loops as `(break block depth, continue block depth)` in `code.depth()` terms.
     pub(super) loop_stack: Vec<(u32, u32)>,
 }
 
-impl<'a> WasmEmitter<'a> {
+impl WasmEmitter<'_> {
     pub fn fail<T>(&self, msg: impl Into<String>) -> Result<T, WasmError> {
-        Err(WasmError::Lower {
-            function: self.fn_name.to_string(),
-            message: msg.into(),
-        })
+        Err(WasmError::Lower { function: self.f.name.clone(), message: msg.into() })
     }
 
     pub fn fresh_local(&mut self, ty: ValType) -> u32 {
@@ -79,309 +79,215 @@ impl<'a> WasmEmitter<'a> {
         if let Some(pair) = self.scratch_i32 {
             return pair;
         }
-        let a = self.fresh_local(ValType::I32);
-        let b = self.fresh_local(ValType::I32);
-        self.scratch_i32 = Some((a, b));
-        (a, b)
+        let pair = (self.fresh_local(ValType::I32), self.fresh_local(ValType::I32));
+        self.scratch_i32 = Some(pair);
+        pair
     }
 
     pub fn scratch_i64_triple(&mut self) -> (u32, u32, u32) {
         if let Some(triple) = self.scratch_i64 {
             return triple;
         }
-        let a = self.fresh_local(ValType::I64);
-        let b = self.fresh_local(ValType::I64);
-        let c = self.fresh_local(ValType::I64);
-        self.scratch_i64 = Some((a, b, c));
-        (a, b, c)
+        let triple = (self.fresh_local(ValType::I64), self.fresh_local(ValType::I64), self.fresh_local(ValType::I64));
+        self.scratch_i64 = Some(triple);
+        triple
     }
 
+    /// Reserves `bytes` of this function's stack frame (bounded by the 64 KiB shadow stack).
     pub fn reserve_frame(&mut self, bytes: u32) -> Result<u32, WasmError> {
-        if self.frame_ptr.is_none() {
-            self.frame_ptr = Some(self.fresh_local(ValType::I32));
-        }
-        if self.saved_sp.is_none() {
-            return self.fail("missing saved stack pointer for stack frame allocation");
-        }
         let offset = self.frame_used;
-        let next = offset.checked_add(bytes).ok_or_else(|| WasmError::Lower {
-            function: self.fn_name.to_string(),
-            message: "stack frame overflow during WASM aggregate allocation".to_string(),
-        })?;
-        if (STACK_INIT_BYTES as u32) < next {
+        let next = offset.checked_add(bytes).filter(|n| *n <= STACK_INIT_BYTES.unsigned_abs());
+        let Some(next) = next else {
             return self.fail("stack frame exceeds 64 KiB WebAssembly stack capacity");
-        }
+        };
         self.frame_used = next;
         Ok(offset)
     }
 
-    pub fn restore_stack(&mut self) {
-        if let Some(saved) = self.saved_sp {
-            self.used_restore = true;
-            self.code.local_get(saved);
-            self.code.global_set(SP_GLOBAL_IDX);
-        }
+    /// A fresh frame slot sized for one value of `ty`.
+    pub fn temp_slot(&mut self, ty: &MirType) -> Result<MemLoc, WasmError> {
+        let size = self.mir.size_of(ty);
+        Ok(MemLoc::Frame(self.reserve_frame(size)?))
     }
 
-    pub fn push_loc_base(&mut self, loc: &MemLoc, slot_off: u32) -> Result<u32, WasmError> {
+    pub fn restore_stack(&mut self) {
+        self.used_restore = true;
+        self.code.local_get(self.saved_sp);
+        self.code.global_set(SP_GLOBAL_IDX);
+    }
+
+    /// The cleanup every trap in this function runs before `unreachable` (the prologue then
+    /// always saves the incoming stack pointer).
+    pub fn trap_exit(&mut self) -> TrapExit {
+        self.used_restore = true;
+        if self.dec_mark.is_some() {
+            self.used_imports.insert("sal_rt_dec_release_from".to_string());
+        }
+        TrapExit { dec_mark: self.dec_mark, saved_sp: self.saved_sp }
+    }
+
+    /// Pushes the base address of `loc` and returns the static offset to add to it.
+    pub fn push_loc_base(&mut self, loc: &MemLoc, slot_off: u32) -> u32 {
         match *loc {
             MemLoc::PtrLocal { idx, offset } => {
                 self.code.local_get(idx);
-                Ok(offset + slot_off)
+                offset + slot_off
             }
             MemLoc::Frame(base_off) => {
-                let Some(fp) = self.frame_ptr else {
-                    return self.fail("missing frame pointer for stack aggregate");
-                };
-                self.code.local_get(fp);
-                Ok(base_off + slot_off)
+                self.code.local_get(self.frame_ptr);
+                base_off + slot_off
             }
         }
     }
 
-    pub fn push_mem_addr(&mut self, loc: &MemLoc) -> Result<(), WasmError> {
-        let off = self.push_loc_base(loc, 0)?;
+    /// Pushes the full `i32` address of `loc`.
+    pub fn push_mem_addr(&mut self, loc: &MemLoc) {
+        let off = self.push_loc_base(loc, 0);
         if 0 < off {
-            self.code.i32_const(off as i32);
+            self.code.i32_const(off.cast_signed());
             self.code.op(0x6A);
         }
+    }
+
+    pub fn copy_bytes(&mut self, src: &MemLoc, dst: &MemLoc, byte_len: u32) {
+        for off in (0..byte_len).step_by(8) {
+            let dst_off = self.push_loc_base(dst, off);
+            let src_off = self.push_loc_base(src, off);
+            self.code.load_val(ValType::I64, src_off);
+            self.code.store_val(ValType::I64, dst_off);
+        }
+    }
+
+    pub fn zero_bytes(&mut self, dst: &MemLoc, byte_len: u32) {
+        for off in (0..byte_len).step_by(8) {
+            let dst_off = self.push_loc_base(dst, off);
+            self.code.i64_const(0);
+            self.code.store_val(ValType::I64, dst_off);
+        }
+    }
+
+    // @sace-calls temp_slot
+    // @sace-calls copy_bytes
+    /// Binds every parameter: scalars stay in their wasm local (narrow integers re-canonicalised),
+    /// `edit` scalars and aggregates are addresses, and owned (`take`) aggregates get a frame copy.
+    fn bind_params(&mut self) -> Result<(), WasmError> {
+        let f = self.f;
+        for (idx, p) in (0u32..).zip(&f.params) {
+            let binding = if is_mem(&p.ty) {
+                let incoming = MemLoc::PtrLocal { idx, offset: 0 };
+                let loc = if p.mode == ParamMode::Take {
+                    let slot = self.temp_slot(&p.ty)?;
+                    self.copy_bytes(&incoming, &slot, self.mir.size_of(&p.ty));
+                    slot
+                } else {
+                    incoming
+                };
+                Binding::Mem { ty: p.ty.clone(), loc }
+            } else {
+                let Some(scalar) = scalar_of(&p.ty) else {
+                    return self.fail(format!("unsupported WASM parameter `{}`", p.name));
+                };
+                if p.mode == ParamMode::Edit {
+                    Binding::EditScalar { addr_local: idx, scalar }
+                } else {
+                    if let WasmScalar::Int(w) = scalar
+                        && w.bit_width() < 32
+                    {
+                        self.code.local_get(idx);
+                        emit_narrow_mask(&mut self.code, w);
+                        self.code.local_set(idx);
+                    }
+                    Binding::Scalar { idx, scalar }
+                }
+            };
+            self.locals.insert(p.name.clone(), binding);
+        }
         Ok(())
     }
 
-    pub fn emit_binding(
-        &mut self,
-        name: &str,
-        declared_ty: Option<&TypeExpr>,
-        value: &Expr,
-    ) -> Result<(), WasmError> {
-        let agg_kind = declared_ty
-            .and_then(|ty| self.env.lookup_agg(ty))
-            .or_else(|| match self.infer_expr_type(value) {
-                Some(WasmType::Agg(kind)) => Some(kind),
-                _ => None,
-            });
-        if let Some(kind) = agg_kind {
-            let size = self.env.agg_byte_len(&kind)?;
-            let loc = MemLoc::Frame(self.reserve_frame(size)?);
-            self.emit_agg_into(value, &kind, &loc)?;
-            self.bindings.insert(name.to_string(), Binding::Aggregate { kind, loc });
-            return Ok(());
-        }
-        let hint = match declared_ty {
-            Some(ty) => match self.env.scalar_kind(ty) {
-                Some(s) => Some(s),
-                None => {
-                    return self.fail(format!(
-                        "unsupported local binding type `{ty}` for `{name}` in WebAssembly 1.0"
-                    ));
-                }
-            },
-            None => None,
-        };
-        let scalar = self.emit_expr_hint(value, hint)?;
-        let final_scalar = hint.unwrap_or(scalar);
-        if wasm_val_type(scalar) != wasm_val_type(final_scalar) {
-            return self.fail(format!("type mismatch binding `{name}`"));
-        }
-        let idx = self.fresh_local(wasm_val_type(final_scalar));
-        self.code.local_set(idx);
-        self.bindings
-            .insert(name.to_string(), Binding::Scalar { idx, scalar: final_scalar });
-        Ok(())
-    }
-
-        pub fn emit_mutation(&mut self, target: &Expr, value: &Expr) -> Result<(), WasmError> {
-        match target {
-            Expr::Var(vname, _) => match self.bindings.get(vname).cloned() {
-                Some(Binding::Scalar { idx, scalar }) => {
-                    let got = self.emit_expr_hint(value, Some(scalar))?;
-                    if wasm_val_type(got) != wasm_val_type(scalar) {
-                        return self.fail(format!("type mismatch assigning to `{vname}`"));
-                    }
-                    self.code.local_set(idx);
-                    Ok(())
-                }
-                Some(Binding::EditScalar { addr_local, scalar }) => {
-                    self.code.local_get(addr_local);
-                    let got = self.emit_expr_hint(value, Some(scalar))?;
-                    if wasm_val_type(got) != wasm_val_type(scalar) {
-                        return self.fail(format!("type mismatch assigning to `{vname}`"));
-                    }
-                    self.code.store_val(wasm_val_type(scalar), 0);
-                    Ok(())
-                }
-                Some(Binding::Aggregate { kind, loc }) => {
-                    self.emit_agg_into_safe(value, &kind, &loc)
-                }
-                None => self.fail(format!("unknown assignment target `{vname}`")),
-            },
-            Expr::FieldAccess { field, .. } => {
-                let (field_ty, field_loc) = self.resolve_lvalue_place(target)?;
-                match field_ty {
-                    WasmType::Scalar(scalar) => {
-                        let eff_off = self.push_loc_base(&field_loc, 0)?;
-                        let got = self.emit_expr_hint(value, Some(scalar))?;
-                        if wasm_val_type(got) != wasm_val_type(scalar) {
-                            return self.fail(format!("type mismatch assigning field `{field}`"));
-                        }
-                        self.code.store_val(wasm_val_type(scalar), eff_off);
-                        Ok(())
-                    }
-                    WasmType::Agg(kind) => self.emit_agg_into_safe(value, &kind, &field_loc),
-                }
+    /// Prepends the shadow-stack / `Decimal128` mark prologue and packs the declared locals.
+    fn finish(mut self) -> Result<(RawFuncBody, BTreeSet<String>), WasmError> {
+        let mut prologue = CodeBuf::new();
+        if 0 < self.frame_used {
+            let frame_size = (self.frame_used + 15) & !15;
+            if STACK_INIT_BYTES.unsigned_abs() < frame_size {
+                return self.fail("stack frame exceeds 64 KiB WebAssembly stack capacity");
             }
-            _ => self.fail("unsupported assignment target in WebAssembly 1.0 backend"),
+            prologue.global_get(SP_GLOBAL_IDX);
+            prologue.local_set(self.saved_sp);
+            // Shadow stack exhausted: trap before `$sp` would wrap below address 0.
+            prologue.local_get(self.saved_sp);
+            prologue.i32_const(frame_size.cast_signed());
+            prologue.op(0x49);
+            prologue.if_void();
+            prologue.unreachable();
+            prologue.end();
+            prologue.local_get(self.saved_sp);
+            prologue.i32_const(frame_size.cast_signed());
+            prologue.op(0x6B);
+            prologue.local_set(self.frame_ptr);
+            prologue.local_get(self.frame_ptr);
+            prologue.global_set(SP_GLOBAL_IDX);
+        } else if self.used_restore {
+            prologue.global_get(SP_GLOBAL_IDX);
+            prologue.local_set(self.saved_sp);
         }
+        if let Some(mark) = self.dec_mark {
+            self.used_imports.insert("sal_rt_dec_mark".to_string());
+            prologue.call_import("sal_rt_dec_mark");
+            prologue.local_set(mark);
+        }
+        self.code.prepend(prologue);
+        let mut locals: Vec<(u32, ValType)> = Vec::new();
+        for ty in self.extra_locals {
+            match locals.last_mut() {
+                Some(last) if last.1 == ty => last.0 += 1,
+                _ => locals.push((1, ty)),
+            }
+        }
+        Ok((RawFuncBody { locals, code: self.code }, self.used_imports))
     }
 }
 
-fn expr_uses_agg(env: &WasmEnv<'_>, expr: &Expr) -> bool {
-    match expr {
-        Expr::FieldAccess { .. } => true,
-        Expr::Var(name, _) => env.variants.contains_key(name),
-        Expr::Call { callee, args, .. } => {
-            matches!(callee.as_str(), "arrayGet" | "arraySet" | "arrayLength")
-                || env.shapes.contains_key(callee)
-                || env.variants.contains_key(callee)
-                || env.fns.get(callee).is_some_and(|d| {
-                    matches!(d.ret, RetShape::Sret(_))
-                        || d.decl
-                            .sig
-                            .params
-                            .iter()
-                            .any(|p| p.mode == ParamMode::Edit || env.lookup_agg(&p.ty).is_some())
-                })
-                || env.extern_fns.get(callee).is_some_and(|e| {
-                    matches!(e.ret, RetShape::Sret(_))
-                        || e.sig
-                            .params
-                            .iter()
-                            .any(|p| p.mode == ParamMode::Edit || env.lookup_agg(&p.ty).is_some())
-                })
-                || args
-                    .iter()
-                    .any(|a| a.mode == ParamMode::Edit || expr_uses_agg(env, &a.expr))
-        }
-        Expr::Unary { expr, .. }
-        | Expr::UnitWrap { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Old { expr, .. } => expr_uses_agg(env, expr),
-        Expr::Binary { lhs, rhs, .. } => expr_uses_agg(env, lhs) || expr_uses_agg(env, rhs),
-        // Array literals and branch expressions may materialise aggregates in the frame.
-        Expr::ArrayLit { .. } | Expr::If { .. } | Expr::Match { .. } => true,
-        _ => false,
-    }
-}
-
-pub fn stmts_use_agg(env: &WasmEnv<'_>, stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|stmt| match stmt {
-        Stmt::Let { ty, value, .. } => {
-            ty.as_ref().is_some_and(|t| env.lookup_agg(t).is_some()) || expr_uses_agg(env, value)
-        }
-        Stmt::Assign { target, value, .. } => {
-            expr_uses_agg(env, target) || expr_uses_agg(env, value)
-        }
-        Stmt::If { cond, then_body, else_body, .. } => {
-            expr_uses_agg(env, cond) || stmts_use_agg(env, then_body) || stmts_use_agg(env, else_body)
-        }
-        Stmt::While { cond, body, .. } => expr_uses_agg(env, cond) || stmts_use_agg(env, body),
-        Stmt::ForRange { start, end, body, .. } => {
-            expr_uses_agg(env, start) || expr_uses_agg(env, end) || stmts_use_agg(env, body)
-        }
-        Stmt::Break(_) | Stmt::Continue(_) => false,
-        Stmt::Match { scrutinee, arms, .. } => {
-            expr_uses_agg(env, scrutinee)
-                || arms.iter().any(|a| {
-                    matches!(a.pattern, Pattern::Variant { .. }) || stmts_use_agg(env, &a.body)
-                })
-        }
-        Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_uses_agg(env, e)),
-        Stmt::Expr { expr, .. } => expr_uses_agg(env, expr),
-    })
-}
-
-/// Lower a single SAL function declaration into an unresolved WebAssembly 1.0 [`RawFuncBody`].
-pub fn lower_wasm_function(
-    env: &WasmEnv<'_>,
-    desc: &FnDescriptor<'_>,
+// @sace-calls bind_params
+// @sace-calls emit_block
+// @sace-calls emit_fallthrough
+// @sace-calls finish
+/// Lower one `SAL-MIR` function into an unresolved WebAssembly 1.0 [`RawFuncBody`].
+pub fn lower_wasm_function<'a>(
+    ctx: &'a ModCtx<'a>,
+    f: &'a MirFunction,
+    ret: RetShape,
 ) -> Result<(RawFuncBody, BTreeSet<String>), WasmError> {
-    let mut bindings = BTreeMap::new();
-    let mut edit_dec_params = Vec::new();
-    let mut code = CodeBuf::new();
-    let mut has_agg_param = false;
-
-    for (idx, p) in desc.decl.sig.params.iter().enumerate() {
-        let local_idx = idx as u32;
-        if let Some(kind) = env.lookup_agg(&p.ty) {
-            has_agg_param = true;
-            if p.mode == ParamMode::Edit && env.agg_contains_decimal(&kind) {
-                edit_dec_params.push((local_idx, WasmType::Agg(kind.clone())));
-            }
-            bindings.insert(
-                p.name.clone(),
-                Binding::Aggregate { kind, loc: MemLoc::PtrLocal { idx: local_idx, offset: 0 } },
-            );
-        } else if p.mode == ParamMode::Edit {
-            let scalar = env.scalar_kind(&p.ty).unwrap_or(WasmScalar::Int(IntWidth::Int64));
-            if scalar == WasmScalar::Decimal {
-                edit_dec_params.push((local_idx, WasmType::Scalar(WasmScalar::Decimal)));
-            }
-            bindings.insert(
-                p.name.clone(),
-                Binding::EditScalar { addr_local: local_idx, scalar },
-            );
-        } else {
-            let scalar = env.scalar_kind(&p.ty).unwrap_or(WasmScalar::Int(IntWidth::Int64));
-            if let WasmScalar::Int(w) = scalar
-                && w.bit_width() < 32
-            {
-                code.local_get(local_idx);
-                emit_narrow_mask(&mut code, w);
-                code.local_set(local_idx);
-            }
-            bindings.insert(p.name.clone(), Binding::Scalar { idx: local_idx, scalar });
-        }
-    }
-
-    let has_sret = matches!(desc.ret, RetShape::Sret(_));
-    let param_count = desc.decl.sig.params.len() as u32;
-    let contracts_agg = desc.decl.contracts.iter().any(|c| match c {
-        sal_core::ast::ContractClause::Requires(e, _)
-        | sal_core::ast::ContractClause::Ensures(e, _) => expr_uses_agg(env, e),
-    });
-    let may_need_frame =
-        has_sret || has_agg_param || stmts_use_agg(env, &desc.decl.body) || contracts_agg;
-    let param_bindings = bindings.clone();
-
+    let param_count = u32::try_from(f.params.len()).unwrap_or(u32::MAX);
+    let has_sret = ret == RetShape::Sret;
     let mut emitter = WasmEmitter {
-        env,
-        fn_name: &desc.decl.sig.name,
-        ret_shape: desc.ret.clone(),
-        code,
+        ctx,
+        mir: ctx.mir,
+        f,
+        ret,
+        code: CodeBuf::new(),
         next_local: param_count + u32::from(has_sret),
         extra_locals: Vec::new(),
-        bindings,
+        locals: BTreeMap::new(),
         sret_local: has_sret.then_some(param_count),
-        frame_ptr: None,
-        saved_sp: None,
+        frame_ptr: 0,
+        saved_sp: 0,
         used_restore: false,
         frame_used: 0,
         dec_mark: None,
-        edit_dec_params,
         used_imports: BTreeSet::new(),
         scratch_i32: None,
         scratch_i64: None,
-        contracts: &desc.decl.contracts,
-        param_bindings,
-        old_bindings: BTreeMap::new(),
-        in_old_capture: false,
         loop_stack: Vec::new(),
     };
-    if may_need_frame {
-        emitter.saved_sp = Some(emitter.fresh_local(ValType::I32));
-    }
-    if env.module_uses_decimal {
+    emitter.saved_sp = emitter.fresh_local(ValType::I32);
+    emitter.frame_ptr = emitter.fresh_local(ValType::I32);
+    if f.dec_frame != MirDecFrame::Skip {
         emitter.dec_mark = Some(emitter.fresh_local(ValType::I64));
     }
-    emitter.emit_body(&desc.decl.body)
+    emitter.bind_params()?;
+    emitter.emit_block(&f.body)?;
+    emitter.emit_fallthrough()?;
+    emitter.finish()
 }

@@ -1,18 +1,19 @@
-use super::kotlin_expr::{
-    emit_kt_expr, emit_kt_float_lit, kt_to_method,
-};
-use super::{TARGET, kt_ident, kt_type};
-use crate::emit::{EmitContext, EmitError, check_call_aliasing, unsupported};
-use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr, UnaryOp};
+//! Kotlin calls, constructors, checked casts and the runtime builtins Kotlin implements
+//! natively: UTF-8 `String` length / byte access / equality (byte-wise, through
+//! `toByteArray(Charsets.UTF_8)`) and exact `Decimal` arithmetic over `BigDecimal`.
+
+#![forbid(unsafe_code)]
+
+use super::kotlin_expr::{expr, format_kt_int, kt_to_method, owned, place};
+use super::kotlin_stmt::FnCx;
+use super::{TARGET, kt_ident, kt_name};
+use crate::emit::{EmitError, unsupported};
+use crate::mir::{MirArg, MirExpr, MirType};
 use sal_core::numeric::IntWidth;
-use std::collections::BTreeMap;
 
-/// An owned (deep-copied unless fresh) value of `expr` for a value copy of type `ty`.
-// @sace-calls kt_owned
-pub fn kt_copy_if_record(expr: &Expr, ty: &TypeExpr, rendered: String, ctx: &EmitContext) -> String {
-    super::kotlin_agg::kt_owned(expr, ty, rendered, ctx)
-}
-
+/// Checked integer conversion of the rendered `inner` from `sw` to `dw`.
+// @sace-calls kt_to_method
+// @sace-calls format_kt_int
 pub fn emit_kt_int_cast(inner: &str, sw: IntWidth, dw: IntWidth) -> String {
     if sw == dw {
         return inner.to_string();
@@ -24,246 +25,118 @@ pub fn emit_kt_int_cast(inner: &str, sw: IntWidth, dw: IntWidth) -> String {
     match (sw.is_signed(), dw.is_signed()) {
         (true, true) => format!(
             "salCheckSigned(({inner}).toLong(), {}, {}L).{to_m}()",
-            super::kotlin_expr::format_kt_int(IntWidth::Int64, dw.min_val()),
+            format_kt_int(IntWidth::Int64, dw.min_val()),
             dw.max_val()
         ),
         (true, false) if dw == IntWidth::UInt64 => format!("salSignedToU64(({inner}).toLong())"),
-        (true, false) => format!("salCheckUnsigned(({inner}).toLong(), {}L).{to_m}()", dw.max_val()),
-        (false, true) if sw == IntWidth::UInt64 => {
-            format!("salU64ToSigned(({inner}), {}L).{to_m}()", dw.max_val())
-        }
+        (false, true) if sw == IntWidth::UInt64 => format!("salU64ToSigned(({inner}), {}L).{to_m}()", dw.max_val()),
         (false, true) => format!("salCheckSigned(({inner}).toLong(), 0L, {}L).{to_m}()", dw.max_val()),
-        (false, false) if sw == IntWidth::UInt64 => {
-            format!("salU64ToUnsigned(({inner}), {}uL).{to_m}()", dw.max_val())
-        }
-        (false, false) => format!("salCheckUnsigned(({inner}).toLong(), {}L).{to_m}()", dw.max_val()),
+        (false, false) if sw == IntWidth::UInt64 => format!("salU64ToUnsigned(({inner}), {}uL).{to_m}()", dw.max_val()),
+        (_, false) => format!("salCheckUnsigned(({inner}).toLong(), {}L).{to_m}()", dw.max_val()),
     }
 }
 
-pub fn emit_kt_cast(
-    expr: &Expr,
-    ty: &TypeExpr,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<String, EmitError> {
-    let _ = kt_type(ty, ctx)?;
-    let dst_base = ctx.resolve_base(ty);
-    if ctx.is_decimal(dst_base) {
-        if let Expr::FloatLit(v, raw, _) = expr {
-            return emit_kt_float_lit(*v, raw, false, Some(dst_base), ctx);
-        }
-        if let Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } = expr
-            && let Expr::FloatLit(v, raw, _) = inner.as_ref()
-        {
-            return emit_kt_float_lit(*v, raw, true, Some(dst_base), ctx);
-        }
+/// Checked float -> integer conversion (NaN, infinities and out-of-range values throw).
+fn float_to_int(inner: &str, dw: IntWidth) -> String {
+    if dw == IntWidth::UInt64 {
+        return format!("salFloatToU64(({inner}).toDouble())");
     }
-    let Some(src_ty) = ctx.infer_expr_type(expr, locals) else {
-        return Err(unsupported(TARGET, format!("cast to `{ty}`")));
+    let (lo, lo_inc, hi) = match dw {
+        IntWidth::Int8 => ("-129.0", false, "128.0"),
+        IntWidth::Int16 => ("-32769.0", false, "32768.0"),
+        IntWidth::Int32 => ("-2147483649.0", false, "2147483648.0"),
+        IntWidth::Int64 => ("-9223372036854775808.0", true, "9223372036854775808.0"),
+        IntWidth::UInt8 => ("-1.0", false, "256.0"),
+        IntWidth::UInt16 => ("-1.0", false, "65536.0"),
+        IntWidth::UInt32 | IntWidth::UInt64 => ("-1.0", false, "4294967296.0"),
     };
-    let src_base = ctx.resolve_base(&src_ty);
-    let inner = emit_kt_expr(expr, None, ctx, locals)?;
-    if src_base == dst_base {
-        return Ok(inner);
-    }
-    let (TypeExpr::Named(sn), TypeExpr::Named(dn)) = (src_base, dst_base) else {
-        return Err(unsupported(TARGET, format!("cast to `{ty}`")));
-    };
-    let src_int = IntWidth::from_type_name(sn);
-    let dst_int = IntWidth::from_type_name(dn);
-    let src_flt = matches!(sn.as_str(), "Float" | "Float32" | "Float64");
-    let dst_flt = matches!(dn.as_str(), "Float" | "Float32" | "Float64");
-    match (src_int, dst_int, sn.as_str(), dn.as_str()) {
-        (Some(sw), Some(dw), _, _) => Ok(emit_kt_int_cast(&inner, sw, dw)),
-        (_, Some(IntWidth::UInt64), "Float" | "Float32" | "Float64", _) => {
-            Ok(format!("salFloatToU64(({inner}).toDouble())"))
-        }
-        (_, Some(dw), "Float" | "Float32" | "Float64", _) => {
-            let (lo, lo_inc, hi) = match dw {
-                IntWidth::Int8 => ("-129.0", false, "128.0"),
-                IntWidth::Int16 => ("-32769.0", false, "32768.0"),
-                IntWidth::Int32 => ("-2147483649.0", false, "2147483648.0"),
-                IntWidth::Int64 => ("-9223372036854775808.0", true, "9223372036854775808.0"),
-                IntWidth::UInt8 => ("-1.0", false, "256.0"),
-                IntWidth::UInt16 => ("-1.0", false, "65536.0"),
-                IntWidth::UInt32 | IntWidth::UInt64 => ("-1.0", false, "4294967296.0"),
-            };
-            Ok(format!("salFloatToSigned(({inner}).toDouble(), {lo}, {lo_inc}, {hi}).{}()", kt_to_method(dw)))
-        }
-        (_, Some(dw), "Decimal", _) => Ok(match dw {
-            IntWidth::UInt64 => format!("salDecToU64({inner})"),
-            _ => format!(
-                "salDecToSigned(({inner}), {}, {}L).{}()",
-                super::kotlin_expr::format_kt_int(IntWidth::Int64, dw.min_val()),
-                dw.max_val(),
-                kt_to_method(dw)
-            ),
-        }),
-        (Some(IntWidth::UInt64), _, _, "Decimal") => Ok(format!("salCheckDec(BigDecimal(({inner}).toString()))")),
-        (Some(_), _, _, "Decimal") => Ok(format!("salCheckDec(BigDecimal.valueOf(({inner}).toLong()))")),
-        (_, _, _, "Decimal") if src_flt => Ok(format!("salFloatToDec(({inner}).toDouble())")),
-        (_, _, "Decimal", "Float32") => Ok(format!("({inner}).toFloat()")),
-        (_, _, "Decimal", "Float" | "Float64") => Ok(format!("({inner}).toDouble()")),
-        (Some(_), _, _, "Float32") => Ok(format!("({inner}).toFloat()")),
-        (Some(_), _, _, "Float" | "Float64") => Ok(format!("({inner}).toDouble()")),
-        (_, _, _, "Float32") if src_flt => Ok(format!("({inner}).toFloat()")),
-        (_, _, _, "Float" | "Float64") if src_flt => Ok(format!("({inner}).toDouble()")),
-        _ if src_flt && dst_flt => Ok(inner),
-        _ => Err(unsupported(TARGET, format!("cast from `{sn}` to `{dn}`"))),
-    }
+    format!("salFloatToSigned(({inner}).toDouble(), {lo}, {lo_inc}, {hi}).{}()", kt_to_method(dw))
 }
 
-pub fn emit_kt_ctor(
-    prefix: &str,
-    fields: &[Field],
-    args: &[CallArg],
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<String, EmitError> {
-    if fields.is_empty() && args.is_empty() {
-        return Ok(prefix.to_string());
+/// `Cast(inner)` into `dst`, checked exactly like the native backends.
+// @sace-calls emit_kt_int_cast
+// @sace-calls float_to_int
+pub fn cast(inner: &MirExpr, dst: &MirType, cx: &FnCx<'_>) -> Result<String, EmitError> {
+    let x = expr(inner, cx)?;
+    let src = &inner.ty;
+    if src == dst {
+        return Ok(x);
     }
-    if fields.len() != args.len() {
-        return Err(unsupported(TARGET, format!("constructor `{prefix}` arity mismatch")));
+    let float = |t: &MirType| matches!(t, MirType::Float32 | MirType::Float64);
+    Ok(match (src, dst) {
+        (MirType::Int(sw), MirType::Int(dw)) => emit_kt_int_cast(&x, *sw, *dw),
+        (s, MirType::Int(dw)) if float(s) => float_to_int(&x, *dw),
+        (MirType::Decimal, MirType::Int(IntWidth::UInt64)) => format!("salDecToU64({x})"),
+        (MirType::Decimal, MirType::Int(dw)) => format!(
+            "salDecToSigned(({x}), {}, {}L).{}()",
+            format_kt_int(IntWidth::Int64, dw.min_val()),
+            dw.max_val(),
+            kt_to_method(*dw)
+        ),
+        (MirType::Int(IntWidth::UInt64), MirType::Decimal) => format!("salCheckDec(BigDecimal(({x}).toString()))"),
+        (MirType::Int(_), MirType::Decimal) => format!("salCheckDec(BigDecimal.valueOf(({x}).toLong()))"),
+        (s, MirType::Decimal) if float(s) => format!("salFloatToDec(({x}).toDouble())"),
+        (MirType::Int(_) | MirType::Decimal | MirType::Float64, MirType::Float32) => format!("({x}).toFloat()"),
+        (MirType::Int(_) | MirType::Decimal | MirType::Float32, MirType::Float64) => format!("({x}).toDouble()"),
+        (MirType::Bool, MirType::Int(w)) => format!("(if ({x}) {} else {})", format_kt_int(*w, 1), format_kt_int(*w, 0)),
+        (MirType::Int(w), MirType::Bool) => format!("(({x}) != {})", format_kt_int(*w, 0)),
+        _ => return Err(unsupported(TARGET, format!("cast from `{src:?}` to `{dst:?}`"))),
+    })
+}
+
+/// A user function or extern call: by-value arguments are owned copies, `edit` places are
+/// passed as the shared JVM reference.
+// @sace-calls owned
+// @sace-calls place
+pub fn call(callee: &str, args: &[MirArg], cx: &FnCx<'_>) -> Result<String, EmitError> {
+    let mut parts = Vec::with_capacity(args.len());
+    for arg in args {
+        parts.push(match arg {
+            MirArg::Value(v) => owned(v, cx)?,
+            MirArg::Place(p) => place(p, cx),
+        });
     }
-    let named = args.iter().any(|a| a.name.is_some());
+    Ok(format!("{}({})", kt_name(callee), parts.join(", ")))
+}
+
+/// `qual(field = value, ...)` with every field an owned value (named, in evaluation order).
+// @sace-calls owned
+pub fn ctor(qual: &str, fields: &[(String, MirExpr)], cx: &FnCx<'_>) -> Result<String, EmitError> {
     let mut parts = Vec::with_capacity(fields.len());
-    for (i, field) in fields.iter().enumerate() {
-        let arg = if named {
-            args.iter()
-                .find(|a| a.name.as_deref() == Some(field.name.as_str()))
-                .ok_or_else(|| {
-                    unsupported(TARGET, format!("missing field `{}` in `{prefix}`", field.name))
-                })?
-        } else {
-            &args[i]
-        };
-        let raw = emit_kt_expr(&arg.expr, Some(&field.ty), ctx, locals)?;
-        let val = kt_copy_if_record(&arg.expr, &field.ty, raw, ctx);
-        parts.push(format!("{} = {val}", kt_ident(&field.name)));
+    for (name, value) in fields {
+        parts.push(format!("{} = {}", kt_ident(name), owned(value, cx)?));
     }
-    Ok(format!("{prefix}({})", parts.join(", ")))
+    Ok(format!("{qual}({})", parts.join(", ")))
 }
 
-pub fn emit_kt_builtin(
-    callee: &str,
-    args: &[CallArg],
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<Option<String>, EmitError> {
-    let dec = TypeExpr::named("Decimal");
-    let i64_ty = TypeExpr::named("Int");
-    // @sace-calls emit_kt_p111_call
-    if let Some(res) = super::kotlin_p111::emit_kt_p111_call(callee, args, expected, ctx, locals) {
-        return res.map(Some);
-    }
-    let rendered = match (callee, args) {
-        ("arrayLength", [a]) => {
-            format!("({}).size.toLong()", emit_kt_expr(&a.expr, None, ctx, locals)?)
-        }
-        ("decimalFromInt", [v]) => format!(
-            "salCheckDec(BigDecimal.valueOf({}))",
-            emit_kt_expr(&v.expr, Some(&i64_ty), ctx, locals)?
-        ),
-        ("decimalFromScaled", [m, s]) => format!(
-            "salDecFromScaled({}, {})",
-            emit_kt_expr(&m.expr, Some(&i64_ty), ctx, locals)?,
-            emit_kt_expr(&s.expr, Some(&i64_ty), ctx, locals)?
-        ),
-        ("decimalAdd", [a, b]) => format!(
-            "salDecAdd({}, {})",
-            emit_kt_expr(&a.expr, Some(&dec), ctx, locals)?,
-            emit_kt_expr(&b.expr, Some(&dec), ctx, locals)?
-        ),
-        ("decimalSub", [a, b]) => format!(
-            "salDecSub({}, {})",
-            emit_kt_expr(&a.expr, Some(&dec), ctx, locals)?,
-            emit_kt_expr(&b.expr, Some(&dec), ctx, locals)?
-        ),
-        ("decimalMul", [a, b]) => format!(
-            "salDecMul({}, {})",
-            emit_kt_expr(&a.expr, Some(&dec), ctx, locals)?,
-            emit_kt_expr(&b.expr, Some(&dec), ctx, locals)?
-        ),
-        ("decimalEquals", [a, b]) => format!(
-            "(({}).compareTo({}) == 0)",
-            emit_kt_expr(&a.expr, Some(&dec), ctx, locals)?,
-            emit_kt_expr(&b.expr, Some(&dec), ctx, locals)?
-        ),
-        ("decimalLessThan", [a, b]) => format!(
-            "(({}).compareTo({}) < 0)",
-            emit_kt_expr(&a.expr, Some(&dec), ctx, locals)?,
-            emit_kt_expr(&b.expr, Some(&dec), ctx, locals)?
-        ),
-        ("decimalMantissa", [v]) => {
-            format!("salDecMantissa({})", emit_kt_expr(&v.expr, Some(&dec), ctx, locals)?)
-        }
-        ("decimalScale", [v]) => {
-            format!("salDecScale({})", emit_kt_expr(&v.expr, Some(&dec), ctx, locals)?)
-        }
-        ("stringLength", [s]) => format!(
-            "({}).toByteArray(Charsets.UTF_8).size.toLong()",
-            emit_kt_expr(&s.expr, None, ctx, locals)?
-        ),
-        ("stringEquals", [a, b]) => format!(
-            "(({}) == ({}))",
-            emit_kt_expr(&a.expr, None, ctx, locals)?,
-            emit_kt_expr(&b.expr, None, ctx, locals)?
-        ),
-        ("stringConcat", [a, b]) => format!(
-            "(({}) + ({}))",
-            emit_kt_expr(&a.expr, None, ctx, locals)?,
-            emit_kt_expr(&b.expr, None, ctx, locals)?
-        ),
-        ("bytesLength", [b]) => {
-            format!("({}).size.toLong()", emit_kt_expr(&b.expr, None, ctx, locals)?)
-        }
-        ("bytesGet", [b, i]) => format!(
-            "({})[salCheckSigned(({}), 0L, Int.MAX_VALUE.toLong()).toInt()].toUByte()",
-            emit_kt_expr(&b.expr, None, ctx, locals)?,
-            emit_kt_expr(&i.expr, Some(&i64_ty), ctx, locals)?
-        ),
-        _ => return Ok(None),
-    };
-    Ok(Some(rendered))
+/// The variant of `choice` tagged `tag`: a `data object` or a payload `data class` instance.
+// @sace-calls ctor
+pub fn variant(choice: &str, tag: i64, fields: &[(String, MirExpr)], cx: &FnCx<'_>) -> Result<String, EmitError> {
+    let v = cx.mir.choices.get(choice).and_then(|c| c.variants.iter().find(|v| v.tag == tag));
+    let v = v.ok_or_else(|| unsupported(TARGET, format!("unknown variant #{tag} of `{choice}`")))?;
+    let qual = format!("{}.{}", kt_name(choice), kt_name(&v.name));
+    if fields.is_empty() { Ok(qual) } else { ctor(&qual, fields, cx) }
 }
 
-pub fn emit_kt_call(
-    callee: &str,
-    args: &[CallArg],
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<String, EmitError> {
-    check_call_aliasing(args, TARGET)?;
-    if let Some(rec) = ctx.records.get(callee) {
-        return emit_kt_ctor(&kt_ident(callee), &rec.fields, args, ctx, locals);
-    }
-    if let Some(ch_name) = ctx.variants.get(callee)
-        && let Some(choice) = ctx.choices.get(ch_name)
-        && let Some(variant) = choice.variants.iter().find(|v| v.name == callee)
-    {
-        let qual = format!("{}.{}", kt_ident(ch_name), kt_ident(callee));
-        return emit_kt_ctor(&qual, &variant.fields, args, ctx, locals);
-    }
-    if let Some(sig) = ctx.functions.get(callee) {
-        let mut rendered = Vec::with_capacity(args.len());
-        for (idx, a) in args.iter().enumerate() {
-            let p_ty = sig.params.get(idx).map(|p| &p.ty);
-            let is_edit = a.mode == ParamMode::Edit
-                || sig.params.get(idx).is_some_and(|p| p.mode == ParamMode::Edit);
-            let raw = emit_kt_expr(&a.expr, p_ty, ctx, locals)?;
-            let val = match (is_edit, p_ty) {
-                (false, Some(ty)) => kt_copy_if_record(&a.expr, ty, raw, ctx),
-                _ => raw,
-            };
-            rendered.push(val);
+/// A `sal_rt_*` builtin Kotlin implements natively (anything else was rejected by the pre-gate).
+pub fn runtime(symbol: &str, args: &[MirExpr], cx: &FnCx<'_>) -> Result<String, EmitError> {
+    let ops = args.iter().map(|a| expr(a, cx)).collect::<Result<Vec<String>, EmitError>>()?;
+    Ok(match (symbol, ops.as_slice()) {
+        ("sal_rt_str_len", [s]) => format!("({s}).toByteArray(Charsets.UTF_8).size.toLong()"),
+        ("sal_rt_str_byte_at", [s, i]) => {
+            format!("(salSliceGet(({s}).toByteArray(Charsets.UTF_8).asList(), ({i}).toLong()).toLong() and 0xFFL)")
         }
-        return Ok(format!("{}({})", kt_ident(callee), rendered.join(", ")));
-    }
-    if let Some(b) = emit_kt_builtin(callee, args, expected, ctx, locals)? {
-        return Ok(b);
-    }
-    Err(unsupported(TARGET, format!("call to `{callee}`")))
+        ("sal_rt_str_eq", [a, b]) => format!("(({a}) == ({b}))"),
+        ("sal_rt_str_concat", [a, b]) => format!("(({a}) + ({b}))"),
+        ("sal_rt_dec_from_int", [v]) => format!("salCheckDec(BigDecimal.valueOf({v}))"),
+        ("sal_rt_dec_from_scaled", [m, s]) => format!("salDecFromScaled({m}, {s})"),
+        ("sal_rt_dec_add", [a, b]) => format!("salDecAdd({a}, {b})"),
+        ("sal_rt_dec_sub", [a, b]) => format!("salDecSub({a}, {b})"),
+        ("sal_rt_dec_mul", [a, b]) => format!("salDecMul({a}, {b})"),
+        ("sal_rt_dec_eq", [a, b]) => format!("(({a}).compareTo({b}) == 0)"),
+        ("sal_rt_dec_lt", [a, b]) => format!("(({a}).compareTo({b}) < 0)"),
+        ("sal_rt_dec_mantissa", [v]) => format!("salDecMantissa({v})"),
+        ("sal_rt_dec_scale", [v]) => format!("salDecScale({v})"),
+        _ => return Err(unsupported(TARGET, format!("runtime builtin `{symbol}` with {} operand(s)", args.len()))),
+    })
 }

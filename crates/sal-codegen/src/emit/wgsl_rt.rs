@@ -1,48 +1,32 @@
-use super::super::EmitContext;
-use sal_core::ast::{BinOp, TypeExpr};
+//! WGSL runtime helpers: checked 32-bit integer arithmetic (division-free 16-bit split
+//! `sal_mul_*`, `sal_rem_i32` as `a - (a / b) * b`), fast-math-safe `sal_div_f32`, checked
+//! casts, shift / rotate counts, and array index checks. A failed check sets `sal_fault`,
+//! which the host reports as a trap.
+
+use crate::mir::MirType;
+use sal_core::ast::BinOp;
+use sal_core::numeric::IntWidth;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WgslScalar {
+pub(super) enum WgslScalar {
     I32,
     U32,
     F32,
 }
 
-pub const fn wgsl_scalar_name(s: WgslScalar) -> &'static str {
-    match s {
-        WgslScalar::I32 => "i32",
-        WgslScalar::U32 => "u32",
-        WgslScalar::F32 => "f32",
-    }
-}
-
-pub fn wgsl_scalar_sal_type(s: WgslScalar) -> TypeExpr {
-    match s {
-        WgslScalar::I32 => TypeExpr::named("Int32"),
-        WgslScalar::U32 => TypeExpr::named("UInt32"),
-        WgslScalar::F32 => TypeExpr::named("Float32"),
-    }
-}
-
-pub fn wgsl_scalar_of_name(name: &str) -> Option<WgslScalar> {
-    match name {
-        "Float32" => Some(WgslScalar::F32),
-        "Int32" => Some(WgslScalar::I32),
-        "UInt32" => Some(WgslScalar::U32),
-        _ => None,
-    }
-}
-
-pub fn wgsl_scalar_of(ty: Option<&TypeExpr>, ctx: &EmitContext) -> Option<WgslScalar> {
-    match ctx.resolve_base(ty?) {
-        TypeExpr::Named(n) => wgsl_scalar_of_name(n),
+/// The WGSL 32-bit scalar of `ty` (`None` for `Bool`, aggregates and other widths).
+pub(super) const fn wgsl_scalar(ty: &MirType) -> Option<WgslScalar> {
+    match ty {
+        MirType::Int(IntWidth::Int32) => Some(WgslScalar::I32),
+        MirType::Int(IntWidth::UInt32) => Some(WgslScalar::U32),
+        MirType::Float32 => Some(WgslScalar::F32),
         _ => None,
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum WgslHelper {
+pub(super) enum WgslHelper {
     AddI32,
     SubI32,
     MulI32,
@@ -59,12 +43,17 @@ pub enum WgslHelper {
     U32ToI32,
     F32ToI32,
     F32ToU32,
-    /// Phase 1.1.1 shift / rotate / index / assert helpers.
-    P111(super::wgsl_p111::WgslP111),
+    CountI32,
+    CountU32,
+    IndexI32,
+    IndexU32,
+    RotlI32,
+    RotrI32,
+    RotlU32,
+    RotrU32,
 }
 
-// @sace-calls wgsl_p111_name
-pub const fn wgsl_helper_name(h: WgslHelper) -> &'static str {
+pub(super) const fn wgsl_helper_name(h: WgslHelper) -> &'static str {
     match h {
         WgslHelper::AddI32 => "sal_add_i32",
         WgslHelper::SubI32 => "sal_sub_i32",
@@ -82,11 +71,24 @@ pub const fn wgsl_helper_name(h: WgslHelper) -> &'static str {
         WgslHelper::U32ToI32 => "sal_u32_to_i32",
         WgslHelper::F32ToI32 => "sal_f32_to_i32",
         WgslHelper::F32ToU32 => "sal_f32_to_u32",
-        WgslHelper::P111(h) => super::wgsl_p111::wgsl_p111_name(h),
+        WgslHelper::CountI32 => "sal_count_i32",
+        WgslHelper::CountU32 => "sal_count_u32",
+        WgslHelper::IndexI32 => "sal_index_i32",
+        WgslHelper::IndexU32 => "sal_index_u32",
+        WgslHelper::RotlI32 => "sal_rotl_i32",
+        WgslHelper::RotrI32 => "sal_rotr_i32",
+        WgslHelper::RotlU32 => "sal_rotl_u32",
+        WgslHelper::RotrU32 => "sal_rotr_u32",
     }
 }
 
-pub const fn wgsl_bin_helper(scalar: WgslScalar, op: BinOp) -> Option<WgslHelper> {
+/// `true` for every helper that may set `sal_fault` (all but `sal_div_f32` and the rotates).
+pub(super) const fn wgsl_helper_faults(h: WgslHelper) -> bool {
+    !matches!(h, WgslHelper::DivF32 | WgslHelper::RotlI32 | WgslHelper::RotrI32 | WgslHelper::RotlU32 | WgslHelper::RotrU32)
+}
+
+/// Checked helper for arithmetic `op` on `scalar` (`None`: a plain WGSL operator).
+pub(super) const fn wgsl_bin_helper(scalar: WgslScalar, op: BinOp) -> Option<WgslHelper> {
     match (scalar, op) {
         (WgslScalar::I32, BinOp::Add) => Some(WgslHelper::AddI32),
         (WgslScalar::I32, BinOp::Sub) => Some(WgslHelper::SubI32),
@@ -103,25 +105,14 @@ pub const fn wgsl_bin_helper(scalar: WgslScalar, op: BinOp) -> Option<WgslHelper
     }
 }
 
-pub(super) fn wgsl_cast_expr(
-    src: WgslScalar,
-    dst: WgslScalar,
-    inner: &str,
-    helpers: &mut BTreeSet<WgslHelper>,
-    setup: &mut super::WgslSetup,
-) -> String {
-    let helper = match (src, dst) {
+/// Checked conversion helper between two 32-bit scalars (`None`: a plain `T(x)` conversion).
+pub(super) const fn wgsl_cast_helper(src: WgslScalar, dst: WgslScalar) -> Option<WgslHelper> {
+    match (src, dst) {
         (WgslScalar::I32, WgslScalar::U32) => Some(WgslHelper::I32ToU32),
         (WgslScalar::U32, WgslScalar::I32) => Some(WgslHelper::U32ToI32),
         (WgslScalar::F32, WgslScalar::I32) => Some(WgslHelper::F32ToI32),
         (WgslScalar::F32, WgslScalar::U32) => Some(WgslHelper::F32ToU32),
         _ => None,
-    };
-    if let Some(h) = helper {
-        helpers.insert(h);
-        setup.call(format!("{}({inner})", wgsl_helper_name(h)))
-    } else {
-        format!("{}({inner})", wgsl_scalar_name(dst))
     }
 }
 
@@ -187,7 +178,6 @@ fn sal_neg_i32(a: i32) -> i32 {
     }
 }
 
-// @sace-calls wgsl_p111_body
 const fn wgsl_other_helper_body(helper: WgslHelper) -> &'static str {
     match helper {
         WgslHelper::AddU32 => "\
@@ -228,7 +218,7 @@ fn sal_rem_u32(a: u32, b: u32) -> u32 {
 fn sal_div_f32(a: f32, b: f32) -> f32 {
     if (b == 0.0) {
         if (a == 0.0 || (bitcast<u32>(a) & 0x7fffffffu) > 0x7f800000u) { return bitcast<f32>(0x7fc00000u); }
-        return select(bitcast<f32>(0x7f800000u), bitcast<f32>(0xff800000u), a < 0.0);
+        return select(bitcast<f32>(0x7f800000u), bitcast<f32>(0xff800000u), ((bitcast<u32>(a) ^ bitcast<u32>(b)) & 0x80000000u) != 0u);
     }
     return a / b;
 }\n\n",
@@ -254,26 +244,70 @@ fn sal_f32_to_u32(x: f32) -> u32 {
     if ((bits & 0x7f800000u) == 0x7f800000u || x <= -1.0 || x >= 4294967296.0) { sal_fault = 1u; return 0u; }
     return u32(trunc(x));
 }\n\n",
-        WgslHelper::P111(h) => super::wgsl_p111::wgsl_p111_body(h),
         _ => "",
     }
 }
 
+/// WGSL source of the shift / rotate count, index and rotate helpers. Counts are checked
+/// first, so the rotates see `0 <= n < 32`.
+const fn wgsl_bit_helper_body(helper: WgslHelper) -> &'static str {
+    match helper {
+        WgslHelper::CountI32 => "\
+fn sal_count_i32(n: i32) -> u32 {
+    if (n < 0i || n >= 32i) { sal_fault = 1u; return 0u; }
+    return u32(n);
+}\n\n",
+        WgslHelper::CountU32 => "\
+fn sal_count_u32(n: u32) -> u32 {
+    if (n >= 32u) { sal_fault = 1u; return 0u; }
+    return n;
+}\n\n",
+        WgslHelper::IndexI32 => "\
+fn sal_index_i32(i: i32, n: u32) -> u32 {
+    if (i < 0i || u32(i) >= n) { sal_fault = 1u; return 0u; }
+    return u32(i);
+}\n\n",
+        WgslHelper::IndexU32 => "\
+fn sal_index_u32(i: u32, n: u32) -> u32 {
+    if (i >= n) { sal_fault = 1u; return 0u; }
+    return i;
+}\n\n",
+        WgslHelper::RotlI32 => "\
+fn sal_rotl_i32(a: i32, n: u32) -> i32 {
+    let u: u32 = bitcast<u32>(a);
+    return bitcast<i32>((u << n) | (u >> ((32u - n) % 32u)));
+}\n\n",
+        WgslHelper::RotrI32 => "\
+fn sal_rotr_i32(a: i32, n: u32) -> i32 {
+    let u: u32 = bitcast<u32>(a);
+    return bitcast<i32>((u >> n) | (u << ((32u - n) % 32u)));
+}\n\n",
+        WgslHelper::RotlU32 => "\
+fn sal_rotl_u32(a: u32, n: u32) -> u32 {
+    return (a << n) | (a >> ((32u - n) % 32u));
+}\n\n",
+        WgslHelper::RotrU32 => "\
+fn sal_rotr_u32(a: u32, n: u32) -> u32 {
+    return (a >> n) | (a << ((32u - n) % 32u));
+}\n\n",
+        _ => "",
+    }
+}
+
+/// Writes `var<private> sal_fault` (when `needs_fault` or any checked helper is used) and
+/// every helper in `used`. `sal_div_f32` alone never faults.
 // @sace-calls wgsl_i32_helper_body
 // @sace-calls wgsl_other_helper_body
-pub fn emit_wgsl_helpers(out: &mut String, used: &BTreeSet<WgslHelper>, needs_fault: bool) {
-    let emit_fault = needs_fault || used.iter().any(|&h| h != WgslHelper::DivF32);
-    if !emit_fault && used.is_empty() {
-        return;
-    }
-    if emit_fault {
+// @sace-calls wgsl_bit_helper_body
+pub(super) fn emit_wgsl_helpers(out: &mut String, used: &BTreeSet<WgslHelper>, needs_fault: bool) {
+    if needs_fault || used.iter().any(|&h| h != WgslHelper::DivF32) {
         out.push_str("var<private> sal_fault: u32 = 0u;\n\n");
     }
     for &helper in used {
-        let body = if let Some(b) = wgsl_i32_helper_body(helper) {
-            b
-        } else {
-            wgsl_other_helper_body(helper)
+        let body = match wgsl_i32_helper_body(helper) {
+            Some(b) => b,
+            None if wgsl_bit_helper_body(helper).is_empty() => wgsl_other_helper_body(helper),
+            None => wgsl_bit_helper_body(helper),
         };
         out.push_str(body);
     }

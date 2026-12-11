@@ -1,288 +1,250 @@
-//! Structured Cranelift control flow: statement and expression `if`, `while`, half-open `for`
-//! ranges, `break` / `continue`, and the value sinks that let `if` / `match` branches yield values.
+//! Structured `SAL-MIR` control flow in Cranelift IR: `If`, `While`, `ForRange`, `Break` /
+//! `Continue` (through a stack of `(break target, continue target)` blocks), and `Match`.
+//!
+//! `ForRange` evaluates `start` and `end` once, keeps the induction variable in an SSA
+//! variable, and always routes `continue` through a dedicated step block that increments the
+//! variable before re-testing `i < end` (so `continue` never spins). The test guarantees
+//! `i <= MAX - 1`, so the step never wraps. `While` continues straight to its condition.
+//! `Match` compares the discriminant (the `i64` tag at offset 0 of a choice, or the scalar
+//! itself) arm by arm (integer literals outside the scrutinee's width are skipped); a variant
+//! arm copies its payload fields into fresh locals.
 
-use super::lower::{FnLowerer, LocalSlot};
-use super::numeric::lower_zero_scalar;
-use super::{ClifScalar, JitError, JitType, clif_type_of};
+use super::JitError;
+use super::driver::scalar_type;
+use super::expr::int_imm;
+use super::lower::{Addr, FnLowerer, Local};
+use crate::mir::{MirArm, MirBinding, MirExpr, MirPattern, MirStmt, MirType};
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, TrapCode, Value};
+use cranelift_codegen::ir::{Block, InstBuilder, Value, types};
 use cranelift_module::Module as ClifModule;
-use sal_core::ast::{Expr, Stmt};
-
-/// Where the branches of an `if` / `match` deliver their result.
-pub enum BranchSink {
-    /// Statement form: branches produce no value.
-    Stmt,
-    /// Scalar expression: every value branch jumps to the merge block with one argument.
-    Scalar { hint: Option<ClifScalar>, ty: Option<ClifScalar> },
-    /// Aggregate expression: every value branch writes its aggregate into `dst`.
-    Agg { target: JitType, dst: Value },
-}
-
-impl BranchSink {
-    pub const fn is_value(&self) -> bool {
-        !matches!(self, Self::Stmt)
-    }
-}
 
 impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
-    /// Lowers one branch body. In value form the trailing `Stmt::Expr` is delivered to `sink`
-    /// and the branch jumps to `merge` itself, leaving `terminated` set; diverging branches
-    /// (`return`, `break`, `continue`) never reach `merge`.
-    // Each body is its own `Own` scope: its values are dropped before control leaves it.
-    // @sace-calls infer_type
-    // @sace-calls lower_agg_into
-    // @sace-calls own_agg_sink
-    // @sace-calls own_return_mode
-    // @sace-calls own_scalar_sink
-    // @sace-calls own_scope_pop
-    // @sace-calls own_scope_push
-    pub fn lower_arm_body(&mut self, body: &[Stmt], merge: Block, sink: &mut BranchSink) -> Result<(), JitError> {
-        let (init, tail) = match (sink.is_value(), body.split_last()) {
-            (true, Some((Stmt::Expr { expr, .. }, init))) => (init, Some(expr)),
-            _ => (body, None),
-        };
-        self.own_scope_push();
-        self.lower_stmts(init)?;
-        let Some(tail) = tail else {
-            return self.own_scope_pop();
-        };
-        if self.terminated {
-            return self.own_scope_pop();
-        }
-        match sink {
-            BranchSink::Stmt => return self.own_scope_pop(),
-            BranchSink::Scalar { hint, ty } => {
-                let (val, scalar) = self.lower_scalar_expr_hint(tail, hint.or(*ty))?;
-                if self.terminated {
-                    // A diverging tail (`if` / `match` whose branches all exit) delivers nothing.
-                    self.fill_unreachable_tail();
-                    return self.own_scope_pop();
-                }
-                let mode = self.own_return_mode(tail, false);
-                let val = self.own_scalar_sink(tail, mode, val)?;
-                let actual = self.builder.func.dfg.value_type(val);
-                match ty {
-                    Some(prev) if clif_type_of(*prev) != actual => {
-                        return self.err(format!("branch value type mismatch: expected {prev:?}, got {actual}"));
-                    }
-                    Some(_) => {}
-                    None => {
-                        self.builder.append_block_param(merge, actual);
-                        *ty = Some(scalar);
-                    }
-                }
-                self.own_scope_pop()?;
-                self.builder.ins().jump(merge, &[BlockArg::Value(val)]);
-            }
-            BranchSink::Agg { target, dst } => {
-                let (target, dst) = (target.clone(), *dst);
-                self.lower_agg_into(tail, &target, dst)?;
-                if self.terminated {
-                    self.fill_unreachable_tail();
-                    return self.own_scope_pop();
-                }
-                if let Some(src) = self.infer_type(tail) {
-                    let mode = self.own_return_mode(tail, false);
-                    self.own_agg_sink(tail, mode, &src, dst)?;
-                }
-                self.own_scope_pop()?;
-                self.builder.ins().jump(merge, &[]);
-            }
-        }
-        self.terminated = true;
-        Ok(())
+    /// Start lowering into `block`.
+    pub fn start(&mut self, block: Block) {
+        self.b.switch_to_block(block);
+        self.terminated = false;
     }
 
-    /// Joins the branches of an `if` / `match` at `merge`. Value forms always continue in
-    /// `merge` and return the joined scalar; when every branch diverged, `merge` has no
-    /// predecessors, so `terminated` stays set and the returned placeholder is dead code
-    /// whose type never constrains an enclosing branch join.
-    pub fn finish_branches(&mut self, merge: Block, all_terminated: bool, sink: &BranchSink) -> Option<Value> {
-        if !sink.is_value() && all_terminated {
-            self.builder.seal_block(merge);
+    // @sace-calls stmts
+    /// Lower `body` into `block`, falling through to `next`; returns `true` if it terminated.
+    pub fn branch(&mut self, block: Block, body: &[MirStmt], next: Block) -> Result<bool, JitError> {
+        self.start(block);
+        self.stmts(body)?;
+        let term = self.terminated;
+        if !term {
+            self.b.ins().jump(next, &[]);
+        }
+        Ok(term)
+    }
+
+    /// Two-armed `If`; the merge block is only entered when some arm falls through.
+    pub fn emit_if(&mut self, cond: &MirExpr, then_body: &[MirStmt], else_body: &[MirStmt]) -> Result<(), JitError> {
+        let c = self.scalar(cond)?;
+        let (then_b, else_b, merge) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(c, then_b, &[], else_b, &[]);
+        let then_term = self.branch(then_b, then_body, merge)?;
+        let else_term = self.branch(else_b, else_body, merge)?;
+        if then_term && else_term {
             self.terminated = true;
-            return None;
-        }
-        self.builder.switch_to_block(merge);
-        self.builder.seal_block(merge);
-        self.terminated = sink.is_value() && self.builder.is_unreachable();
-        match sink {
-            BranchSink::Scalar { ty: Some(_), .. } => self.builder.block_params(merge).first().copied(),
-            BranchSink::Scalar { ty: None, hint } => {
-                Some(lower_zero_scalar(self.builder, hint.unwrap_or(ClifScalar::Handle)))
-            }
-            BranchSink::Stmt | BranchSink::Agg { .. } => None,
-        }
-    }
-
-    // @sace-calls lower_arm_body
-    fn lower_branch(&mut self, block: Block, body: &[Stmt], merge: Block, sink: &mut BranchSink) -> Result<bool, JitError> {
-        self.builder.switch_to_block(block);
-        self.builder.seal_block(block);
-        self.terminated = false;
-        let saved_locals = (self.locals.clone(), self.local_types.clone());
-        let res = self.lower_arm_body(body, merge, sink);
-        (self.locals, self.local_types) = saved_locals;
-        res?;
-        if !self.terminated {
-            self.builder.ins().jump(merge, &[]);
-        }
-        Ok(self.terminated)
-    }
-
-    // @sace-calls lower_branch
-    // @sace-calls finish_branches
-    pub fn lower_if(
-        &mut self,
-        cond: &Expr,
-        then_body: &[Stmt],
-        else_body: &[Stmt],
-        sink: &mut BranchSink,
-    ) -> Result<Option<Value>, JitError> {
-        let (cond_val, _) = self.lower_scalar_expr(cond)?;
-        let then_block = self.builder.create_block();
-        let else_block = self.builder.create_block();
-        let merge_block = self.builder.create_block();
-        self.builder.ins().brif(cond_val, then_block, &[], else_block, &[]);
-        let then_term = self.lower_branch(then_block, then_body, merge_block, sink)?;
-        let else_term = self.lower_branch(else_block, else_body, merge_block, sink)?;
-        Ok(self.finish_branches(merge_block, then_term && else_term, sink))
-    }
-
-    /// Scalar-valued `if` / `match` expression (including `Unit` and all-diverging `Never`).
-    // @sace-calls lower_if
-    pub fn lower_branch_value(&mut self, expr: &Expr, hint: Option<ClifScalar>) -> Result<(Value, ClifScalar), JitError> {
-        let mut sink = BranchSink::Scalar { hint, ty: None };
-        let joined = match expr {
-            Expr::If { cond, then_body, else_body, .. } => self.lower_if(cond, then_body, else_body, &mut sink)?,
-            Expr::Match { scrutinee, arms, .. } => self.lower_match(scrutinee, arms, &mut sink)?,
-            _ => return self.err("expected an `if` or `match` expression"),
-        };
-        let BranchSink::Scalar { ty, .. } = sink else {
-            return self.err("scalar branch sink changed kind");
-        };
-        let scalar = ty.or(hint).unwrap_or(ClifScalar::Handle);
-        match joined {
-            Some(val) => Ok((val, scalar)),
-            None => self.err("`if` / `match` expression produced no value"),
-        }
-    }
-
-    /// Aggregate-valued `if` / `match` expression written into `dst`.
-    // @sace-calls lower_if
-    pub fn lower_branch_into(&mut self, expr: &Expr, target: &JitType, dst: Value) -> Result<(), JitError> {
-        let mut sink = BranchSink::Agg { target: target.clone(), dst };
-        match expr {
-            Expr::If { cond, then_body, else_body, .. } => self.lower_if(cond, then_body, else_body, &mut sink)?,
-            Expr::Match { scrutinee, arms, .. } => self.lower_match(scrutinee, arms, &mut sink)?,
-            _ => return self.err("expected an `if` or `match` expression"),
-        };
-        Ok(())
-    }
-
-    // @sace-calls lower_branch
-    pub fn lower_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<(), JitError> {
-        let header = self.builder.create_block();
-        let body_block = self.builder.create_block();
-        let exit = self.builder.create_block();
-        self.builder.ins().jump(header, &[]);
-        self.builder.switch_to_block(header);
-        let (cond_val, _) = self.lower_scalar_expr(cond)?;
-        self.builder.ins().brif(cond_val, body_block, &[], exit, &[]);
-        self.loop_stack.push((exit, header));
-        self.own_loop_depths.push(self.own_scopes.len());
-        let res = self.lower_branch(body_block, body, header, &mut BranchSink::Stmt);
-        self.own_loop_depths.pop();
-        self.loop_stack.pop();
-        res?;
-        self.builder.seal_block(header);
-        self.builder.switch_to_block(exit);
-        self.builder.seal_block(exit);
-        self.terminated = false;
-        Ok(())
-    }
-
-    /// `for var in start..end`: both bounds are evaluated once, before the loop; `continue`
-    /// jumps to the step block so the increment always runs. `i < end` holds inside the body,
-    /// so `i + 1` cannot overflow even for `0..255` over `UInt8`.
-    // @sace-calls lower_branch
-    pub fn lower_for_range(&mut self, var: &str, start: &Expr, end: &Expr, body: &[Stmt]) -> Result<(), JitError> {
-        let (lo, hi, scalar) = if start.is_untyped_numeric() && !end.is_untyped_numeric() {
-            let (hi, hs) = self.lower_scalar_expr(end)?;
-            let (lo, _) = self.lower_scalar_expr_hint(start, Some(hs))?;
-            (lo, hi, hs)
         } else {
-            let (lo, ls) = self.lower_scalar_expr(start)?;
-            let (hi, _) = self.lower_scalar_expr_hint(end, Some(ls))?;
-            (lo, hi, ls)
-        };
-        let ClifScalar::Int(width) = scalar else {
-            return self.err("`for` range bounds must be integers");
-        };
-        let ty = clif_type_of(scalar);
-        if self.builder.func.dfg.value_type(lo) != ty || self.builder.func.dfg.value_type(hi) != ty {
-            return self.err("`for` range bounds must share one integer type");
+            self.start(merge);
         }
-        let index = self.builder.declare_var(ty);
-        self.builder.def_var(index, lo);
-        let (header, body_block, step, exit) =
-            (self.builder.create_block(), self.builder.create_block(), self.builder.create_block(), self.builder.create_block());
-        self.builder.ins().jump(header, &[]);
-        self.builder.switch_to_block(header);
-        let cur = self.builder.use_var(index);
-        let cc = if width.is_signed() { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
-        let more = self.builder.ins().icmp(cc, cur, hi);
-        self.builder.ins().brif(more, body_block, &[], exit, &[]);
-        let saved_locals = (self.locals.clone(), self.local_types.clone());
-        self.locals.insert(var.to_string(), LocalSlot::Scalar { var: index, ty: scalar });
-        self.local_types.insert(var.to_string(), sal_core::ast::TypeExpr::named(format!("{width:?}")));
-        self.loop_stack.push((exit, step));
-        self.own_loop_depths.push(self.own_scopes.len());
-        let res = self.lower_branch(body_block, body, step, &mut BranchSink::Stmt);
-        self.own_loop_depths.pop();
-        self.loop_stack.pop();
-        (self.locals, self.local_types) = saved_locals;
-        res?;
-        self.builder.switch_to_block(step);
-        self.builder.seal_block(step);
-        let cur = self.builder.use_var(index);
-        let next = self.builder.ins().iadd_imm_s(cur, 1);
-        self.builder.def_var(index, next);
-        self.builder.ins().jump(header, &[]);
-        self.builder.seal_block(header);
-        self.builder.switch_to_block(exit);
-        self.builder.seal_block(exit);
-        self.terminated = false;
         Ok(())
     }
 
-    /// Closes the current block with an (unreachable) trap when lowering stopped after a
-    /// diverging value expression left placeholder instructions in a predecessor-less block.
-    pub fn fill_unreachable_tail(&mut self) {
-        if !self.terminated {
-            return;
-        }
-        let Some(block) = self.builder.current_block() else {
-            return;
-        };
-        let func = &self.builder.func;
-        let filled = func.layout.last_inst(block).is_none_or(|inst| func.dfg.insts[inst].opcode().is_terminator());
-        if !filled {
-            self.builder.ins().trap(TrapCode::HEAP_OUT_OF_BOUNDS);
-        }
+    /// Lower a loop body with `(exit, cont)` on the loop stack, falling through to `next`.
+    fn loop_body(&mut self, block: Block, body: &[MirStmt], next: Block, exit: Block, cont: Block) -> Result<(), JitError> {
+        self.loop_stack.push((exit, cont));
+        let res = self.branch(block, body, next);
+        self.loop_stack.pop();
+        res.map(drop)
     }
 
-    /// `break` jumps to the innermost loop exit; `continue` to its step (or `while` header).
-    // @sace-calls own_drop_from
-    pub fn lower_loop_exit(&mut self, is_break: bool) -> Result<(), JitError> {
+    // @sace-calls loop_body
+    /// `while cond`: `continue` re-tests the condition.
+    pub fn emit_while(&mut self, cond: &MirExpr, body: &[MirStmt]) -> Result<(), JitError> {
+        let (head, body_b, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().jump(head, &[]);
+        self.start(head);
+        let c = self.scalar(cond)?;
+        self.b.ins().brif(c, body_b, &[], exit, &[]);
+        self.loop_body(body_b, body, head, exit, head)?;
+        self.start(exit);
+        Ok(())
+    }
+
+    // @sace-calls loop_body
+    /// `for var in start..end` with a dedicated step block (the `continue` target).
+    pub fn emit_for_range(&mut self, var: &str, ty: &MirType, start: &MirExpr, end: &MirExpr, body: &[MirStmt]) -> Result<(), JitError> {
+        let MirType::Int(w) = ty else {
+            return self.err(format!("`for` range over non-integer {ty:?}"));
+        };
+        let lo = self.scalar(start)?;
+        let hi = self.scalar(end)?;
+        let v = self.b.declare_var(scalar_type(ty));
+        self.b.def_var(v, lo);
+        self.locals.insert(var.to_string(), (Local::Var(v), ty.clone()));
+        let (head, body_b, step, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().jump(head, &[]);
+        self.start(head);
+        let i = self.b.use_var(v);
+        let cc = if w.is_signed() { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
+        let c = self.b.ins().icmp(cc, i, hi);
+        self.b.ins().brif(c, body_b, &[], exit, &[]);
+        self.loop_body(body_b, body, step, exit, step)?;
+        self.start(step);
+        let cur = self.b.use_var(v);
+        let next = self.b.ins().iadd_imm_s(cur, 1);
+        self.b.def_var(v, next);
+        self.b.ins().jump(head, &[]);
+        self.start(exit);
+        Ok(())
+    }
+
+    /// `break` (`is_break`) or `continue` to the innermost loop.
+    pub fn emit_loop_exit(&mut self, is_break: bool) -> Result<(), JitError> {
         let Some(&(exit, cont)) = self.loop_stack.last() else {
             return self.err("`break` / `continue` outside of a loop");
         };
-        let depth = self.own_loop_depths.last().copied().unwrap_or(0);
-        self.own_drop_from(depth)?;
-        self.builder.ins().jump(if is_break { exit } else { cont }, &[]);
+        self.b.ins().jump(if is_break { exit } else { cont }, &[]);
         self.terminated = true;
+        Ok(())
+    }
+
+    // @sace-calls bind_payload
+    // @sace-calls branch
+    /// `match scrutinee` over variant tags, integer literals, booleans, and `_`.
+    pub fn emit_match(&mut self, scrutinee: &MirExpr, arms: &[MirArm]) -> Result<(), JitError> {
+        let (disc, base) = if scrutinee.ty.is_aggregate() {
+            let base = self.agg_ptr(scrutinee)?;
+            (self.load_word(base, 0), Some(base))
+        } else {
+            (self.scalar(scrutinee)?, None)
+        };
+        let disc_ty = if base.is_some() { types::I64 } else { scalar_type(&scrutinee.ty) };
+        let merge = self.b.create_block();
+        let (mut falls, mut wildcard) = (false, false);
+        for arm in arms {
+            let expected = match &arm.pattern {
+                MirPattern::Wildcard => {
+                    wildcard = true;
+                    let arm_b = self.b.create_block();
+                    self.b.ins().jump(arm_b, &[]);
+                    falls |= !self.branch(arm_b, &arm.body, merge)?;
+                    break;
+                }
+                MirPattern::Variant { tag, .. } => i128::from(*tag),
+                // A literal outside the scrutinee's width never matches (like WASM and the
+                // interpreter); narrowing it to an immediate would alias an in-range value.
+                MirPattern::Int(n) if matches!(&scrutinee.ty, MirType::Int(w) if !w.in_range(*n)) => continue,
+                MirPattern::Int(n) => *n,
+                MirPattern::Bool(v) => i128::from(*v),
+            };
+            let k = self.b.ins().iconst(disc_ty, int_imm(expected, disc_ty));
+            let c = self.b.ins().icmp(IntCC::Equal, disc, k);
+            let (arm_b, next) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(c, arm_b, &[], next, &[]);
+            self.start(arm_b);
+            if let (MirPattern::Variant { tag, bindings, .. }, Some(base)) = (&arm.pattern, base) {
+                self.bind_payload(&scrutinee.ty, *tag, bindings, base)?;
+            }
+            self.stmts(&arm.body)?;
+            if !self.terminated {
+                self.b.ins().jump(merge, &[]);
+                falls = true;
+            }
+            self.start(next);
+        }
+        if !wildcard {
+            self.b.ins().jump(merge, &[]);
+            falls = true;
+        }
+        if falls {
+            self.start(merge);
+        } else {
+            self.terminated = true;
+        }
+        Ok(())
+    }
+
+    // @sace-calls new_slot
+    // @sace-calls copy_slot_value
+    /// Copy each bound payload field of variant `tag` (choice at `base`) into a fresh local.
+    fn bind_payload(&mut self, ty: &MirType, tag: i64, bindings: &[MirBinding], base: Value) -> Result<(), JitError> {
+        let MirType::Choice(choice) = ty else {
+            return self.err(format!("variant pattern on non-choice {ty:?}"));
+        };
+        let mir = self.mir();
+        let variant = mir.choices.get(choice).and_then(|c| c.variants.iter().find(|v| v.tag == tag));
+        for bnd in bindings {
+            let Some(field) = variant.and_then(|v| v.fields.iter().find(|f| f.name == bnd.field)) else {
+                return self.err(format!("unknown payload field `{}`", bnd.field));
+            };
+            let src = self.at(base, field.offset);
+            let local = if bnd.ty.is_aggregate() {
+                let slot = self.new_slot(&bnd.ty);
+                let dst = self.addr(Addr::Slot(slot));
+                self.copy_slot_value(&bnd.ty, src, dst);
+                Local::Mem(Addr::Slot(slot))
+            } else {
+                let v = self.load(&bnd.ty, src);
+                let var = self.b.declare_var(scalar_type(&bnd.ty));
+                self.b.def_var(var, v);
+                Local::Var(var)
+            };
+            self.locals.insert(bnd.local.clone(), (local, bnd.ty.clone()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::jit::JitBuildState;
+    use crate::mir::{MirPattern, MirStmt, lower_module_to_mir};
+    use std::time::Instant;
+
+    /// Rewrites every integer pattern `from` to `to`: the checker rejects out-of-range
+    /// literals, so only a rewritten `SAL-MIR` module reaches the JIT with one.
+    fn rewrite_int_patterns(stmts: &mut [MirStmt], from: i128, to: i128) {
+        for stmt in stmts {
+            match stmt {
+                MirStmt::Match { arms, .. } => {
+                    for arm in arms {
+                        if arm.pattern == MirPattern::Int(from) {
+                            arm.pattern = MirPattern::Int(to);
+                        }
+                        rewrite_int_patterns(&mut arm.body, from, to);
+                    }
+                }
+                MirStmt::If { then_body, else_body, .. } => {
+                    rewrite_int_patterns(then_body, from, to);
+                    rewrite_int_patterns(else_body, from, to);
+                }
+                MirStmt::While { body, .. } | MirStmt::ForRange { body, .. } => rewrite_int_patterns(body, from, to),
+                _ => {}
+            }
+        }
+    }
+
+    // @sace-calls rewrite_int_patterns
+    // @sace-calls prepare
+    // @sace-calls finish
+    #[test]
+    fn out_of_range_int_patterns_never_match() -> Result<(), String> {
+        let arms = "    case 1\n      1\n    case 255\n      2\n    case 0\n      3\n    case _\n      0\n  end\nend\n";
+        let src = format!("function matchU8(k: Int) returns Int\n  let b = k as UInt8\n  return match b\n{arms}function matchI8(k: Int) returns Int\n  let b = k as Int8\n  return match b\n{}", arms.replace("case 255", "case 127"));
+        let module = sal_core::parse_module(&src).map_err(|e| e.to_string())?;
+        sal_core::check_module(&module).map_err(|e| e.to_string())?;
+        let mut mir = lower_module_to_mir(&module, None).map_err(|e| e.to_string())?;
+        for f in &mut mir.functions {
+            rewrite_int_patterns(&mut f.body, 1, if f.name == "matchU8" { -1 } else { 256 });
+        }
+        let compiled = JitBuildState::prepare(mir).and_then(|s| s.finish(Instant::now())).map_err(|e| e.to_string())?;
+        // Truncated immediates would alias `-1` with `255u8` and `256` with `0i8`.
+        let call = |name: &str, k: i64| compiled.call_i64(name, &[k]).map_err(|e| e.to_string());
+        assert_eq!((call("matchU8", 255)?, call("matchU8", 7)?), (2, 0));
+        assert_eq!((call("matchI8", 0)?, call("matchI8", 9)?), (3, 0));
         Ok(())
     }
 }

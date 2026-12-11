@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Structured, typed SAL middle IR (`SAL-MIR`).
 //!
 //! `SAL-MIR` sits between the checked `sal_core` AST and every backend. It keeps structured
@@ -47,7 +48,7 @@ pub use reach::{NS_PREFIX, demangle_symbol, extern_symbol, mangle_symbol, retain
 pub use ty::ViewOp;
 pub use verify::verify_mir;
 
-use sal_core::ast::{BinOp, Module, ParamMode, UnaryOp};
+use sal_core::ast::{BinOp, Item, Module, ParamMode, UnaryOp};
 use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
 
@@ -62,6 +63,18 @@ pub const TRAP_CAST: u8 = 3;
 
 /// Trap code for a failed `requires` / `ensures` contract clause.
 pub const TRAP_CONTRACT: u8 = 4;
+
+/// Trap code for an out-of-bounds array / view index (PLC Structured Text fault code 5).
+pub const TRAP_BOUNDS: u8 = 5;
+
+/// Trap code for a failed `assert` / `assertEq` (PLC Structured Text fault code 6).
+pub const TRAP_ASSERT: u8 = 6;
+
+/// `true` for every `TRAP_*` code a [`MirStmt::TrapIf`] may carry.
+#[must_use]
+pub const fn is_trap_code(code: u8) -> bool {
+    matches!(code, TRAP_OVERFLOW | TRAP_DIV_ZERO | TRAP_CAST | TRAP_CONTRACT | TRAP_BOUNDS | TRAP_ASSERT)
+}
 
 /// Errors raised while lowering or verifying a `SAL-MIR` module.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -326,6 +339,41 @@ pub fn lower_module_to_mir(
     verify_mir(&mir)?;
     opt::optimize_mir(&mut mir)?;
     Ok(mir)
+}
+
+/// Name prefix of the synthetic `SAL-MIR` function lowered for the `i`-th `test` item.
+pub const MIR_TEST_FN_PREFIX: &str = "__sal_test#";
+
+// @sace-calls monomorphize_module
+// @sace-calls lower_module_to_mir
+/// Lower every `test` item as a zero-parameter `Unit` function named `{MIR_TEST_FN_PREFIX}{i}`
+/// (declaration order), tree-shaken to the tests and their transitive callees.
+///
+/// Returns the module and the qualified test names: `names[i]` is the test lowered as function
+/// `{MIR_TEST_FN_PREFIX}{i}`. A failing `assert` / `assertEq` traps with [`TRAP_ASSERT`].
+///
+/// # Errors
+/// Returns [`MirError`] if monomorphization, lowering, or verification fails.
+pub fn lower_test_fns_to_mir(module: &Module) -> Result<(MirModule, Vec<String>), MirError> {
+    let mono = crate::mono::monomorphize_module(module)
+        .map_err(|e| MirError::Lower { function: "<monomorphize>".to_string(), message: e.to_string() })?;
+    let mut names = Vec::new();
+    let mut items = Vec::with_capacity(mono.items.len());
+    for item in mono.items {
+        if let Item::Test(test) = item {
+            let mut decl = test.as_fn();
+            decl.sig.name = format!("{MIR_TEST_FN_PREFIX}{}", names.len());
+            decl.sig.namespace.clear();
+            names.push(test.name);
+            items.push(Item::Fn(decl));
+        } else {
+            items.push(item);
+        }
+    }
+    let entries: Vec<String> = (0..names.len()).map(|i| format!("{MIR_TEST_FN_PREFIX}{i}")).collect();
+    let roots: Vec<&str> = entries.iter().map(String::as_str).collect();
+    let mir = lower_module_to_mir(&Module { items }, Some(&roots))?;
+    Ok((mir, names))
 }
 
 mod verify;

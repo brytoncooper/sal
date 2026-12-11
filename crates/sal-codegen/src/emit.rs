@@ -1,13 +1,9 @@
 mod c;
 mod common;
-pub(crate) mod contracts;
 mod js;
 mod kotlin;
+mod mir_common;
 mod order;
-mod p111_branch;
-mod p111_contract;
-mod p111_lower;
-mod p111_stmt;
 mod p111_walk;
 mod p112;
 mod p112_views;
@@ -18,11 +14,7 @@ mod wgsl;
 
 pub use c::CEmitOptions;
 
-use common::{
-    CastKind, EmitContext, check_call_aliasing, check_choice_no_payload,
-    choice_has_payload, classify_cast, const_int_literal, escape_quoted_str, format_f32_lit, module_uses_decimal,
-    parse_decimal_lit, resolve_ctor_field, try_parse_decimal_expr, unsupported,
-};
+use common::{check_call_aliasing, check_choice_no_payload, escape_quoted_str, unsupported};
 use sal_core::ast::Module;
 use std::fmt;
 
@@ -71,61 +63,34 @@ impl fmt::Display for EmitError {
 
 impl std::error::Error for EmitError {}
 
-/// The monomorphized, branch-lowered module every emitter consumes; monomorphization
-/// failures become a fail-closed [`EmitError::Unsupported`] naming `target`.
-// @sace-calls prepare_module_for_emit
-// @sace-calls unsupported
-fn prepare(module: &Module, target: &'static str) -> Result<Module, EmitError> {
-    p111_lower::prepare_module_for_emit(module).map_err(|e| unsupported(target, e.to_string()))
-}
-
-// @sace-calls attach_hash_helpers
-// @sace-calls gate
-// @sace-calls strip_hash_externs
+/// Emit `module` as C11 source, or as its public header when `opts.emit_header` is set.
+///
+/// # Errors
+/// [`EmitError::Unsupported`] when the module uses a construct C11 cannot soundly lower.
+// @sace-calls emit_c_from_module
 pub fn emit_c_with_options(module: &Module, opts: CEmitOptions) -> Result<String, EmitError> {
-    // @sace-calls prepare
-    let prepared = prepare(module, "c")?;
-    // @sace-calls canonical_items
-    let all = crate::canonical_items(&prepared);
-    p112::gate(&all, "c")?;
-    let ctx = EmitContext::from_module(&all);
-    let (items, uses_hash) = p112::strip_hash_externs(&all);
-    let header = opts.emit_header;
-    let code = c::emit_with_options(&items, &ctx, opts)?;
-    Ok(p112::attach_hash_helpers("c", code, p112::HashUse { mix: uses_hash.mix && !header, ..uses_hash }))
+    c::emit_c_from_module(module, opts)
 }
 
-// @sace-calls attach_hash_helpers
-// @sace-calls gate
-// @sace-calls strip_hash_externs
-// @sace-calls attach_view_helpers
-// @sace-calls uses_views
+/// Emit `module` for `target`; every target owns its whole pipeline in `emit/<target>*.rs`.
+///
+/// # Errors
+/// [`EmitError::Unsupported`] when the module uses a construct `target` cannot soundly lower.
+// @sace-calls emit_c_from_module
+// @sace-calls emit_rust_from_module
+// @sace-calls emit_swift_from_module
+// @sace-calls emit_kotlin_from_module
+// @sace-calls emit_js_from_module
+// @sace-calls emit_st_from_module
+// @sace-calls emit_wgsl_from_module
 pub fn emit_module(module: &Module, target: EmitTarget) -> Result<String, EmitError> {
-    let name = match target {
-        EmitTarget::C => "c",
-        EmitTarget::Rust => "rust",
-        EmitTarget::Swift => "swift",
-        EmitTarget::Kotlin => "kotlin",
-        EmitTarget::Js => "js",
-        EmitTarget::St => "st",
-        EmitTarget::Wgsl => "wgsl",
-    };
-    // @sace-calls prepare
-    let prepared = prepare(module, name)?;
-    // @sace-calls canonical_items
-    let all = crate::canonical_items(&prepared);
-    p112::gate(&all, name)?;
-    let ctx = EmitContext::from_module(&all);
-    let (items, uses_hash) = p112::strip_hash_externs(&all);
-    let code = match target {
-        EmitTarget::C => c::emit(&items, &ctx),
-        EmitTarget::Rust => rust::emit(&items, &ctx),
-        EmitTarget::Swift => swift::emit(&items, &ctx),
-        EmitTarget::Kotlin => kotlin::emit(&items, &ctx),
-        EmitTarget::Js => js::emit(&items, &ctx),
-        EmitTarget::St => st::emit(&items, &ctx),
-        EmitTarget::Wgsl => wgsl::emit(&items, &ctx),
-    }?;
-    let code = p112_views::attach_view_helpers(name, code, p112_views::uses_views(&items));
-    Ok(p112::attach_hash_helpers(name, code, uses_hash))
+    match target {
+        EmitTarget::C => c::emit_c_from_module(module, CEmitOptions::default()),
+        EmitTarget::Rust => rust::emit_rust_from_module(module),
+        EmitTarget::Swift => swift::emit_swift_from_module(module),
+        EmitTarget::Kotlin => kotlin::emit_kotlin_from_module(module),
+        EmitTarget::Js => js::emit_js_from_module(module),
+        EmitTarget::St => st::emit_st_from_module(module),
+        EmitTarget::Wgsl => wgsl::emit_wgsl_from_module(module),
+    }
 }

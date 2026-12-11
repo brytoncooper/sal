@@ -12,9 +12,9 @@ unit Measure: Int32
 record Zulu
   field: Int32
 end
-function entry() returns Int32 do return zulu() end
-function zulu() returns Int32 do return 1 as Int32 end
-function alpha() returns Int32 do return 2 as Int32 end
+function entry() returns Int32 do return zuluValue() end
+function zuluValue() returns Int32 do return 1 as Int32 end
+function alphaValue() returns Int32 do return 2 as Int32 end
 ";
 
 #[test]
@@ -65,7 +65,7 @@ fn dependencies_precede_users_with_lexical_ties() -> Result<(), Box<dyn std::err
     assert_order(&st, &["TYPE Beta :", "TYPE Zulu :", "TYPE Alpha :"]);
     assert_order(
         &st,
-        &["FUNCTION alpha :", "FUNCTION zulu :", "FUNCTION entry :"],
+        &["FUNCTION alphaValue :", "FUNCTION zuluValue :", "FUNCTION entry :"],
     );
     let wgsl = emit_module(&module, EmitTarget::Wgsl)?;
     assert_order(
@@ -77,6 +77,6 @@ fn dependencies_precede_users_with_lexical_ties() -> Result<(), Box<dyn std::err
             "struct Alpha",
         ],
     );
-    assert_order(&wgsl, &["fn alpha(", "fn zulu(", "fn entry("]);
+    assert_order(&wgsl, &["fn alphaValue(", "fn zuluValue(", "fn entry("]);
     Ok(())
 }

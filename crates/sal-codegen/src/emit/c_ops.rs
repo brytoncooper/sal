@@ -1,12 +1,19 @@
-use super::c_expr::{CFnState, TARGET, c_type, emit_c_expr};
-use super::c_runtime::{CUses, c_width_suffix, c_width_type};
-use super::c_seq::{COperand, CSetup, emit_c_array_ctor, is_pure_c_literal};
-use super::super::{
-    CastKind, EmitContext, EmitError, check_call_aliasing, choice_has_payload, classify_cast,
-    resolve_ctor_field, try_parse_decimal_expr, unsupported,
-};
-use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr};
+//! C11 lexical layer of the `SAL-MIR` printer: keyword-safe identifiers (`a::b` functions and
+//! types mangle to `sal_ns_…` exactly like the AOT objects), exact typed literals (integers,
+//! shortest round-trip floats, `Decimal128`, byte-exact UTF-8 strings), the C spelling of every
+//! lowerable [`MirType`] (scalar `Slice<T>` views register their typedef and bounds-checked
+//! helpers), zero values, and the target's trap statement (`abort()` or the fault flag).
+
+#![forbid(unsafe_code)]
+
+use super::c_runtime::{CUses, c_width_type};
+use super::super::mir_common::mir_ident_mangle;
+use super::super::{EmitError, unsupported};
+use crate::mir::MirType;
 use sal_core::numeric::{Decimal128, IntWidth};
+use std::fmt::Write as _;
+
+pub const TARGET: &str = "c";
 
 pub fn c_ident(name: &str) -> String {
     match name {
@@ -19,6 +26,24 @@ pub fn c_ident(name: &str) -> String {
         | "bool" | "true" | "false" | "alignas" | "alignof" | "constexpr" | "nullptr"
         | "static_assert" | "thread_local" | "typeof" | "typeof_unqual" => format!("sal_{name}"),
         _ => name.to_string(),
+    }
+}
+
+/// C name of a `SAL-MIR` function, record, choice, or variant (`a::b` -> `sal_ns_1a1b`).
+// @sace-calls c_ident
+// @sace-calls mir_ident_mangle
+pub fn c_name(name: &str) -> String {
+    c_ident(&mir_ident_mangle(name))
+}
+
+/// C name of a `SAL-MIR` local: source names stay as written (keyword-escaped); lowering
+/// temporaries (`$sc`) and shadowing renames (`x.1`) move into the reserved `sal_l_` space.
+// @sace-calls c_ident
+pub fn c_local(name: &str) -> String {
+    if name.contains(['$', '.']) {
+        format!("sal_l_{}", name.replace('$', "").replace('.', "_"))
+    } else {
+        c_ident(name)
     }
 }
 
@@ -49,311 +74,182 @@ pub fn c_int_lit_typed(n: i128, width: Option<IntWidth>) -> Result<String, EmitE
     }
 }
 
-pub fn c_decimal_lit(dec: Decimal128, uses: &mut CUses) -> String {
+/// Shortest round-trip `double` / `float` literal (non-finite values fail closed).
+#[allow(clippy::cast_possible_truncation)] // Float32 literals are stored as exact f32 values.
+pub fn c_float_lit(v: f64, single: bool) -> Result<String, EmitError> {
+    if !v.is_finite() {
+        return Err(unsupported(TARGET, "non-finite float literal"));
+    }
+    Ok(if single { format!("{:?}f", v as f32) } else { format!("{v:?}") })
+}
+
+/// `sal_dec_lit(neg, hi, lo, scale)` for the exact base-10 literal `text` (e.g. `-0.30`).
+#[allow(clippy::cast_possible_truncation)] // Splitting the 128-bit magnitude into two words.
+pub fn c_decimal_lit(text: &str, uses: &mut CUses) -> Result<String, EmitError> {
+    let dec = Decimal128::parse_str(text).map_err(|_| unsupported(TARGET, format!("invalid Decimal literal `{text}`")))?;
     uses.uses_decimal = true;
     let m = dec.mantissa();
     let mag = m.unsigned_abs();
-    let hi = (mag >> 64) as u64;
-    let lo = mag as u64;
-    format!("sal_dec_lit({}, {hi}ULL, {lo}ULL, {})", m < 0, dec.scale())
+    let (hi, lo) = ((mag >> 64) as u64, mag as u64);
+    Ok(format!("sal_dec_lit({}, {hi}ULL, {lo}ULL, {})", m < 0, dec.scale()))
 }
 
-// @sace-calls sequence_operands is_pure_c_literal effect
-fn emit_c_dec_builtin(
-    callee: &str,
-    args: &[CallArg],
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-    setup: &mut CSetup,
-) -> Option<Result<String, EmitError>> {
-    let dec_ty = TypeExpr::named("Decimal");
-    let int_ty = TypeExpr::named("Int");
-    let emit_pair = |arg_ty: &TypeExpr,
-                     st: &mut CFnState<'_>,
-                     uses: &mut CUses,
-                     setup: &mut CSetup|
-     -> Result<(String, String), EmitError> {
-        let (e0, s0) = (setup.effects, setup.stmts.len());
-        let a = emit_c_expr(&args[0].expr, Some(arg_ty), ctx, st, uses, setup)?;
-        let op0 = COperand { ty: Some(arg_ty), pos: setup.stmts.len(), had_effect: setup.effects > e0 || setup.stmts.len() > s0, is_literal: is_pure_c_literal(&args[0].expr), is_edit: false };
-        let (e1, s1) = (setup.effects, setup.stmts.len());
-        let b = emit_c_expr(&args[1].expr, Some(arg_ty), ctx, st, uses, setup)?;
-        let op1 = COperand { ty: Some(arg_ty), pos: setup.stmts.len(), had_effect: setup.effects > e1 || setup.stmts.len() > s1, is_literal: is_pure_c_literal(&args[1].expr), is_edit: false };
-        let mut pair = [a, b];
-        let _ = setup.sequence_operands(&mut pair, &[op0, op1], ctx, st, uses)?;
-        let [a, b] = pair;
-        Ok((a, b))
-    };
-    let res = match (callee, args.len()) {
-        ("decimalFromInt", 1) => {
-            uses.uses_decimal = true;
-            emit_c_expr(&args[0].expr, Some(&int_ty), ctx, st, uses, setup)
-                .map(|a| setup.effect(format!("sal_dec_from_i64({a})")))
-        }
-        ("decimalFromScaled", 2) => {
-            uses.uses_decimal = true;
-            emit_pair(&int_ty, st, uses, setup)
-                .map(|(m, s)| setup.effect(format!("sal_dec_from_scaled({m}, {s})")))
-        }
-        ("decimalAdd" | "decimalSub" | "decimalMul" | "decimalEquals" | "decimalLessThan", 2) => {
-            uses.uses_decimal = true;
-            emit_pair(&dec_ty, st, uses, setup).map(|(a, b)| {
-                let rendered = match callee {
-                    "decimalAdd" => format!("sal_dec_add({a}, {b})"),
-                    "decimalSub" => format!("sal_dec_sub({a}, {b})"),
-                    "decimalMul" => format!("sal_dec_mul({a}, {b})"),
-                    "decimalEquals" => format!("sal_dec_eq({a}, {b})"),
-                    _ => format!("(sal_dec_cmp({a}, {b}) < 0)"),
-                };
-                setup.effect(rendered)
-            })
-        }
-        ("decimalMantissa" | "decimalScale", 1) => {
-            uses.uses_decimal = true;
-            emit_c_expr(&args[0].expr, Some(&dec_ty), ctx, st, uses, setup).map(|d| {
-                let helper = if callee == "decimalMantissa" {
-                    "sal_dec_mantissa"
-                } else {
-                    "sal_dec_scale"
-                };
-                setup.effect(format!("{helper}({d})"))
-            })
-        }
-        _ => return None,
-    };
-    Some(res)
-}
-
-// @sace-calls sequence_operands is_pure_c_literal
-fn emit_c_ctor_fields(
-    args: &[CallArg],
-    fields: &[Field],
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-    setup: &mut CSetup,
-) -> Result<String, EmitError> {
-    let mut vals = Vec::with_capacity(args.len());
-    let mut ops = Vec::with_capacity(args.len());
-    let mut resolved = Vec::with_capacity(args.len());
-    for (idx, a) in args.iter().enumerate() {
-        let field = resolve_ctor_field(a, idx, fields);
-        resolved.push(field);
-        let (e0, s0) = (setup.effects, setup.stmts.len());
-        vals.push(emit_c_expr(&a.expr, field.map(|f| &f.ty), ctx, st, uses, setup)?);
-        ops.push(COperand {
-            ty: field.map(|f| &f.ty),
-            pos: setup.stmts.len(),
-            had_effect: setup.effects > e0 || setup.stmts.len() > s0,
-            is_literal: is_pure_c_literal(&a.expr),
-            is_edit: false,
-        });
+/// A C string literal holding exactly the UTF-8 bytes of `s` (octal escapes for control and
+/// non-ASCII bytes, `\?` against trigraphs); an embedded NUL fails closed, since every C
+/// `String` operation would stop at it.
+pub fn c_str_lit(s: &str) -> Result<String, EmitError> {
+    if s.contains('\0') {
+        return Err(unsupported(TARGET, "String literal with an embedded NUL byte"));
     }
-    let _ = setup.sequence_operands(&mut vals, &ops, ctx, st, uses)?;
-    let inits: Vec<String> = vals
-        .into_iter()
-        .zip(resolved)
-        .map(|(v, field)| match field {
-            Some(f) => format!(".{} = {v}", c_ident(&f.name)),
-            None => v,
-        })
-        .collect();
-    Ok(inits.join(", "))
-}
-
-// @sace-calls sequence_operands is_pure_c_literal effect
-pub fn emit_c_call(
-    callee: &str,
-    args: &[CallArg],
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-    setup: &mut CSetup,
-) -> Result<String, EmitError> {
-    check_call_aliasing(args, TARGET)?;
-    if let ("arrayLength", [arr]) = (callee, args) {
-        // @sace-calls emit_c_array_length
-        return super::c_p111::emit_c_array_length(&arr.expr, ctx, st, uses, setup);
-    }
-    // @sace-calls emit_c_p111_call
-    if let Some(res) = super::c_p111::emit_c_p111_call(callee, args, expected, ctx, st, uses, setup) {
-        return res;
-    }
-    if let Some(res) = emit_c_dec_builtin(callee, args, ctx, st, uses, setup) {
-        return res;
-    }
-    if let Some(rec) = ctx.records.get(callee) {
-        // @sace-calls emit_c_array_ctor
-        if let Some(res) = emit_c_array_ctor((&c_ident(callee), "", None), args, &rec.fields, ctx, st, uses, setup) {
-            return res;
-        }
-        let body = emit_c_ctor_fields(args, &rec.fields, ctx, st, uses, setup)?;
-        return Ok(format!("({}){{ {body} }}", c_ident(callee)));
-    }
-    if let Some(choice_name) = ctx.variants.get(callee)
-        && let Some(ch) = ctx.choices.get(choice_name)
-        && let Some(variant) = ch.variants.iter().find(|v| v.name == callee)
-    {
-        let c_ch = c_ident(choice_name);
-        let c_v = c_ident(callee);
-        if !choice_has_payload(ch) {
-            return Ok(format!("{c_ch}_{c_v}"));
-        }
-        if variant.fields.is_empty() {
-            return Ok(format!("({c_ch}){{ .tag = {c_ch}_TAG_{c_v} }}"));
-        }
-        let tag = format!("{c_ch}_TAG_{c_v}");
-        if let Some(res) = emit_c_array_ctor((&c_ch, &format!(".data.{c_v}"), Some(&tag)), args, &variant.fields, ctx, st, uses, setup) {
-            return res;
-        }
-        let body = emit_c_ctor_fields(args, &variant.fields, ctx, st, uses, setup)?;
-        return Ok(format!(
-            "({c_ch}){{ .tag = {c_ch}_TAG_{c_v}, .data = {{ .{c_v} = {{ {body} }} }} }}"
-        ));
-    }
-    let Some(sig) = ctx.functions.get(callee) else {
-        return Err(unsupported(TARGET, format!("call to `{callee}`")));
-    };
-    let mut vals = Vec::with_capacity(args.len());
-    let mut ops = Vec::with_capacity(args.len());
-    let mut meta = Vec::with_capacity(args.len());
-    for (idx, a) in args.iter().enumerate() {
-        let param = sig.params.get(idx);
-        let needs_read_rec =
-            param.is_some_and(|p| p.mode == ParamMode::Read && ctx.is_record_type(&p.ty));
-        let is_existing_ptr = matches!(
-            &a.expr,
-            Expr::Var(n, _) if st.record_ptrs.contains(n.as_str()) || st.scalar_ptrs.contains(n.as_str())
-        );
-        let is_array =
-            param.is_some_and(|p| matches!(ctx.resolve_base(&p.ty), TypeExpr::Array { .. }));
-        if a.mode == ParamMode::Edit {
-            let ptr = if is_existing_ptr && let Expr::Var(n, _) = &a.expr {
-                c_ident(n)
-            } else {
-                let v = emit_c_expr(&a.expr, param.map(|p| &p.ty), ctx, st, uses, setup)?;
-                if is_array { v } else { format!("&{v}") }
-            };
-            vals.push(ptr);
-            ops.push(COperand { ty: param.map(|p| &p.ty), pos: setup.stmts.len(), had_effect: false, is_literal: false, is_edit: true });
-            meta.push((true, needs_read_rec, is_array, is_existing_ptr));
-            continue;
-        }
-        let (e0, s0) = (setup.effects, setup.stmts.len());
-        vals.push(emit_c_expr(&a.expr, param.map(|p| &p.ty), ctx, st, uses, setup)?);
-        ops.push(COperand {
-            ty: param.map(|p| &p.ty),
-            pos: setup.stmts.len(),
-            had_effect: setup.effects > e0 || setup.stmts.len() > s0,
-            is_literal: is_pure_c_literal(&a.expr),
-            is_edit: false,
-        });
-        meta.push((false, needs_read_rec, is_array, is_existing_ptr));
-    }
-    let hoisted = setup.sequence_operands(&mut vals, &ops, ctx, st, uses)?;
-    let mut rendered = Vec::with_capacity(args.len());
-    for ((idx, v), (is_edit, needs_read_rec, is_array, is_existing_ptr)) in
-        vals.into_iter().enumerate().zip(meta)
-    {
-        if is_edit || !needs_read_rec || is_array {
-            rendered.push(v);
-        } else if hoisted[idx] {
-            rendered.push(format!("&{v}"));
-        } else if is_existing_ptr && let Expr::Var(n, _) = &args[idx].expr {
-            rendered.push(c_ident(n));
-        } else if matches!(args[idx].expr, Expr::Var(_, _) | Expr::FieldAccess { .. }) {
-            rendered.push(format!("&{v}"));
-        } else if let Some(p) = sig.params.get(idx) {
-            let pt = c_type(&p.ty, ctx, uses)?;
-            rendered.push(format!("(&(const {pt}[1]){{ {v} }}[0])"));
-        } else {
-            rendered.push(format!("&{v}"));
-        }
-    }
-    Ok(setup.effect(format!("{}({})", c_ident(callee), rendered.join(", "))))
-}
-
-// @sace-calls effect
-pub fn emit_c_cast(
-    expr: &Expr,
-    ty: &TypeExpr,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-    setup: &mut CSetup,
-) -> Result<String, EmitError> {
-    if ctx.is_decimal(ty)
-        && let Some(dec) = try_parse_decimal_expr(expr, TARGET)?
-    {
-        return Ok(c_decimal_lit(dec, uses));
-    }
-    let dst_base = ctx.resolve_base(ty);
-    let dst_c = c_type(ty, ctx, uses)?;
-    match classify_cast(expr, ty, ctx, &st.locals) {
-        CastKind::Identity | CastKind::IntWiden { .. } | CastKind::FloatWiden => {
-            return Ok(format!("({dst_c})({})", emit_c_expr(expr, None, ctx, st, uses, setup)?));
-        }
-        CastKind::Unsupported => {}
-    }
-    let src_ty = ctx
-        .infer_expr_type(expr, &st.locals)
-        .ok_or_else(|| unsupported(TARGET, format!("cast to `{ty}`")))?;
-    let (TypeExpr::Named(sn), TypeExpr::Named(dn)) = (ctx.resolve_base(&src_ty), dst_base) else {
-        return Err(unsupported(TARGET, format!("cast to `{ty}`")));
-    };
-    let inner = emit_c_expr(expr, Some(&src_ty), ctx, st, uses, setup)?;
-    match (IntWidth::from_type_name(sn), IntWidth::from_type_name(dn), sn.as_str(), dn.as_str()) {
-        (Some(sw), Some(dw), _, _) => {
-            uses.int_casts.insert((sw, dw));
-            Ok(setup.effect(format!("sal_cast_{}_{}({inner})", c_width_suffix(sw), c_width_suffix(dw))))
-        }
-        (None, Some(dw), "Float32" | "Float64" | "Float", _) => {
-            let is_f32 = sn == "Float32";
-            uses.float_to_int.insert((is_f32, dw));
-            let ftag = if is_f32 { "f32" } else { "f64" };
-            Ok(setup.effect(format!("sal_{ftag}_to_{}({inner})", c_width_suffix(dw))))
-        }
-        (Some(_), None, _, "Float32" | "Float64" | "Float")
-        | (None, None, "Float64" | "Float", "Float32") => Ok(format!("({dst_c})({inner})")),
-        (Some(sw), None, _, "Decimal") => {
-            uses.uses_decimal = true;
-            if sw.is_signed() {
-                Ok(setup.effect(format!("sal_dec_from_i64((int64_t)({inner}))")))
-            } else {
-                Ok(setup.effect(format!("sal_dec_from_u64((uint64_t)({inner}))")))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' | b'?' => {
+                out.push('\\');
+                out.push(char::from(b));
+            }
+            0x20..=0x7e => out.push(char::from(b)),
+            _ => {
+                let _ = write!(out, "\\{b:03o}");
             }
         }
-        (None, None, "Float32" | "Float64" | "Float", "Decimal") => {
-            uses.uses_decimal = true;
-            uses.uses_dec_from_f64 = true;
-            Ok(setup.effect(format!("sal_dec_from_f64((double)({inner}))")))
-        }
-        (None, Some(dw), "Decimal", _) => {
-            uses.uses_decimal = true;
-            if dw == IntWidth::Int64 {
-                Ok(setup.effect(format!("sal_dec_to_i64({inner})")))
-            } else if dw == IntWidth::UInt64 {
-                Ok(setup.effect(format!("sal_dec_to_u64({inner})")))
-            } else if dw.is_signed() {
-                uses.int_casts.insert((IntWidth::Int64, dw));
-                Ok(setup.effect(format!("sal_cast_i64_{}(sal_dec_to_i64({inner}))", c_width_suffix(dw))))
-            } else {
-                uses.int_casts.insert((IntWidth::UInt64, dw));
-                Ok(setup.effect(format!("sal_cast_u64_{}(sal_dec_to_u64({inner}))", c_width_suffix(dw))))
-            }
-        }
-        (None, None, "Decimal", "Float32" | "Float64" | "Float") => {
-            uses.uses_decimal = true;
-            if dn == "Float32" {
-                Ok(setup.effect(format!("((float)sal_dec_to_f64({inner}))")))
-            } else {
-                Ok(setup.effect(format!("sal_dec_to_f64({inner})")))
-            }
-        }
-        _ => Err(unsupported(TARGET, format!("cast to `{ty}`"))),
     }
+    out.push('"');
+    Ok(out)
+}
+
+/// `s` without redundant outer parentheses (`if (a == b)`, never `if ((a == b))`).
+pub fn strip_outer_parens(mut s: &str) -> &str {
+    while s.len() >= 2 && s.starts_with('(') && s.ends_with(')') {
+        let (mut depth, mut in_str, mut escaped) = (0usize, false, false);
+        for (i, b) in s.bytes().enumerate() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < s.len() {
+                        return s;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return s;
+        }
+        s = &s[1..s.len() - 1];
+    }
+    s
+}
+
+/// The trap statement for `code`: `abort();`, or (with `--fault=flag`) raise the fault flag and
+/// `return{ret}` (`ret` is `""` or `" <value>"`).
+pub fn trap(uses: &mut CUses, code: u8, ret: &str) -> String {
+    if uses.fault_flag {
+        format!("{{ sal_fault = 1; sal_fault_code = {code}; return{ret}; }}")
+    } else {
+        uses.uses_abort = true;
+        "abort();".to_string()
+    }
+}
+
+/// `Slice<T>` over a scalar element: a per-element `{ const T *base; int64_t len; }` view whose
+/// typedef (also needed by `--header`) and bounds-checked `_sub` / `_get` helpers are registered.
+// @sace-calls c_type
+// @sace-calls trap
+fn c_slice_type(elem: &MirType, uses: &mut CUses) -> Result<String, EmitError> {
+    if !matches!(elem, MirType::Int(_) | MirType::Float32 | MirType::Float64 | MirType::Bool) {
+        return Err(unsupported(TARGET, "Slice views over non-scalar elements"));
+    }
+    let et = c_type(elem, uses)?;
+    let view = format!("sal_slice_{}", et.replace(' ', "_"));
+    let (sub, get) = (trap(uses, 5, " s"), trap(uses, 5, &format!(" ({et})0")));
+    uses.slice_typedefs.insert(format!("typedef struct {{ const {et} *base; int64_t len; }} {view};"));
+    uses.p111_helpers.insert(format!(
+        "static inline {view} {view}_sub({view} s, int64_t lo, int64_t hi) {{ if (lo < 0 || hi < lo || hi > s.len) {sub} s.base += lo; s.len = hi - lo; return s; }}\n\
+         static inline {et} {view}_get({view} s, int64_t i) {{ if ((uint64_t)i >= (uint64_t)s.len) {get} return s.base[i]; }}"
+    ));
+    Ok(view)
+}
+
+/// C spelling of a by-value `SAL-MIR` type (arrays go through [`c_decl`]).
+// @sace-calls c_width_type
+// @sace-calls c_name
+// @sace-calls c_slice_type
+pub fn c_type(ty: &MirType, uses: &mut CUses) -> Result<String, EmitError> {
+    Ok(match ty {
+        MirType::Int(w) => c_width_type(*w).to_string(),
+        MirType::Float32 => "float".to_string(),
+        MirType::Float64 => "double".to_string(),
+        MirType::Bool => "bool".to_string(),
+        MirType::Unit => "void".to_string(),
+        MirType::String => "const char*".to_string(),
+        MirType::Decimal => {
+            uses.uses_decimal = true;
+            "SalDecimal".to_string()
+        }
+        MirType::Record(n) | MirType::Choice(n) => c_name(n),
+        MirType::Slice(elem) => c_slice_type(elem, uses)?,
+        MirType::Array(..) => return Err(unsupported(TARGET, "Array value type")),
+        MirType::StrSlice => return Err(unsupported(TARGET, "StrSlice views")),
+        MirType::Bytes => return Err(unsupported(TARGET, "Bytes")),
+        other => return Err(unsupported(TARGET, format!("type `{other:?}`"))),
+    })
+}
+
+/// `(element type, "[N][M]…")` of a possibly nested array type.
+fn array_dims(ty: &MirType) -> Result<(&MirType, String), EmitError> {
+    let (mut cur, mut dims) = (ty, String::new());
+    while let MirType::Array(elem, size) = cur {
+        if *size == 0 {
+            return Err(unsupported(TARGET, "zero-length Array"));
+        }
+        let _ = write!(dims, "[{size}]");
+        cur = elem;
+    }
+    Ok((cur, dims))
+}
+
+/// Declaration of `cname` with type `ty` (`int64_t xs[3]` for arrays).
+// @sace-calls array_dims
+// @sace-calls c_type
+pub fn c_decl(ty: &MirType, cname: &str, uses: &mut CUses) -> Result<String, EmitError> {
+    let (elem, dims) = array_dims(ty)?;
+    Ok(format!("{} {cname}{dims}", c_type(elem, uses)?))
+}
+
+/// `sizeof` of `ty` spelled from the type (a decayed array parameter has pointer size).
+// @sace-calls array_dims
+// @sace-calls c_type
+pub fn c_sizeof(ty: &MirType, uses: &mut CUses) -> Result<String, EmitError> {
+    let (elem, dims) = array_dims(ty)?;
+    Ok(format!("sizeof({}{dims})", c_type(elem, uses)?))
+}
+
+/// The all-zero value of a non-array, non-`Unit` type.
+// @sace-calls c_type
+pub fn c_zero(ty: &MirType, uses: &mut CUses) -> Result<String, EmitError> {
+    Ok(match ty {
+        MirType::Bool => "false".to_string(),
+        MirType::Int(_) => "0".to_string(),
+        MirType::Float32 => "0.0f".to_string(),
+        MirType::Float64 => "0.0".to_string(),
+        // An empty literal, never `NULL`: `strcmp` / `strlen` / byte reads need a real string.
+        MirType::String => "\"\"".to_string(),
+        other => format!("({}){{0}}", c_type(other, uses)?),
+    })
 }
 
 #[cfg(test)]

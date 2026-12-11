@@ -191,6 +191,7 @@ fn verify_block(ctx: &mut FnCtx<'_>, stmts: &[MirStmt]) -> Result<(), MirError> 
 // @sace-calls verify_block
 // @sace-calls verify_loop
 // @sace-calls verify_view_escape
+// @sace-calls is_trap_code
 fn verify_stmt(ctx: &mut FnCtx<'_>, stmt: &MirStmt) -> Result<(), MirError> {
     let scope = &ctx.func.name;
     match stmt {
@@ -261,8 +262,9 @@ fn verify_stmt(ctx: &mut FnCtx<'_>, stmt: &MirStmt) -> Result<(), MirError> {
                 res?;
             }
         }
-        MirStmt::TrapIf { cond, .. } => {
+        MirStmt::TrapIf { cond, code } => {
             verify_expr(ctx, cond)?;
+            if !super::is_trap_code(*code) { return Err(verr(scope, format!("unknown `trap_if` code {code}"))); }
             if cond.ty != MirType::Bool { return Err(verr(scope, format!("`trap_if` cond must be Bool, got {:?}", cond.ty))); }
         }
         MirStmt::Return(Some(val)) => {

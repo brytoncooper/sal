@@ -1,107 +1,260 @@
-//! Shared checked integer arithmetic, float arithmetic, and checked cast lowering
-//! for Cranelift JIT (in-process sticky error trap) and AOT (hardware trap).
+//! Checked arithmetic, comparisons, and short-circuit logic in Cranelift IR.
+//!
+//! Integer `+ - *` trap on overflow (narrow widths compute in `i64` and range-check; 64-bit
+//! widths use the XOR sign test, unsigned carry / borrow, and the high product word); `/` and
+//! `%` guard `b == 0` and `MIN / -1`. Comparisons produce a 64-bit `Bool` (`0` / `1`), and
+//! `Decimal128` operators call the runtime and check its sticky error flag.
+//!
+//! The two AST predicates at the bottom are shared with `SAL-MIR` literal typing.
 
-use super::builtins::BuiltinCache;
-use super::numeric::{ClifScalar, clif_type_of};
+use super::JitError;
+use super::driver::scalar_type;
+use super::expr::int_imm;
+use super::lower::FnLowerer;
+use crate::mir::{MirExpr, MirType, TRAP_DIV_ZERO, TRAP_OVERFLOW};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{InstBuilder, TrapCode, Type, Value, types};
-use cranelift_frontend::FunctionBuilder;
-use cranelift_module::{Linkage, Module as ClifModule};
+use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_module::Module as ClifModule;
 use sal_core::ast::{BinOp, Expr, UnaryOp};
 use sal_core::numeric::IntWidth;
 
-/// Target trap and literal-linkage policy shared across Cranelift JIT and AOT lowering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClifTargetMode {
-    Jit,
-    Aot,
+fn int_cc(op: BinOp, signed: bool) -> Option<IntCC> {
+    Some(match (op, signed) {
+        (BinOp::Eq, _) => IntCC::Equal,
+        (BinOp::Ne, _) => IntCC::NotEqual,
+        (BinOp::Lt, true) => IntCC::SignedLessThan,
+        (BinOp::Lt, false) => IntCC::UnsignedLessThan,
+        (BinOp::Le, true) => IntCC::SignedLessThanOrEqual,
+        (BinOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
+        (BinOp::Gt, true) => IntCC::SignedGreaterThan,
+        (BinOp::Gt, false) => IntCC::UnsignedGreaterThan,
+        (BinOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
+        (BinOp::Ge, false) => IntCC::UnsignedGreaterThanOrEqual,
+        _ => return None,
+    })
 }
 
-impl ClifTargetMode {
-    #[must_use]
-    pub const fn data_linkage(self) -> Linkage {
-        match self {
-            Self::Jit => Linkage::Preemptible,
-            Self::Aot => Linkage::Local,
-        }
-    }
-}
-
-/// Backend-specific trap handler shared across Cranelift JIT and AOT lowering.
-pub(crate) struct TrapSink<'a, 'b, M: ClifModule> {
-    pub mode: ClifTargetMode,
-    pub fn_name: &'a str,
-    pub ret_clif_ty: Type,
-    pub module: &'b mut M,
-    pub builtins: &'b mut BuiltinCache,
-}
-
-pub fn zero_for_clif_type(builder: &mut FunctionBuilder<'_>, ty: Type) -> Value {
-    if ty == types::F32 {
-        builder.ins().f32const(0.0)
-    } else if ty == types::F64 {
-        builder.ins().f64const(0.0)
-    } else {
-        builder.ins().iconst(ty, 0)
-    }
-}
-
-impl<'a, 'b, M: ClifModule> TrapSink<'a, 'b, M> {
-    pub fn emit_trap_if(
-        &mut self,
-        builder: &mut FunctionBuilder<'_>,
-        cond: Value,
-        code: TrapCode,
-    ) -> Result<(), String> {
-        let trap_blk = builder.create_block();
-        let ok_blk = builder.create_block();
-        builder.ins().brif(cond, trap_blk, &[], ok_blk, &[]);
-        builder.switch_to_block(trap_blk);
-        builder.seal_block(trap_blk);
-        match self.mode {
-            ClifTargetMode::Aot => {
-                builder.ins().trap(code);
-            }
-            ClifTargetMode::Jit => {
-                let _ = self
-                    .builtins
-                    .call_rt_i64(self.fn_name, "sal_rt_set_arith_error", &[], builder, self.module)
-                    .map_err(|e| e.to_string())?;
-                let zero = zero_for_clif_type(builder, self.ret_clif_ty);
-                builder.ins().return_(&[zero]);
-            }
-        }
-        builder.switch_to_block(ok_blk);
-        builder.seal_block(ok_blk);
-        Ok(())
+impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
+    /// A comparison flag as a 64-bit `Bool`.
+    pub fn bool_of(&mut self, flag: Value) -> Value {
+        self.b.ins().uextend(types::I64, flag)
     }
 
-    pub fn emit_bail_if_arith_error(
-        &mut self,
-        builder: &mut FunctionBuilder<'_>,
-    ) -> Result<(), String> {
-        let had = self
-            .builtins
-            .call_rt_i64(self.fn_name, "sal_rt_has_arith_error", &[], builder, self.module)
-            .map_err(|e| e.to_string())?;
-        let cond = builder.ins().icmp_imm_s(IntCC::NotEqual, had, 0);
-        let trap_blk = builder.create_block();
-        let ok_blk = builder.create_block();
-        builder.ins().brif(cond, trap_blk, &[], ok_blk, &[]);
-        builder.switch_to_block(trap_blk);
-        builder.seal_block(trap_blk);
-        match self.mode {
-            ClifTargetMode::Aot => {
-                builder.ins().trap(TrapCode::INTEGER_OVERFLOW);
+    // @sace-calls bool_of
+    pub fn unary(&mut self, op: UnaryOp, operand: &MirExpr) -> Result<Value, JitError> {
+        let v = self.scalar(operand)?;
+        match (op, &operand.ty) {
+            (UnaryOp::Not, _) => {
+                let z = self.b.ins().icmp_imm_s(IntCC::Equal, v, 0);
+                Ok(self.bool_of(z))
             }
-            ClifTargetMode::Jit => {
-                let zero = zero_for_clif_type(builder, self.ret_clif_ty);
-                builder.ins().return_(&[zero]);
+            (UnaryOp::BitNot, MirType::Int(_)) => Ok(self.b.ins().bnot(v)),
+            (UnaryOp::Neg, MirType::Decimal) => {
+                let r = self.rt("sal_rt_dec_neg", &[v])?;
+                self.check_rt_error()?;
+                Ok(r)
             }
+            (UnaryOp::Neg, MirType::Float32 | MirType::Float64) => Ok(self.b.ins().fneg(v)),
+            (UnaryOp::Neg, MirType::Int(w)) if w.is_signed() => {
+                let ty = scalar_type(&operand.ty);
+                let is_min = self.b.ins().icmp_imm_s(IntCC::Equal, v, int_imm(w.min_val(), ty));
+                self.trap_if(is_min, TRAP_OVERFLOW);
+                Ok(self.b.ins().ineg(v))
+            }
+            (_, other) => self.err(format!("cannot negate {other:?}")),
         }
-        builder.switch_to_block(ok_blk);
-        builder.seal_block(ok_blk);
-        Ok(())
+    }
+
+    // @sace-calls logical
+    // @sace-calls bitwise
+    // @sace-calls decimal_binop
+    // @sace-calls int_binop
+    pub fn binary(&mut self, op: BinOp, lhs: &MirExpr, rhs: &MirExpr) -> Result<Value, JitError> {
+        if matches!(op, BinOp::And | BinOp::Or) {
+            return self.logical(op, lhs, rhs);
+        }
+        if op.is_bitwise() {
+            return self.bitwise(op, lhs, rhs);
+        }
+        let l = self.scalar(lhs)?;
+        let r = self.scalar(rhs)?;
+        match &lhs.ty {
+            MirType::Decimal => self.decimal_binop(op, l, r),
+            MirType::Float32 | MirType::Float64 => {
+                let cc = match op {
+                    BinOp::Add => return Ok(self.b.ins().fadd(l, r)),
+                    BinOp::Sub => return Ok(self.b.ins().fsub(l, r)),
+                    BinOp::Mul => return Ok(self.b.ins().fmul(l, r)),
+                    BinOp::Div => return Ok(self.b.ins().fdiv(l, r)),
+                    BinOp::Eq => FloatCC::Equal,
+                    BinOp::Ne => FloatCC::NotEqual,
+                    BinOp::Lt => FloatCC::LessThan,
+                    BinOp::Le => FloatCC::LessThanOrEqual,
+                    BinOp::Gt => FloatCC::GreaterThan,
+                    BinOp::Ge => FloatCC::GreaterThanOrEqual,
+                    _ => return self.err(format!("operator `{op}` is unsupported on Float")),
+                };
+                let flag = self.b.ins().fcmp(cc, l, r);
+                Ok(self.bool_of(flag))
+            }
+            MirType::Int(w) => self.int_binop(op, *w, l, r),
+            _ => self.int_binop(op, IntWidth::Int64, l, r),
+        }
+    }
+
+    // @sace-calls checked_add_sub_mul
+    // @sace-calls checked_div_rem
+    fn int_binop(&mut self, op: BinOp, w: IntWidth, l: Value, r: Value) -> Result<Value, JitError> {
+        if let Some(cc) = int_cc(op, w.is_signed()) {
+            let flag = self.b.ins().icmp(cc, l, r);
+            return Ok(self.bool_of(flag));
+        }
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => Ok(self.checked_add_sub_mul(op, w, l, r)),
+            BinOp::Div | BinOp::Rem => Ok(self.checked_div_rem(op, w, l, r)),
+            _ => self.err(format!("unsupported integer operator `{op}`")),
+        }
+    }
+
+    /// `l op r` for `op` in `+ - *`, trapping on overflow of width `w`.
+    fn checked_add_sub_mul(&mut self, op: BinOp, w: IntWidth, l: Value, r: Value) -> Value {
+        let signed = w.is_signed();
+        if w.bit_width() < 64 {
+            let (l64, r64) = if signed {
+                (self.b.ins().sextend(types::I64, l), self.b.ins().sextend(types::I64, r))
+            } else {
+                (self.b.ins().uextend(types::I64, l), self.b.ins().uextend(types::I64, r))
+            };
+            let out = match op {
+                BinOp::Add => self.b.ins().iadd(l64, r64),
+                BinOp::Sub => self.b.ins().isub(l64, r64),
+                _ => self.b.ins().imul(l64, r64),
+            };
+            let max = self.b.ins().iconst(types::I64, int_imm(w.max_val(), types::I64));
+            let bad = if signed {
+                let min = self.b.ins().iconst(types::I64, int_imm(w.min_val(), types::I64));
+                let lo = self.b.ins().icmp(IntCC::SignedLessThan, out, min);
+                let hi = self.b.ins().icmp(IntCC::SignedGreaterThan, out, max);
+                self.b.ins().bor(lo, hi)
+            } else {
+                let under = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, out, 0);
+                let over = self.b.ins().icmp(IntCC::SignedGreaterThan, out, max);
+                self.b.ins().bor(under, over)
+            };
+            self.trap_if(bad, TRAP_OVERFLOW);
+            return self.b.ins().ireduce(scalar_type(&MirType::Int(w)), out);
+        }
+        let (out, bad) = match (op, signed) {
+            (BinOp::Add, true) => {
+                let sum = self.b.ins().iadd(l, r);
+                let (x1, x2) = (self.b.ins().bxor(sum, l), self.b.ins().bxor(sum, r));
+                let both = self.b.ins().band(x1, x2);
+                (sum, self.b.ins().icmp_imm_s(IntCC::SignedLessThan, both, 0))
+            }
+            (BinOp::Sub, true) => {
+                let diff = self.b.ins().isub(l, r);
+                let (x1, x2) = (self.b.ins().bxor(l, r), self.b.ins().bxor(l, diff));
+                let both = self.b.ins().band(x1, x2);
+                (diff, self.b.ins().icmp_imm_s(IntCC::SignedLessThan, both, 0))
+            }
+            (_, true) => {
+                let lo = self.b.ins().imul(l, r);
+                let hi = self.b.ins().smulhi(l, r);
+                let sign = self.b.ins().sshr_imm_s(lo, 63);
+                (lo, self.b.ins().icmp(IntCC::NotEqual, hi, sign))
+            }
+            (BinOp::Add, false) => {
+                let sum = self.b.ins().iadd(l, r);
+                (sum, self.b.ins().icmp(IntCC::UnsignedLessThan, sum, l))
+            }
+            (BinOp::Sub, false) => {
+                let bad = self.b.ins().icmp(IntCC::UnsignedLessThan, l, r);
+                (self.b.ins().isub(l, r), bad)
+            }
+            (_, false) => {
+                let lo = self.b.ins().imul(l, r);
+                let hi = self.b.ins().umulhi(l, r);
+                (lo, self.b.ins().icmp_imm_s(IntCC::NotEqual, hi, 0))
+            }
+        };
+        self.trap_if(bad, TRAP_OVERFLOW);
+        out
+    }
+
+    /// `l / r` or `l % r`, trapping on `r == 0` and on signed `MIN / -1`.
+    fn checked_div_rem(&mut self, op: BinOp, w: IntWidth, l: Value, r: Value) -> Value {
+        let signed = w.is_signed();
+        let ty = scalar_type(&MirType::Int(w));
+        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, r, 0);
+        self.trap_if(zero, TRAP_DIV_ZERO);
+        if signed {
+            let is_min = self.b.ins().icmp_imm_s(IntCC::Equal, l, int_imm(w.min_val(), ty));
+            let is_m1 = self.b.ins().icmp_imm_s(IntCC::Equal, r, int_imm(-1, ty));
+            let both = self.b.ins().band(is_min, is_m1);
+            self.trap_if(both, TRAP_DIV_ZERO);
+        }
+        let narrow = w.bit_width() < 32;
+        let (wl, wr) = match (narrow, signed) {
+            (false, _) => (l, r),
+            (true, true) => (self.b.ins().sextend(types::I32, l), self.b.ins().sextend(types::I32, r)),
+            (true, false) => (self.b.ins().uextend(types::I32, l), self.b.ins().uextend(types::I32, r)),
+        };
+        let raw = match (op, signed) {
+            (BinOp::Div, true) => self.b.ins().sdiv(wl, wr),
+            (BinOp::Div, false) => self.b.ins().udiv(wl, wr),
+            (_, true) => self.b.ins().srem(wl, wr),
+            (_, false) => self.b.ins().urem(wl, wr),
+        };
+        if narrow { self.b.ins().ireduce(ty, raw) } else { raw }
+    }
+
+    fn decimal_binop(&mut self, op: BinOp, l: Value, r: Value) -> Result<Value, JitError> {
+        let symbol = match op {
+            BinOp::Add => "sal_rt_dec_add",
+            BinOp::Sub => "sal_rt_dec_sub",
+            BinOp::Mul => "sal_rt_dec_mul",
+            BinOp::Eq => return self.rt("sal_rt_dec_eq", &[l, r]),
+            BinOp::Lt => return self.rt("sal_rt_dec_lt", &[l, r]),
+            BinOp::Ne => {
+                let eq = self.rt("sal_rt_dec_eq", &[l, r])?;
+                let flag = self.b.ins().icmp_imm_s(IntCC::Equal, eq, 0);
+                return Ok(self.bool_of(flag));
+            }
+            BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let cmp = self.rt("sal_rt_dec_cmp", &[l, r])?;
+                let flag = match op {
+                    BinOp::Le => self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, cmp, 0),
+                    BinOp::Gt => self.b.ins().icmp_imm_s(IntCC::Equal, cmp, 1),
+                    _ => self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, cmp, 0),
+                };
+                return Ok(self.bool_of(flag));
+            }
+            _ => return self.err(format!("operator `{op}` is unsupported on Decimal")),
+        };
+        let out = self.rt(symbol, &[l, r])?;
+        self.check_rt_error()?;
+        Ok(out)
+    }
+
+    // @sace-calls is_nonzero
+    /// Short-circuit `and` / `or`: the right operand runs only when it decides the result.
+    fn logical(&mut self, op: BinOp, lhs: &MirExpr, rhs: &MirExpr) -> Result<Value, JitError> {
+        let l = self.scalar(lhs)?;
+        let (rhs_blk, merge) = (self.b.create_block(), self.b.create_block());
+        let result = self.b.append_block_param(merge, types::I64);
+        let short = self.b.ins().iconst(types::I64, i64::from(op == BinOp::Or));
+        if op == BinOp::And {
+            self.b.ins().brif(l, rhs_blk, &[], merge, &[short.into()]);
+        } else {
+            self.b.ins().brif(l, merge, &[short.into()], rhs_blk, &[]);
+        }
+        self.b.switch_to_block(rhs_blk);
+        let r = self.scalar(rhs)?;
+        let flag = self.is_nonzero(r);
+        let rb = self.bool_of(flag);
+        self.b.ins().jump(merge, &[rb.into()]);
+        self.b.switch_to_block(merge);
+        Ok(result)
     }
 }
 
@@ -109,17 +262,10 @@ impl<'a, 'b, M: ClifModule> TrapSink<'a, 'b, M> {
 pub fn is_pure_int_expr(expr: &Expr) -> bool {
     match expr {
         Expr::IntLit(_, _) => true,
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-            ..
-        } => is_pure_int_expr(expr),
-        Expr::Binary {
-            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem,
-            lhs,
-            rhs,
-            ..
-        } => is_pure_int_expr(lhs) && is_pure_int_expr(rhs),
+        Expr::Unary { op: UnaryOp::Neg, expr, .. } => is_pure_int_expr(expr),
+        Expr::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, lhs, rhs, .. } => {
+            is_pure_int_expr(lhs) && is_pure_int_expr(rhs)
+        }
         _ => false,
     }
 }
@@ -128,258 +274,35 @@ pub fn is_pure_int_expr(expr: &Expr) -> bool {
 pub fn is_float_lit_expr(expr: &Expr) -> bool {
     match expr {
         Expr::FloatLit(_, _, _) => true,
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-            ..
-        } => matches!(expr.as_ref(), Expr::FloatLit(_, _, _)),
+        Expr::Unary { op: UnaryOp::Neg, expr, .. } => matches!(expr.as_ref(), Expr::FloatLit(_, _, _)),
         _ => false,
     }
 }
 
-pub fn emit_sub64_arith<M: ClifModule>(
-    builder: &mut FunctionBuilder<'_>,
-    op: BinOp,
-    width: IntWidth,
-    l: Value,
-    r: Value,
-    trap: &mut TrapSink<'_, '_, M>,
-) -> Result<Value, String> {
-    let signed = width.is_signed();
-    let clif_ty = clif_type_of(ClifScalar::Int(width));
-    let l64 = if signed {
-        builder.ins().sextend(types::I64, l)
-    } else {
-        builder.ins().uextend(types::I64, l)
-    };
-    let r64 = if signed {
-        builder.ins().sextend(types::I64, r)
-    } else {
-        builder.ins().uextend(types::I64, r)
-    };
-    let res64 = if signed {
-        let out = match op {
-            BinOp::Add => builder.ins().iadd(l64, r64),
-            BinOp::Sub => builder.ins().isub(l64, r64),
-            _ => builder.ins().imul(l64, r64),
+#[cfg(test)]
+mod tests {
+    use super::{is_float_lit_expr, is_pure_int_expr};
+    use sal_core::ast::{Expr, Item, Stmt};
+    use sal_core::parse_module;
+
+    /// The `let` initializers of the single function in `body`, in order.
+    fn lets(body: &str) -> Result<Vec<Expr>, String> {
+        let src = format!("record P\n  q: Int\nend\nfunction f(p: P) returns Int\n  effects none\ndo\n{body}  return 0\nend\n");
+        let module = parse_module(&src).map_err(|e| e.to_string())?;
+        let Some(Item::Fn(f)) = module.items.iter().find(|i| matches!(i, Item::Fn(_))) else {
+            return Err("expected a function".to_string());
         };
-        let lo = builder.ins().iconst(types::I64, width.min_val() as i64);
-        let hi = builder.ins().iconst(types::I64, width.max_val() as i64);
-        let too_lo = builder.ins().icmp(IntCC::SignedLessThan, out, lo);
-        let too_hi = builder.ins().icmp(IntCC::SignedGreaterThan, out, hi);
-        let ov = builder.ins().bor(too_lo, too_hi);
-        trap.emit_trap_if(builder, ov, TrapCode::INTEGER_OVERFLOW)?;
-        out
-    } else if matches!(op, BinOp::Sub) {
-        let under = builder.ins().icmp(IntCC::UnsignedLessThan, l64, r64);
-        trap.emit_trap_if(builder, under, TrapCode::INTEGER_OVERFLOW)?;
-        builder.ins().isub(l64, r64)
-    } else {
-        let out = match op {
-            BinOp::Add => builder.ins().iadd(l64, r64),
-            _ => builder.ins().imul(l64, r64),
-        };
-        let hi = builder.ins().iconst(types::I64, width.max_val() as i64);
-        let ov = builder.ins().icmp(IntCC::UnsignedGreaterThan, out, hi);
-        trap.emit_trap_if(builder, ov, TrapCode::INTEGER_OVERFLOW)?;
-        out
-    };
-    Ok(builder.ins().ireduce(clif_ty, res64))
-}
-
-pub fn emit_i64_arith<M: ClifModule>(
-    builder: &mut FunctionBuilder<'_>,
-    op: BinOp,
-    signed: bool,
-    l: Value,
-    r: Value,
-    trap: &mut TrapSink<'_, '_, M>,
-) -> Result<Value, String> {
-    if signed {
-        match op {
-            BinOp::Add => {
-                let sum = builder.ins().iadd(l, r);
-                let x1 = builder.ins().bxor(sum, l);
-                let x2 = builder.ins().bxor(sum, r);
-                let both = builder.ins().band(x1, x2);
-                let ov = builder.ins().icmp_imm_s(IntCC::SignedLessThan, both, 0);
-                trap.emit_trap_if(builder, ov, TrapCode::INTEGER_OVERFLOW)?;
-                Ok(sum)
-            }
-            BinOp::Sub => {
-                let diff = builder.ins().isub(l, r);
-                let x1 = builder.ins().bxor(l, r);
-                let x2 = builder.ins().bxor(l, diff);
-                let both = builder.ins().band(x1, x2);
-                let ov = builder.ins().icmp_imm_s(IntCC::SignedLessThan, both, 0);
-                trap.emit_trap_if(builder, ov, TrapCode::INTEGER_OVERFLOW)?;
-                Ok(diff)
-            }
-            _ => {
-                let lo = builder.ins().imul(l, r);
-                let hi = builder.ins().smulhi(l, r);
-                let sign_ext = builder.ins().sshr_imm_s(lo, 63);
-                let ov = builder.ins().icmp(IntCC::NotEqual, hi, sign_ext);
-                trap.emit_trap_if(builder, ov, TrapCode::INTEGER_OVERFLOW)?;
-                Ok(lo)
-            }
-        }
-    } else {
-        match op {
-            BinOp::Add => {
-                let sum = builder.ins().iadd(l, r);
-                let ov = builder.ins().icmp(IntCC::UnsignedLessThan, sum, l);
-                trap.emit_trap_if(builder, ov, TrapCode::INTEGER_OVERFLOW)?;
-                Ok(sum)
-            }
-            BinOp::Sub => {
-                let ov = builder.ins().icmp(IntCC::UnsignedLessThan, l, r);
-                trap.emit_trap_if(builder, ov, TrapCode::INTEGER_OVERFLOW)?;
-                Ok(builder.ins().isub(l, r))
-            }
-            _ => {
-                let lo = builder.ins().imul(l, r);
-                let hi = builder.ins().umulhi(l, r);
-                let ov = builder.ins().icmp_imm_s(IntCC::NotEqual, hi, 0);
-                trap.emit_trap_if(builder, ov, TrapCode::INTEGER_OVERFLOW)?;
-                Ok(lo)
-            }
-        }
+        Ok(f.body.iter().filter_map(|s| if let Stmt::Let { value, .. } = s { Some(value.clone()) } else { None }).collect())
     }
-}
 
-pub fn emit_checked_div_rem<M: ClifModule>(
-    builder: &mut FunctionBuilder<'_>,
-    op: BinOp,
-    width: IntWidth,
-    l: Value,
-    r: Value,
-    trap: &mut TrapSink<'_, '_, M>,
-) -> Result<Value, String> {
-    let signed = width.is_signed();
-    let clif_ty = clif_type_of(ClifScalar::Int(width));
-    let zero = builder.ins().iconst(clif_ty, 0);
-    let is_zero = builder.ins().icmp(IntCC::Equal, r, zero);
-    trap.emit_trap_if(builder, is_zero, TrapCode::INTEGER_DIVISION_BY_ZERO)?;
-    if signed {
-        let min_v = builder.ins().iconst(clif_ty, width.min_val() as i64);
-        let neg_one = builder.ins().iconst(clif_ty, -1);
-        let is_min = builder.ins().icmp(IntCC::Equal, l, min_v);
-        let is_m1 = builder.ins().icmp(IntCC::Equal, r, neg_one);
-        let ov = builder.ins().band(is_min, is_m1);
-        trap.emit_trap_if(builder, ov, TrapCode::INTEGER_OVERFLOW)?;
-    }
-    let (wl, wr, needs_reduce) = if width.bit_width() < 32 {
-        let el = if signed {
-            builder.ins().sextend(types::I32, l)
-        } else {
-            builder.ins().uextend(types::I32, l)
-        };
-        let er = if signed {
-            builder.ins().sextend(types::I32, r)
-        } else {
-            builder.ins().uextend(types::I32, r)
-        };
-        (el, er, true)
-    } else {
-        (l, r, false)
-    };
-    let raw = match (op, signed) {
-        (BinOp::Div, true) => builder.ins().sdiv(wl, wr),
-        (BinOp::Div, false) => builder.ins().udiv(wl, wr),
-        (BinOp::Rem, true) => builder.ins().srem(wl, wr),
-        _ => builder.ins().urem(wl, wr),
-    };
-    Ok(if needs_reduce {
-        builder.ins().ireduce(clif_ty, raw)
-    } else {
-        raw
-    })
-}
-
-pub fn emit_checked_int_binop<M: ClifModule>(
-    builder: &mut FunctionBuilder<'_>,
-    op: BinOp,
-    width: IntWidth,
-    l: Value,
-    r: Value,
-    trap: &mut TrapSink<'_, '_, M>,
-) -> Result<(Value, ClifScalar), String> {
-    let signed = width.is_signed();
-    match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul => {
-            let val = if width.bit_width() < 64 {
-                emit_sub64_arith(builder, op, width, l, r, trap)?
-            } else {
-                emit_i64_arith(builder, op, signed, l, r, trap)?
-            };
-            Ok((val, ClifScalar::Int(width)))
-        }
-        BinOp::Div | BinOp::Rem => {
-            let val = emit_checked_div_rem(builder, op, width, l, r, trap)?;
-            Ok((val, ClifScalar::Int(width)))
-        }
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let cc = match (op, signed) {
-                (BinOp::Eq, _) => IntCC::Equal,
-                (BinOp::Ne, _) => IntCC::NotEqual,
-                (BinOp::Lt, true) => IntCC::SignedLessThan,
-                (BinOp::Lt, false) => IntCC::UnsignedLessThan,
-                (BinOp::Le, true) => IntCC::SignedLessThanOrEqual,
-                (BinOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
-                (BinOp::Gt, true) => IntCC::SignedGreaterThan,
-                (BinOp::Gt, false) => IntCC::UnsignedGreaterThan,
-                (_, true) => IntCC::SignedGreaterThanOrEqual,
-                (_, false) => IntCC::UnsignedGreaterThanOrEqual,
-            };
-            let cmp = builder.ins().icmp(cc, l, r);
-            Ok((builder.ins().uextend(types::I64, cmp), ClifScalar::Bool))
-        }
-        BinOp::And | BinOp::Or => Err("logical op handled via short-circuit".to_string()),
-        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => Err(format!("bitwise `{op}` is not lowered by the JIT yet")),
-    }
-}
-
-pub fn emit_checked_int_neg<M: ClifModule>(
-    builder: &mut FunctionBuilder<'_>,
-    width: IntWidth,
-    val: Value,
-    trap: &mut TrapSink<'_, '_, M>,
-) -> Result<Value, String> {
-    if !width.is_signed() {
-        return Err(format!("cannot negate unsigned integer width `{width:?}`"));
-    }
-    let clif_ty = clif_type_of(ClifScalar::Int(width));
-    let min_v = builder.ins().iconst(clif_ty, width.min_val() as i64);
-    let is_min = builder.ins().icmp(IntCC::Equal, val, min_v);
-    trap.emit_trap_if(builder, is_min, TrapCode::INTEGER_OVERFLOW)?;
-    Ok(builder.ins().ineg(val))
-}
-
-pub fn emit_float_binop_shared(
-    builder: &mut FunctionBuilder<'_>,
-    op: BinOp,
-    scalar: ClifScalar,
-    l: Value,
-    r: Value,
-) -> Result<(Value, ClifScalar), String> {
-    match op {
-        BinOp::Add => Ok((builder.ins().fadd(l, r), scalar)),
-        BinOp::Sub => Ok((builder.ins().fsub(l, r), scalar)),
-        BinOp::Mul => Ok((builder.ins().fmul(l, r), scalar)),
-        BinOp::Div => Ok((builder.ins().fdiv(l, r), scalar)),
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let cc = match op {
-                BinOp::Eq => FloatCC::Equal,
-                BinOp::Ne => FloatCC::NotEqual,
-                BinOp::Lt => FloatCC::LessThan,
-                BinOp::Le => FloatCC::LessThanOrEqual,
-                BinOp::Gt => FloatCC::GreaterThan,
-                _ => FloatCC::GreaterThanOrEqual,
-            };
-            let cmp = builder.ins().fcmp(cc, l, r);
-            Ok((builder.ins().uextend(types::I64, cmp), ClifScalar::Bool))
-        }
-        _ => Err(format!("operator `{op}` is unsupported on Float")),
+    // @sace-calls is_pure_int_expr
+    // @sace-calls is_float_lit_expr
+    #[test]
+    fn literal_shape_predicates_classify_untyped_literals() -> Result<(), String> {
+        let e = lets("  let a = 1 + 2 * -3\n  let b = 1.5\n  let c = -2.5\n  let d = 1 + 0.5\n")?;
+        let [a, b, c, d] = e.as_slice() else { return Err(format!("expected 4 lets, got {}", e.len())) };
+        assert!(is_pure_int_expr(a) && !is_pure_int_expr(b) && !is_pure_int_expr(d));
+        assert!(is_float_lit_expr(b) && is_float_lit_expr(c) && !is_float_lit_expr(a) && !is_float_lit_expr(d));
+        Ok(())
     }
 }

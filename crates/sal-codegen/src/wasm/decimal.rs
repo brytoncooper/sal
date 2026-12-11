@@ -1,41 +1,27 @@
-//! Exact base-10 `Decimal128` WebAssembly 1.0 lowering via `"env"` host imports,
-//! arithmetic error trap checks, and recursive frame-scoped handle cleanup.
+//! Exact base-10 `Decimal128` WebAssembly 1.0 lowering via `"env"` host imports (including
+//! `sal_rt_dec_hash` for structural hashing), arithmetic error trap checks, and recursive
+//! frame-scoped handle cleanup over `SAL-MIR` types.
 
 use super::encode::{FuncType, ValType};
-use super::lower::{MemLoc, WasmEmitter};
+use super::layout::RetShape;
+use super::lower::{Binding, MemLoc, WasmEmitter};
 use super::numeric::{WasmScalar, emit_checked_wasm_int_cast};
-use super::{AggKind, RetShape, WasmError, WasmType};
-use sal_core::ast::{BinOp, Expr, Item, Module, Stmt, TypeExpr};
+use super::WasmError;
+use crate::mir::{MirDecFrame, MirType};
+use sal_core::ast::BinOp;
 use sal_core::numeric::{Decimal128, IntWidth};
 
 const DEC_SPLIT_BASE: i128 = 1_000_000_000_000_000_000;
-const ONE_INT: &[WasmScalar] = &[WasmScalar::Int(IntWidth::Int64)];
-const TWO_INTS: &[WasmScalar] = &[WasmScalar::Int(IntWidth::Int64), WasmScalar::Int(IntWidth::Int64)];
-const ONE_DEC: &[WasmScalar] = &[WasmScalar::Decimal];
-const TWO_DECS: &[WasmScalar] = &[WasmScalar::Decimal, WasmScalar::Decimal];
 
-#[derive(Debug, Clone, Copy)]
-pub struct DecBuiltinSpec {
-    pub symbol: &'static str,
-    pub params: &'static [WasmScalar],
-    pub ret: WasmScalar,
-    pub fallible: bool,
-}
+/// `Decimal128` runtime builtins a WebAssembly 1.0 build imports from `"env"`.
+const DEC_BUILTINS: [&str; 9] = [
+    "sal_rt_dec_from_int", "sal_rt_dec_from_scaled", "sal_rt_dec_add", "sal_rt_dec_sub", "sal_rt_dec_mul",
+    "sal_rt_dec_eq", "sal_rt_dec_lt", "sal_rt_dec_mantissa", "sal_rt_dec_scale",
+];
 
-pub fn decimal_builtin_spec(name: &str) -> Option<DecBuiltinSpec> {
-    let (symbol, params, ret, fallible) = match name {
-        "decimalFromInt" => ("sal_rt_dec_from_int", ONE_INT, WasmScalar::Decimal, true),
-        "decimalFromScaled" => ("sal_rt_dec_from_scaled", TWO_INTS, WasmScalar::Decimal, true),
-        "decimalAdd" => ("sal_rt_dec_add", TWO_DECS, WasmScalar::Decimal, true),
-        "decimalSub" => ("sal_rt_dec_sub", TWO_DECS, WasmScalar::Decimal, true),
-        "decimalMul" => ("sal_rt_dec_mul", TWO_DECS, WasmScalar::Decimal, true),
-        "decimalEquals" => ("sal_rt_dec_eq", TWO_DECS, WasmScalar::Bool, false),
-        "decimalLessThan" => ("sal_rt_dec_lt", TWO_DECS, WasmScalar::Bool, false),
-        "decimalMantissa" => ("sal_rt_dec_mantissa", ONE_DEC, WasmScalar::Int(IntWidth::Int64), true),
-        "decimalScale" => ("sal_rt_dec_scale", ONE_DEC, WasmScalar::Int(IntWidth::Int64), false),
-        _ => return None,
-    };
-    Some(DecBuiltinSpec { symbol, params, ret, fallible })
+/// `true` for the `sal_rt_*` builtins WebAssembly 1.0 builds import (the `Decimal128` set).
+pub fn is_wasm_dec_symbol(symbol: &str) -> bool {
+    DEC_BUILTINS.contains(&symbol)
 }
 
 pub fn rt_import_signature(name: &str) -> Option<FuncType> {
@@ -60,93 +46,12 @@ pub fn rt_import_signature(name: &str) -> Option<FuncType> {
     Some(FuncType { params, results })
 }
 
-fn ty_mentions_dec(ty: &TypeExpr) -> bool {
-    match ty {
-        TypeExpr::Named(name) => name == "Decimal",
-        TypeExpr::Generic { args, .. } => args.iter().any(ty_mentions_dec),
-        TypeExpr::Array { elem, .. } => ty_mentions_dec(elem),
-    }
-}
-
-fn expr_mentions_dec(expr: &Expr) -> bool {
-    match expr {
-        Expr::IntLit(_, _) | Expr::FloatLit(_, _, _) | Expr::BoolLit(_, _)
-        | Expr::StrLit(_, _) | Expr::Var(_, _) => false,
-        Expr::UnitWrap { expr, .. } | Expr::Unary { expr, .. }
-        | Expr::FieldAccess { base: expr, .. } | Expr::Old { expr, .. }
-        | Expr::Try { expr, .. } => expr_mentions_dec(expr),
-        Expr::Cast { expr, ty, .. } => ty_mentions_dec(ty) || expr_mentions_dec(expr),
-        Expr::Binary { lhs, rhs, .. } => expr_mentions_dec(lhs) || expr_mentions_dec(rhs),
-        Expr::Call { callee, args, .. } => {
-            callee.starts_with("decimal")
-                || callee.starts_with("sal_rt_dec_")
-                || args.iter().any(|a| expr_mentions_dec(&a.expr))
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_mentions_dec(receiver) || args.iter().any(|a| expr_mentions_dec(&a.expr))
-        }
-        // @sace-calls stmts_mention_dec
-        Expr::If { cond, then_body, else_body, .. } => {
-            expr_mentions_dec(cond) || stmts_mention_dec(then_body) || stmts_mention_dec(else_body)
-        }
-        Expr::Match { scrutinee, arms, .. } => {
-            expr_mentions_dec(scrutinee) || arms.iter().any(|arm| stmts_mention_dec(&arm.body))
-        }
-        Expr::ArrayLit { elements, .. } => elements.iter().any(expr_mentions_dec),
-    }
-}
-
-fn stmts_mention_dec(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|stmt| match stmt {
-        Stmt::Let { ty, value, .. } => {
-            ty.as_ref().is_some_and(ty_mentions_dec) || expr_mentions_dec(value)
-        }
-        Stmt::Assign { target, value, .. } => expr_mentions_dec(target) || expr_mentions_dec(value),
-        Stmt::If { cond, then_body, else_body, .. } => {
-            expr_mentions_dec(cond) || stmts_mention_dec(then_body) || stmts_mention_dec(else_body)
-        }
-        Stmt::While { cond, body, .. } => expr_mentions_dec(cond) || stmts_mention_dec(body),
-        Stmt::ForRange { start, end, body, .. } => {
-            expr_mentions_dec(start) || expr_mentions_dec(end) || stmts_mention_dec(body)
-        }
-        Stmt::Break(_) | Stmt::Continue(_) => false,
-        Stmt::Match { scrutinee, arms, .. } => {
-            expr_mentions_dec(scrutinee) || arms.iter().any(|a| stmts_mention_dec(&a.body))
-        }
-        Stmt::Return { value, .. } => value.as_ref().is_some_and(expr_mentions_dec),
-        Stmt::Expr { expr, .. } => expr_mentions_dec(expr),
-    })
-}
-
-pub fn wasm_module_uses_decimal(module: &Module) -> bool {
-    module.items.iter().any(|item| match item {
-        Item::Unit(u) => ty_mentions_dec(&u.base),
-        Item::Record(r) => r.fields.iter().any(|f| ty_mentions_dec(&f.ty)),
-        Item::Choice(c) => c.variants.iter().any(|v| v.fields.iter().any(|f| ty_mentions_dec(&f.ty))),
-        Item::Fn(f) => {
-            f.sig.params.iter().any(|p| ty_mentions_dec(&p.ty))
-                || ty_mentions_dec(&f.sig.ret)
-                || stmts_mention_dec(&f.body)
-                || f.contracts.iter().any(|c| match c {
-                    sal_core::ast::ContractClause::Requires(e, _)
-                    | sal_core::ast::ContractClause::Ensures(e, _) => expr_mentions_dec(e),
-                })
-        }
-        Item::ExternFn(sig) => {
-            sig.name.starts_with("sal_rt_dec_")
-                || sig.params.iter().any(|p| ty_mentions_dec(&p.ty))
-                || ty_mentions_dec(&sig.ret)
-        }
-        Item::Interface(_) | Item::Test(_) => false,
-    })
-}
-
 pub fn emit_check_arith_error(emitter: &mut WasmEmitter<'_>) {
     emitter.call_rt("sal_rt_has_arith_error");
     emitter.code.i64_const(0);
     emitter.code.op(0x52);
     emitter.code.if_void();
-    emitter.emit_wasm_trap_cleanup();
+    emitter.emit_trap_cleanup();
     emitter.code.end();
 }
 
@@ -182,16 +87,15 @@ pub fn emit_dec_from_i128(emitter: &mut WasmEmitter<'_>, mantissa: i128, scale: 
     }
 }
 
-pub fn emit_dec_str_lit(emitter: &mut WasmEmitter<'_>, raw: &str, neg: bool) {
-    let parsed = if neg { Decimal128::parse_str(&format!("-{raw}")) } else { Decimal128::parse_str(raw) };
-    match parsed {
-        Ok(dec) => emit_dec_from_i128(emitter, dec.mantissa(), dec.scale()),
-        Err(_) => {
-            emitter.code.i64_const(0);
-            emitter.code.i64_const(29);
-            emitter.call_rt("sal_rt_dec_from_scaled");
-            emit_check_arith_error(emitter);
-        }
+/// Materializes the exact base-10 literal `raw` (an out-of-range literal traps at runtime).
+pub fn emit_dec_lit(emitter: &mut WasmEmitter<'_>, raw: &str) {
+    if let Ok(dec) = Decimal128::parse_str(raw) {
+        emit_dec_from_i128(emitter, dec.mantissa(), dec.scale());
+    } else {
+        emitter.code.i64_const(0);
+        emitter.code.i64_const(29);
+        emitter.call_rt("sal_rt_dec_from_scaled");
+        emit_check_arith_error(emitter);
     }
 }
 
@@ -225,7 +129,7 @@ pub fn emit_dec_binop(
         BinOp::Lt => { emitter.call_rt("sal_rt_dec_lt"); Ok(WasmScalar::Bool) }
         BinOp::Gt | BinOp::Ge => {
             emitter.call_rt("sal_rt_dec_cmp");
-            emitter.code.i64_const(if matches!(op, BinOp::Gt) { 1 } else { 0 });
+            emitter.code.i64_const(i64::from(matches!(op, BinOp::Gt)));
             emitter.code.op(if matches!(op, BinOp::Gt) { 0x51 } else { 0x59 });
             emitter.code.op(0xAD);
             Ok(WasmScalar::Bool)
@@ -290,90 +194,83 @@ pub fn emit_dec_cast(emitter: &mut WasmEmitter<'_>, src: WasmScalar, dst: WasmSc
     }
 }
 
-fn emit_keep_type_decimals(
-    emitter: &mut WasmEmitter<'_>,
-    ty: &WasmType,
-    loc: &MemLoc,
-) -> Result<(), WasmError> {
-    if !emitter.env.type_contains_decimal(ty) {
+// @sace-calls emit_keep_decimals
+/// Marks every `Decimal128` handle stored in the value of type `ty` at `loc` as surviving.
+fn emit_keep_decimals(emitter: &mut WasmEmitter<'_>, ty: &MirType, loc: &MemLoc) -> Result<(), WasmError> {
+    let mir = emitter.mir;
+    if !mir.contains_decimal(ty) {
         return Ok(());
     }
     match ty {
-        WasmType::Scalar(WasmScalar::Decimal) => {
-            let off = emitter.push_loc_base(loc, 0)?;
+        MirType::Decimal => {
+            let off = emitter.push_loc_base(loc, 0);
             emitter.code.load_val(ValType::I64, off);
             emitter.call_rt("sal_rt_dec_keep");
             emitter.code.drop_();
-            Ok(())
         }
-        WasmType::Agg(sub) => emit_keep_agg_decimals(emitter, sub, loc),
-        WasmType::Scalar(_) => Ok(()),
-    }
-}
-
-fn emit_keep_agg_decimals(
-    emitter: &mut WasmEmitter<'_>,
-    kind: &AggKind,
-    loc: &MemLoc,
-) -> Result<(), WasmError> {
-    if !emitter.env.agg_contains_decimal(kind) {
-        return Ok(());
-    }
-    match kind {
-        AggKind::Record(rname) => {
-            for (_, slot) in emitter.env.shapes.get(rname).map(|s| s.order.clone()).unwrap_or_default() {
-                emit_keep_type_decimals(emitter, &slot.ty, &loc.add_offset(slot.offset))?;
+        MirType::Record(n) => {
+            for f in mir.records.get(n).into_iter().flat_map(|r| &r.fields) {
+                emit_keep_decimals(emitter, &f.ty, &loc.add_offset(f.offset))?;
             }
         }
-        AggKind::Choice(cname) => {
-            let variants = emitter.env.choices.get(cname).map(|c| c.variants.clone()).unwrap_or_default();
-            let tag_off = emitter.push_loc_base(loc, 0)?;
-            emitter.code.load_val(ValType::I64, tag_off);
-            let tag_local = emitter.fresh_local(ValType::I64);
-            emitter.code.local_set(tag_local);
-            for v in variants {
-                let dec_slots: Vec<_> = v.order.into_iter().filter(|(_, s)| emitter.env.type_contains_decimal(&s.ty)).collect();
-                if dec_slots.is_empty() { continue; }
-                emitter.code.local_get(tag_local);
+        MirType::Choice(n) => {
+            let off = emitter.push_loc_base(loc, 0);
+            emitter.code.load_val(ValType::I64, off);
+            let tag = emitter.fresh_local(ValType::I64);
+            emitter.code.local_set(tag);
+            for v in mir.choices.get(n).into_iter().flat_map(|c| &c.variants) {
+                if !v.fields.iter().any(|f| mir.contains_decimal(&f.ty)) {
+                    continue;
+                }
+                emitter.code.local_get(tag);
                 emitter.code.i64_const(v.tag);
                 emitter.code.op(0x51);
                 emitter.code.if_void();
-                for (_, slot) in dec_slots {
-                    emit_keep_type_decimals(emitter, &slot.ty, &loc.add_offset(slot.offset))?;
+                for f in &v.fields {
+                    emit_keep_decimals(emitter, &f.ty, &loc.add_offset(f.offset))?;
                 }
                 emitter.code.end();
             }
         }
-        AggKind::Array(elem, len) => {
-            let stride = emitter.env.elem_stride(elem)?;
-            for idx in 0..*len {
-                emit_keep_type_decimals(emitter, elem, &loc.add_offset(idx * stride))?;
+        MirType::Array(elem, len) => {
+            let stride = mir.size_of(elem);
+            for idx in (0u32..).take(*len) {
+                emit_keep_decimals(emitter, elem, &loc.add_offset(idx * stride))?;
             }
         }
+        _ => {}
     }
     Ok(())
 }
 
+// @sace-calls emit_keep_decimals
+/// Releases this frame's `Decimal128` handles on exit, keeping `edit` parameter decimals, a
+/// written `sret` result, and (for `KeepReturn`) the returned handle in `keep_ret_local`.
 pub fn emit_dec_frame_release(
     emitter: &mut WasmEmitter<'_>,
     keep_ret_local: Option<u32>,
+    has_value: bool,
 ) -> Result<(), WasmError> {
     let Some(mark) = emitter.dec_mark else { return Ok(()); };
-    if let RetShape::Sret(kind) = emitter.ret_shape.clone()
+    let f = emitter.f;
+    if has_value
+        && emitter.ret == RetShape::Sret
         && let Some(sret_idx) = emitter.sret_local
     {
-        emit_keep_agg_decimals(emitter, &kind, &MemLoc::PtrLocal { idx: sret_idx, offset: 0 })?;
+        emit_keep_decimals(emitter, &f.ret, &MemLoc::PtrLocal { idx: sret_idx, offset: 0 })?;
     }
-    for (param_idx, ty) in emitter.edit_dec_params.clone() {
-        emit_keep_type_decimals(emitter, &ty, &MemLoc::PtrLocal { idx: param_idx, offset: 0 })?;
+    for name in &f.keep_decimals {
+        let (ty, loc) = match emitter.locals.get(name).cloned() {
+            Some(Binding::EditScalar { addr_local, .. }) => (MirType::Decimal, MemLoc::PtrLocal { idx: addr_local, offset: 0 }),
+            Some(Binding::Mem { ty, loc }) => (ty, loc),
+            _ => continue,
+        };
+        emit_keep_decimals(emitter, &ty, &loc)?;
     }
     emitter.code.local_get(mark);
-    if emitter.ret_shape == RetShape::Scalar(WasmScalar::Decimal)
-        && let Some(ret_idx) = keep_ret_local
-    {
-        emitter.code.local_get(ret_idx);
-    } else {
-        emitter.code.i64_const(-1);
+    match keep_ret_local {
+        Some(ret_idx) if f.dec_frame == MirDecFrame::KeepReturn => emitter.code.local_get(ret_idx),
+        _ => emitter.code.i64_const(-1),
     }
     emitter.call_rt("sal_rt_dec_release_from");
     emitter.code.drop_();

@@ -1,120 +1,20 @@
-use super::JsFnState;
-use super::js_expr::emit_js_expr;
-use super::super::contracts::LoweredContracts;
-use super::super::{EmitContext, EmitError, module_uses_decimal, unsupported};
-use sal_core::ast::{BinOp, ContractClause, Expr, Item, Stmt, TypeExpr, UnaryOp};
+//! JavaScript (ES2022) runtime preamble and spelling helpers for the `SAL-MIR` printer. Every
+//! SAL integer is an exact `BigInt` checked against its width (`salChk`), `Decimal` is an
+//! exact normalized `{ m, s }` Decimal128, records / choices / arrays are plain objects and
+//! arrays with value semantics (`salClone` on copy, `salAssignObj` through `edit`; `salEq`
+//! compares `Slice` views tagged by `salTagSlice` element-wise), `String` order is unsigned
+//! UTF-8 (`salStrCmp`), `decimalFromScaled` keeps its scale like the native runtime, and every
+//! `TrapIf` code throws through `salTrap` (`RangeError`, or `Error` for contracts / asserts).
+
+#![forbid(unsafe_code)]
+
+use super::super::EmitError;
+use super::super::common::unsupported;
+use super::super::mir_common::mir_ident_mangle;
 use sal_core::numeric::{Decimal128, IntWidth};
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-pub fn js_ident(name: &str) -> String {
-    match name {
-        "arguments" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue"
-        | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "eval" | "export"
-        | "extends" | "false" | "finally" | "for" | "function" | "if" | "implements"
-        | "import" | "in" | "instanceof" | "interface" | "let" | "new" | "null" | "package"
-        | "private" | "protected" | "public" | "return" | "static" | "super" | "switch"
-        | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with"
-        | "yield" => format!("sal_{name}"),
-        _ => name.to_string(),
-    }
-}
-
-pub fn emit_js_ensures_checks(
-    out: &mut String,
-    ensures: &[Expr],
-    indent: usize,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    let bool_ty = TypeExpr::named("Bool");
-    for ens in ensures {
-        let cond = emit_js_expr(ens, Some(&bool_ty), ctx, locals)?;
-        let _ = writeln!(out, "{pad}if (!({cond})) throw new Error(\"SAL contract violation\");");
-    }
-    Ok(())
-}
-
-pub fn emit_js_entry_contracts(
-    out: &mut String,
-    lc: &LoweredContracts,
-    st: &mut JsFnState<'_>,
-) -> Result<(), EmitError> {
-    let bool_ty = TypeExpr::named("Bool");
-    for req in &lc.requires {
-        let cond = emit_js_expr(req, Some(&bool_ty), st.ctx, &st.locals)?;
-        let _ = writeln!(out, "  if (!({cond})) throw new Error(\"SAL contract violation\");");
-    }
-    for (old_name, old_expr) in &lc.old_bindings {
-        let old_ty = st.ctx.infer_expr_type(old_expr, &st.locals);
-        let mut val = emit_js_expr(old_expr, old_ty.as_ref(), st.ctx, &st.locals)?;
-        if old_ty.as_ref().is_some_and(|t| is_composite_ty(t, st.ctx))
-            && !is_fresh_ctor(old_expr, st.ctx)
-        {
-            val = format!("salClone({val})");
-        }
-        let _ = writeln!(out, "  const {old_name} = {val};");
-        if let Some(ty) = old_ty {
-            st.locals.insert(old_name.clone(), ty);
-        }
-    }
-    Ok(())
-}
-
-pub fn emit_js_return(
-    out: &mut String,
-    value: Option<&Expr>,
-    indent: usize,
-    st: &JsFnState<'_>,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    let is_unit = matches!(st.ctx.resolve_base(st.ret_ty), TypeExpr::Named(n) if n == "Unit");
-    match value {
-        Some(e) => {
-            let mut v = emit_js_expr(e, Some(st.ret_ty), st.ctx, &st.locals)?;
-            if is_composite_ty(st.ret_ty, st.ctx) && !is_fresh_ctor(e, st.ctx) {
-                v = format!("salClone({v})");
-            }
-            if is_unit {
-                if v != "undefined" {
-                    let _ = writeln!(out, "{pad}{v};");
-                }
-                if !st.ensures.is_empty() {
-                    emit_js_ensures_checks(out, st.ensures, indent, st.ctx, &st.locals)?;
-                }
-                let _ = writeln!(out, "{pad}return;");
-            } else if st.ensures.is_empty() {
-                let _ = writeln!(out, "{pad}return {v};");
-            } else {
-                let res_name = st.result_name;
-                let mut ens_locals = st.locals.clone();
-                ens_locals.insert(res_name.to_string(), st.ret_ty.clone());
-                let _ = writeln!(out, "{pad}{{");
-                let _ = writeln!(out, "{pad}  const {res_name} = {v};");
-                emit_js_ensures_checks(out, st.ensures, indent + 2, st.ctx, &ens_locals)?;
-                let _ = writeln!(out, "{pad}  return {res_name};");
-                let _ = writeln!(out, "{pad}}}");
-            }
-        }
-        None => {
-            if !st.ensures.is_empty() {
-                emit_js_ensures_checks(out, st.ensures, indent, st.ctx, &st.locals)?;
-            }
-            let _ = writeln!(out, "{pad}return;");
-        }
-    }
-    Ok(())
-}
-
-pub const TARGET: &str = "js";
-
-#[derive(Clone, Copy)]
-pub enum JsNumKind {
-    Int(IntWidth),
-    Float(bool),
-    Decimal,
-}
+pub(super) const TARGET: &str = "js";
 
 const JS_INT_AND_MVS_PREAMBLE: &str = "\
 function salChk(v, min, max) {
@@ -151,14 +51,56 @@ function salAssignObj(dst, src) {
   for (const k of Object.keys(dst)) delete dst[k];
   Object.assign(dst, salClone(src));
 }
+const SAL_SLICE = Symbol(\"salSlice\");
+function salTagSlice(s) { s[SAL_SLICE] = true; return s; }
+function salStrCmp(a, b) {
+  if (a === b) return 0;
+  const x = new TextEncoder().encode(a), y = new TextEncoder().encode(b);
+  const n = Math.min(x.length, y.length);
+  for (let i = 0; i < n; i++) if (x[i] !== y[i]) return x[i] - y[i];
+  return x.length - y.length;
+}
 function salEq(a, b) {
   if (a === null || b === null || typeof a !== \"object\" || typeof b !== \"object\") return a === b;
+  if (a[SAL_SLICE] || b[SAL_SLICE]) {
+    if (!a[SAL_SLICE] || !b[SAL_SLICE] || a.n !== b.n) return false;
+    for (let i = 0; i < a.n; i++) if (!salEq(a.b[a.o + i], b.b[b.o + i])) return false;
+    return true;
+  }
   const ka = Object.keys(a), kb = Object.keys(b);
   if (ka.length !== kb.length) return false;
   for (const k of ka) {
     if (!Object.prototype.hasOwnProperty.call(b, k) || !salEq(a[k], b[k])) return false;
   }
   return true;
+}
+function salWrap(v, bits, signed) { return signed ? BigInt.asIntN(bits, v) : BigInt.asUintN(bits, v); }
+function salCount(n, bits) {
+  if (n < 0n || n >= BigInt(bits)) throw new RangeError(\"SAL shift count out of range\");
+  return n;
+}
+function salShl(a, n, bits, signed) { return salWrap(a << salCount(n, bits), bits, signed); }
+function salShr(a, n, bits) { return a >> salCount(n, bits); }
+function salRot(a, n, bits, signed, left) {
+  const c = salCount(n, bits), b = BigInt(bits), u = BigInt.asUintN(bits, a);
+  const r = left ? (u << c) | (u >> ((b - c) % b)) : (u >> c) | (u << ((b - c) % b));
+  return salWrap(r, bits, signed);
+}
+function salIndex(i, n) {
+  if (i < 0n || i >= BigInt(n)) throw new RangeError(\"SAL array index out of bounds\");
+  return Number(i);
+}
+function salSet(a, i, v, n) { a[salIndex(i, n)] = v; }
+const SAL_TRAPS = [\"\", \"SAL integer overflow\", \"SAL division by zero\", \"SAL cast out of range\",
+  \"SAL contract violation\", \"SAL array index out of bounds\", \"SAL assertion failed\"];
+function salTrap(code) {
+  const msg = SAL_TRAPS[code] || \"SAL trap\";
+  throw code === 4 || code === 6 ? new Error(msg) : new RangeError(msg);
+}
+function salExtern(name) {
+  const f = Object.hasOwn(globalThis, name) ? globalThis[name] : undefined;
+  if (typeof f !== \"function\") throw new Error(\"SAL extern `\" + name + \"` is not provided by the host\");
+  return f;
 }
 ";
 
@@ -187,6 +129,12 @@ function salDecCmp(a, b) {
   return am < bm ? -1 : am > bm ? 1 : 0;
 }
 function salDecFromInt(v) { return salDecMk(v, 0); }
+function salDecFromScaled(m, s) {
+  if (s < 0n || s > BigInt(SAL_DEC_MAX_SCALE)) throw new RangeError(\"SAL decimal scale out of range\");
+  if ((m < 0n ? -m : m) > SAL_DEC_MAX_COEFF) throw new RangeError(\"SAL decimal overflow\");
+  return { m, s: Number(s) };
+}
+function salDecMantissa(d) { return salChk(d.m, -9223372036854775808n, 9223372036854775807n); }
 function salDecParse(str) {
   const m = /^([+-]?)(\\d+)(?:\\.(\\d+))?(?:[eE]([+-]?\\d+))?$/.exec(str.trim());
   if (!m) throw new RangeError(\"SAL invalid decimal: \" + str);
@@ -222,10 +170,10 @@ function salDecToFloat(d) {
 }
 ";
 
-pub fn emit_js_preamble(out: &mut String, has_runtime: bool, use_decimal: bool) {
+/// The checked-integer / MVS / trap runtime (`has_runtime`) and the Decimal128 runtime.
+pub(super) fn emit_js_preamble(out: &mut String, has_runtime: bool, use_decimal: bool) {
     if has_runtime {
         out.push_str(JS_INT_AND_MVS_PREAMBLE);
-        out.push_str(super::js_p111::JS_P111_PREAMBLE);
         out.push('\n');
     }
     if use_decimal {
@@ -234,158 +182,88 @@ pub fn emit_js_preamble(out: &mut String, has_runtime: bool, use_decimal: bool) 
     }
 }
 
-pub fn validate_js_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<(), EmitError> {
-    match ctx.resolve_base(ty) {
-        TypeExpr::Named(n) => match n.as_str() {
-            "Int" | "Int64" | "Int32" | "Int16" | "Int8" | "UInt64" | "UInt32" | "UInt16"
-            | "UInt8" | "Float" | "Float64" | "Float32" | "Decimal" | "Bool" | "Unit"
-            | "String" => Ok(()),
-            "Bytes" => Err(unsupported(TARGET, "Bytes")),
-            other if ctx.records.contains_key(other) || ctx.choices.contains_key(other) => Ok(()),
-            other => Err(unsupported(TARGET, format!("type `{other}`"))),
-        },
-        TypeExpr::Generic { name, args } => match (name.as_str(), args.as_slice()) {
-            ("Slice", [elem]) => validate_js_type(elem, ctx),
-            _ => Err(unsupported(TARGET, format!("generic type `{name}`"))),
-        },
-        TypeExpr::Array { elem, .. } => validate_js_type(elem, ctx),
-    }
+/// Strict-mode reserved words plus the globals the emitted code relies on: a SAL name that
+/// would shadow one of them is prefixed with `sal_`.
+const RESERVED: &[&str] = &[
+    "arguments", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+    "else", "enum", "eval", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in",
+    "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return", "static",
+    "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield", "undefined",
+    "NaN", "Infinity", "globalThis", "Object", "Array", "Number", "BigInt", "Math", "String", "Error", "RangeError",
+    "TextEncoder", "Symbol", "SAL_TRAPS", "SAL_SLICE", "SAL_DEC_MAX_COEFF", "SAL_DEC_MAX_SCALE",
+];
+
+/// `name` escaped against [`RESERVED`].
+pub(super) fn js_ident(name: &str) -> String {
+    if RESERVED.contains(&name) { format!("sal_{name}") } else { name.to_string() }
 }
 
-pub fn classify_js_num(ty: &TypeExpr, ctx: &EmitContext) -> Option<JsNumKind> {
-    let TypeExpr::Named(name) = ctx.resolve_base(ty) else {
-        return None;
-    };
-    if let Some(w) = IntWidth::from_type_name(name) {
-        return Some(JsNumKind::Int(w));
-    }
-    match name.as_str() {
-        "Float32" => Some(JsNumKind::Float(true)),
-        "Float" | "Float64" => Some(JsNumKind::Float(false)),
-        "Decimal" => Some(JsNumKind::Decimal),
-        _ => None,
-    }
+/// A `SAL-MIR` local: compiler names (`x.1`, `$t.2`) spell `.` as `$`, which no SAL identifier
+/// contains, so they never collide with source names.
+// @sace-calls js_ident
+pub(super) fn js_local(name: &str) -> String {
+    js_ident(&name.replace('.', "$"))
 }
 
-pub fn is_composite_ty(ty: &TypeExpr, ctx: &EmitContext) -> bool {
-    matches!(
-        ctx.resolve_base(ty),
-        TypeExpr::Named(n) if ctx.records.contains_key(n) || ctx.choices.contains_key(n)
-    ) || matches!(ctx.resolve_base(ty), TypeExpr::Array { .. })
+/// A function / choice name (`a::b` mangled exactly like the native linkers).
+// @sace-calls mir_ident_mangle
+// @sace-calls js_ident
+pub(super) fn js_global(name: &str) -> String {
+    js_ident(&mir_ident_mangle(name))
 }
 
-pub fn is_fresh_ctor(expr: &Expr, ctx: &EmitContext) -> bool {
-    matches!(expr, Expr::ArrayLit { .. }) || matches!(
-        expr,
-        Expr::Call { callee, .. }
-            if ctx.records.contains_key(callee) || ctx.variants.contains_key(callee)
-    )
+/// The `tag` string of a choice variant (`a::V` mangled like [`js_global`], so namespaced
+/// variants spell the same tag in constructors, matches, and the host namespace).
+// @sace-calls str_lit
+// @sace-calls mir_ident_mangle
+pub(super) fn js_tag(variant: &str) -> String {
+    str_lit(&mir_ident_mangle(variant))
 }
 
-pub fn int_bounds_args(w: IntWidth) -> String {
+/// The `min, max` `BigInt` bounds of `w`.
+pub(super) fn int_bounds_args(w: IntWidth) -> String {
     format!("{}n, {}n", w.min_val(), w.max_val())
 }
 
-pub fn emit_decimal_lit(raw: &str, neg: bool) -> Result<String, EmitError> {
-    let text = if neg { format!("-{raw}") } else { raw.to_string() };
-    let dec = Decimal128::parse_str(&text)
-        .map_err(|e| unsupported(TARGET, format!("Decimal literal `{text}`: {e}")))?
-        .normalize();
-    Ok(format!("{{ m: {}n, s: {} }}", dec.mantissa(), dec.scale()))
+pub(super) fn int_lit(n: i128) -> String {
+    if n < 0 { format!("({n}n)") } else { format!("{n}n") }
 }
 
-pub fn emit_decimal_int(n: i128) -> Result<String, EmitError> {
-    let dec = Decimal128::from_scaled(n, 0)
-        .map_err(|e| unsupported(TARGET, format!("Decimal literal `{n}`: {e}")))?
-        .normalize();
-    Ok(format!("{{ m: {}n, s: {} }}", dec.mantissa(), dec.scale()))
+/// A JS number literal (`Math.fround` keeps `Float32` values single precision).
+pub(super) fn float_lit(v: f64, single: bool) -> String {
+    let text = if v.is_nan() {
+        "NaN".to_string()
+    } else if v.is_infinite() {
+        if v > 0.0 { "Infinity".to_string() } else { "(-Infinity)".to_string() }
+    } else if v.is_sign_negative() {
+        format!("({v:?})")
+    } else {
+        format!("{v:?}")
+    };
+    if single { format!("Math.fround({text})") } else { text }
 }
 
-pub fn resolve_expr_type(
-    expr: &Expr,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Option<TypeExpr> {
-    if expr.is_untyped_numeric()
-        && let Some(exp) = expected
-        && classify_js_num(exp, ctx).is_some()
-    {
-        return Some(exp.clone());
-    }
-    match expr {
-        Expr::Binary {
-            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem,
-            lhs,
-            rhs,
-            ..
-        } => {
-            if !lhs.is_untyped_numeric() {
-                resolve_expr_type(lhs, expected, ctx, locals)
-            } else if !rhs.is_untyped_numeric() {
-                resolve_expr_type(rhs, expected, ctx, locals)
-            } else {
-                expected
-                    .filter(|t| classify_js_num(t, ctx).is_some())
-                    .cloned()
-                    .or_else(|| ctx.infer_expr_type(expr, locals))
+/// A double-quoted JS string literal; everything outside printable ASCII is `\u{..}`-escaped.
+pub(super) fn str_lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            ' '..='~' => out.push(ch),
+            other => {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(other));
             }
         }
-        Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => {
-            resolve_expr_type(inner, expected, ctx, locals)
-        }
-        _ => ctx.infer_expr_type(expr, locals),
     }
+    out.push('"');
+    out
 }
 
-fn expr_uses_decimal(expr: &Expr, ctx: &EmitContext) -> bool {
-    match expr {
-        Expr::Cast { expr: inner, ty, .. } => ctx.is_decimal(ty) || expr_uses_decimal(inner, ctx),
-        Expr::UnitWrap { expr: inner, unit, .. } => {
-            ctx.units.get(unit).is_some_and(|b| ctx.is_decimal(b)) || expr_uses_decimal(inner, ctx)
-        }
-        Expr::Unary { expr: inner, .. }
-        | Expr::FieldAccess { base: inner, .. }
-        | Expr::Old { expr: inner, .. } => expr_uses_decimal(inner, ctx),
-        Expr::Binary { lhs, rhs, .. } => expr_uses_decimal(lhs, ctx) || expr_uses_decimal(rhs, ctx),
-        Expr::Call { args, .. } => args.iter().any(|a| expr_uses_decimal(&a.expr, ctx)),
-        _ => false,
-    }
-}
-
-fn stmts_use_decimal(stmts: &[Stmt], ctx: &EmitContext) -> bool {
-    stmts.iter().any(|s| match s {
-        Stmt::Let { ty, value, .. } => {
-            ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) || expr_uses_decimal(value, ctx)
-        }
-        Stmt::Assign { target, value, .. } => expr_uses_decimal(target, ctx) || expr_uses_decimal(value, ctx),
-        Stmt::If { cond, then_body, else_body, .. } => {
-            expr_uses_decimal(cond, ctx) || stmts_use_decimal(then_body, ctx) || stmts_use_decimal(else_body, ctx)
-        }
-        Stmt::While { cond, body, .. } => expr_uses_decimal(cond, ctx) || stmts_use_decimal(body, ctx),
-        Stmt::ForRange { start, end, body, .. } => {
-            expr_uses_decimal(start, ctx) || expr_uses_decimal(end, ctx) || stmts_use_decimal(body, ctx)
-        }
-        Stmt::Break(_) | Stmt::Continue(_) => false,
-        Stmt::Match { scrutinee, arms, .. } => {
-            expr_uses_decimal(scrutinee, ctx) || arms.iter().any(|a| stmts_use_decimal(&a.body, ctx))
-        }
-        Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_uses_decimal(e, ctx)),
-        Stmt::Expr { expr, .. } => expr_uses_decimal(expr, ctx),
-    })
-}
-
-pub fn module_uses_decimal_anywhere(items: &[&Item], ctx: &EmitContext) -> bool {
-    module_uses_decimal(items, ctx)
-        || items.iter().copied().any(|item| match item {
-            Item::Fn(f) => {
-                stmts_use_decimal(&f.body, ctx)
-                    || f.contracts.iter().any(|c| match c {
-                        ContractClause::Requires(e, _) | ContractClause::Ensures(e, _) => {
-                            expr_uses_decimal(e, ctx)
-                        }
-                    })
-            }
-            _ => false,
-        })
+/// An exact, normalized Decimal128 literal `({ m, s })`.
+// @sace-calls unsupported
+pub(super) fn dec_lit(text: &str) -> Result<String, EmitError> {
+    let dec = Decimal128::parse_str(text).map_err(|e| unsupported(TARGET, format!("Decimal literal `{text}`: {e}")))?.normalize();
+    Ok(format!("({{ m: {}n, s: {} }})", dec.mantissa(), dec.scale()))
 }

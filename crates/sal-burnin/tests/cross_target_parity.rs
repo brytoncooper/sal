@@ -150,8 +150,8 @@ fn generated_collections_and_decimal_match_available_backends() {
     if node_available() {
         let wasm = cases.iter().filter(|case| case.wasm_supported).count() as u64;
         assert_eq!(count(&telemetry.wasm_runs), wasm);
-        // The JS emitter rejects `decimalFromScaled`.
-        assert_eq!(count(&telemetry.js_runs), 0);
+        // JS lowers every `sal_rt_dec_*` builtin, so each Decimal program runs.
+        assert_eq!(count(&telemetry.js_runs), decimals);
     }
     if rustc_available() {
         assert_eq!(count(&telemetry.rust_binaries), decimals);
@@ -171,6 +171,7 @@ fn generated_checked_faults_trap_on_available_backends() {
 
     // @sace-calls run_fault_parity_batch
     let summary = run_fault_parity_batch(0x5a1_fa11, 30).expect("fault parity");
+    eprintln!("{summary:?}");
     assert_eq!(summary.cases, 30);
     // Two rounds of fifteen shapes: one array shape (interpreter, Rust, Swift, Kotlin
     // only) and seven `Int32` shapes (the only ones WGSL admits).
@@ -196,5 +197,4 @@ fn generated_checked_faults_trap_on_available_backends() {
         assert_eq!(summary.backend_traps.get("st"), None);
         assert_eq!(summary.st_unobservable, 28);
     }
-    eprintln!("{summary:?}");
 }

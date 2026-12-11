@@ -1,21 +1,47 @@
 //! Checked integer arithmetic and negation for WebAssembly 1.0
 //! (`unreachable` trap on overflow, div-by-zero, or `MIN / -1` / `MIN % -1`).
 
-use super::encode::CodeBuf;
+use super::encode::{CodeBuf, SP_GLOBAL_IDX};
 use super::lower::WasmEmitter;
 use super::numeric::{WasmScalar, emit_int_cmp};
 use sal_core::ast::BinOp;
 use sal_core::numeric::IntWidth;
 
-pub fn trap_if_top(code: &mut CodeBuf) {
-    code.if_void();
+/// What a trap must undo before `unreachable`: release the frame's `Decimal128` handles (when
+/// it marks them) and restore the caller's shadow-stack pointer, so a trapping call never
+/// leaks host decimals or linear-memory stack (see [`WasmEmitter::trap_exit`]).
+#[derive(Debug, Clone, Copy)]
+pub struct TrapExit {
+    pub(super) dec_mark: Option<u32>,
+    pub(super) saved_sp: u32,
+}
+
+/// Emits the cleanup of `exit`, then `unreachable`.
+pub fn emit_trap_exit(code: &mut CodeBuf, exit: TrapExit) {
+    if let Some(mark) = exit.dec_mark {
+        code.local_get(mark);
+        code.i64_const(-1);
+        code.call_import("sal_rt_dec_release_from");
+        code.drop_();
+    }
+    code.local_get(exit.saved_sp);
+    code.global_set(SP_GLOBAL_IDX);
     code.unreachable();
+}
+
+// @sace-calls emit_trap_exit
+/// Traps (through the cleanup of `exit`) when the `i32` on top of the stack is non-zero.
+pub fn trap_if_top(code: &mut CodeBuf, exit: TrapExit) {
+    code.if_void();
+    emit_trap_exit(code, exit);
     code.end();
 }
 
+// @sace-calls trap_exit
 pub fn emit_sub64_checked_arith(emitter: &mut WasmEmitter<'_>, op: BinOp, w: IntWidth) {
     let signed = w.is_signed();
     let (a, b, r) = emitter.scratch_i64_triple();
+    let t = emitter.trap_exit();
     let c = &mut emitter.code;
     c.op(if signed { 0xAC } else { 0xAD });
     c.local_set(b);
@@ -33,14 +59,14 @@ pub fn emit_sub64_checked_arith(emitter: &mut WasmEmitter<'_>, op: BinOp, w: Int
         c.i64_const(w.max_val() as i64);
         c.op(0x55);
         c.op(0x72);
-        trap_if_top(c);
+        trap_if_top(c, t);
         c.local_get(r);
         c.op(0xA7);
     } else if matches!(op, BinOp::Sub) {
         c.local_get(a);
         c.local_get(b);
         c.op(0x54);
-        trap_if_top(c);
+        trap_if_top(c, t);
         c.local_get(a);
         c.local_get(b);
         c.op(0x7D);
@@ -53,13 +79,13 @@ pub fn emit_sub64_checked_arith(emitter: &mut WasmEmitter<'_>, op: BinOp, w: Int
         c.local_get(r);
         c.i64_const(w.max_val() as i64);
         c.op(0x56);
-        trap_if_top(c);
+        trap_if_top(c, t);
         c.local_get(r);
         c.op(0xA7);
     }
 }
 
-pub fn emit_i64_mul_checked(c: &mut CodeBuf, a: u32, b: u32, r: u32, div_op: u8) {
+pub fn emit_i64_mul_checked(c: &mut CodeBuf, t: TrapExit, a: u32, b: u32, r: u32, div_op: u8) {
     c.local_get(a);
     c.local_get(b);
     c.op(0x7E);
@@ -73,13 +99,15 @@ pub fn emit_i64_mul_checked(c: &mut CodeBuf, a: u32, b: u32, r: u32, div_op: u8)
     c.op(div_op);
     c.local_get(b);
     c.op(0x52);
-    trap_if_top(c);
+    trap_if_top(c, t);
     c.end();
     c.local_get(r);
 }
 
+// @sace-calls trap_exit
 pub fn emit_i64_signed_arith(emitter: &mut WasmEmitter<'_>, op: BinOp) {
     let (a, b, r) = emitter.scratch_i64_triple();
+    let t = emitter.trap_exit();
     let c = &mut emitter.code;
     c.local_set(b);
     c.local_set(a);
@@ -98,7 +126,7 @@ pub fn emit_i64_signed_arith(emitter: &mut WasmEmitter<'_>, op: BinOp) {
             c.op(0x83);
             c.i64_const(0);
             c.op(0x53);
-            trap_if_top(c);
+            trap_if_top(c, t);
             c.local_get(r);
         }
         BinOp::Sub => {
@@ -115,15 +143,17 @@ pub fn emit_i64_signed_arith(emitter: &mut WasmEmitter<'_>, op: BinOp) {
             c.op(0x83);
             c.i64_const(0);
             c.op(0x53);
-            trap_if_top(c);
+            trap_if_top(c, t);
             c.local_get(r);
         }
-        _ => emit_i64_mul_checked(c, a, b, r, 0x7F),
+        _ => emit_i64_mul_checked(c, t, a, b, r, 0x7F),
     }
 }
 
+// @sace-calls trap_exit
 pub fn emit_i64_unsigned_arith(emitter: &mut WasmEmitter<'_>, op: BinOp) {
     let (a, b, r) = emitter.scratch_i64_triple();
+    let t = emitter.trap_exit();
     let c = &mut emitter.code;
     c.local_set(b);
     c.local_set(a);
@@ -136,32 +166,34 @@ pub fn emit_i64_unsigned_arith(emitter: &mut WasmEmitter<'_>, op: BinOp) {
             c.local_get(r);
             c.local_get(a);
             c.op(0x54);
-            trap_if_top(c);
+            trap_if_top(c, t);
             c.local_get(r);
         }
         BinOp::Sub => {
             c.local_get(a);
             c.local_get(b);
             c.op(0x54);
-            trap_if_top(c);
+            trap_if_top(c, t);
             c.local_get(a);
             c.local_get(b);
             c.op(0x7D);
         }
-        _ => emit_i64_mul_checked(c, a, b, r, 0x80),
+        _ => emit_i64_mul_checked(c, t, a, b, r, 0x80),
     }
 }
 
+// @sace-calls trap_exit
 pub fn emit_checked_div_rem_wasm(emitter: &mut WasmEmitter<'_>, op: BinOp, w: IntWidth) {
     let signed = w.is_signed();
     if w.bit_width() <= 32 {
         let (a, b) = emitter.scratch_i32_pair();
-        let c = &mut emitter.code;
+        let t = emitter.trap_exit();
+    let c = &mut emitter.code;
         c.local_set(b);
         c.local_set(a);
         c.local_get(b);
         c.op(0x45);
-        trap_if_top(c);
+        trap_if_top(c, t);
         if signed {
             c.local_get(a);
             c.i32_const(w.min_val() as i32);
@@ -170,7 +202,7 @@ pub fn emit_checked_div_rem_wasm(emitter: &mut WasmEmitter<'_>, op: BinOp, w: In
             c.i32_const(-1);
             c.op(0x46);
             c.op(0x71);
-            trap_if_top(c);
+            trap_if_top(c, t);
         }
         c.local_get(a);
         c.local_get(b);
@@ -182,12 +214,13 @@ pub fn emit_checked_div_rem_wasm(emitter: &mut WasmEmitter<'_>, op: BinOp, w: In
         });
     } else {
         let (a, b, _) = emitter.scratch_i64_triple();
-        let c = &mut emitter.code;
+        let t = emitter.trap_exit();
+    let c = &mut emitter.code;
         c.local_set(b);
         c.local_set(a);
         c.local_get(b);
         c.op(0x50);
-        trap_if_top(c);
+        trap_if_top(c, t);
         if signed {
             c.local_get(a);
             c.i64_const(i64::MIN);
@@ -196,7 +229,7 @@ pub fn emit_checked_div_rem_wasm(emitter: &mut WasmEmitter<'_>, op: BinOp, w: In
             c.i64_const(-1);
             c.op(0x51);
             c.op(0x71);
-            trap_if_top(c);
+            trap_if_top(c, t);
         }
         c.local_get(a);
         c.local_get(b);
@@ -238,6 +271,7 @@ pub fn emit_checked_wasm_int_binop(
     }
 }
 
+// @sace-calls trap_exit
 pub fn emit_checked_wasm_int_neg(
     emitter: &mut WasmEmitter<'_>,
     w: IntWidth,
@@ -247,23 +281,25 @@ pub fn emit_checked_wasm_int_neg(
     }
     if w.bit_width() <= 32 {
         let (a, _) = emitter.scratch_i32_pair();
-        let c = &mut emitter.code;
+        let t = emitter.trap_exit();
+    let c = &mut emitter.code;
         c.local_set(a);
         c.local_get(a);
         c.i32_const(w.min_val() as i32);
         c.op(0x46);
-        trap_if_top(c);
+        trap_if_top(c, t);
         c.i32_const(0);
         c.local_get(a);
         c.op(0x6B);
     } else {
         let (a, _, _) = emitter.scratch_i64_triple();
-        let c = &mut emitter.code;
+        let t = emitter.trap_exit();
+    let c = &mut emitter.code;
         c.local_set(a);
         c.local_get(a);
         c.i64_const(i64::MIN);
         c.op(0x51);
-        trap_if_top(c);
+        trap_if_top(c, t);
         c.i64_const(0);
         c.local_get(a);
         c.op(0x7D);

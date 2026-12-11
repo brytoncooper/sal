@@ -1,103 +1,156 @@
-//! SAL statement, control-flow, `match` (scalar and nested `Choice`), and
-//! function-exit/prologue lowering to WebAssembly 1.0.
+//! `SAL-MIR` statements in WebAssembly 1.0 structured control flow: `let` / assignment,
+//! `If`, `While`, half-open `ForRange` with `Break` / `Continue` (branch depths derived from
+//! [`CodeBuf::depth`](super::encode::CodeBuf::depth)), scalar and `Choice` `Match`, `TrapIf`
+//! (`unreachable` after releasing frame decimals and restoring the shadow stack), and returns.
 
+use super::checked::emit_trap_exit;
 use super::decimal::emit_dec_frame_release;
-use super::encode::{CodeBuf, RawFuncBody, SP_GLOBAL_IDX, STACK_INIT_BYTES, ValType};
-use super::control::WasmSink;
+use super::encode::ValType;
+use super::layout::{RetShape, is_mem, type_name, wasm_supports};
 use super::lower::{Binding, MemLoc, WasmEmitter};
-use super::numeric::{WasmScalar, emit_zero_val, wasm_val_type};
-use super::{AggKind, RetShape, WasmError, WasmType};
-use sal_core::ast::{Expr, MatchArm, Pattern, Stmt};
-use std::collections::BTreeSet;
+use super::numeric::{WasmScalar, emit_zero_val, scalar_of, wasm_val_type};
+use super::WasmError;
+use crate::mir::{MirArm, MirExpr, MirExprKind, MirPattern, MirPlace, MirStmt, MirType};
 
-impl<'a> WasmEmitter<'a> {
-    pub fn emit_exit(&mut self, value: Option<&Expr>) -> Result<(), WasmError> {
-        match self.ret_shape.clone() {
-            RetShape::Void => {
-                if let Some(expr) = value
-                    && !matches!(expr, Expr::Var(name, _) if name == "Unit")
-                {
-                    self.emit_expr_stmt(expr)?;
-                }
-                self.emit_wasm_ensures(None)?;
-                emit_dec_frame_release(self, None)?;
-                self.restore_stack();
-                self.code.ret();
-            }
-            RetShape::Scalar(expected) => {
-                match value {
-                    Some(expr) => {
-                        let got = self.emit_expr_hint(expr, Some(expected))?;
-                        if wasm_val_type(got) != wasm_val_type(expected) {
-                            return self.fail("return expression type does not match signature");
-                        }
-                    }
-                    None => emit_zero_val(&mut self.code, wasm_val_type(expected)),
-                }
-                if self.has_wasm_ensures() || self.dec_mark.is_some() {
-                    let ret_tmp = self.fresh_local(wasm_val_type(expected));
-                    self.code.local_set(ret_tmp);
-                    self.emit_wasm_ensures(Some(Binding::Scalar { idx: ret_tmp, scalar: expected }))?;
-                    emit_dec_frame_release(self, Some(ret_tmp))?;
-                    self.restore_stack();
-                    self.code.local_get(ret_tmp);
-                } else {
-                    self.restore_stack();
-                }
-                self.code.ret();
-            }
-            RetShape::Sret(kind) => {
-                let Some(sret_idx) = self.sret_local else {
-                    return self.fail("missing sret pointer for aggregate return");
-                };
-                let Some(expr) = value else {
-                    return self.fail("aggregate-returning function must return a value");
-                };
-                let dst = MemLoc::PtrLocal { idx: sret_idx, offset: 0 };
-                self.emit_agg_into_safe(expr, &kind, &dst)?;
-                self.emit_wasm_ensures(Some(Binding::Aggregate { kind, loc: dst }))?;
-                emit_dec_frame_release(self, None)?;
-                self.restore_stack();
-                self.code.ret();
-            }
+/// Where an assignable `SAL-MIR` place lives.
+pub(super) enum PlaceRef {
+    Local { idx: u32, scalar: WasmScalar },
+    Mem { ty: MirType, loc: MemLoc },
+}
+
+impl WasmEmitter<'_> {
+    // @sace-calls emit_stmt
+    pub fn emit_block(&mut self, stmts: &[MirStmt]) -> Result<(), WasmError> {
+        for stmt in stmts {
+            self.emit_stmt(stmt)?;
         }
         Ok(())
     }
 
-    pub fn emit_if(
-        &mut self,
-        cond: &Expr,
-        then_body: &[Stmt],
-        else_body: &[Stmt],
-        sink: &mut WasmSink,
-    ) -> Result<(), WasmError> {
-        let _ = self.emit_expr(cond)?;
-        self.code.i64_const(0);
-        self.code.op(0x52);
+    // @sace-calls emit_let
+    // @sace-calls emit_assign
+    // @sace-calls emit_if
+    // @sace-calls emit_while
+    // @sace-calls emit_for_range
+    // @sace-calls emit_loop_exit
+    // @sace-calls emit_array_set
+    // @sace-calls emit_match
+    // @sace-calls emit_trap_if
+    // @sace-calls emit_return
+    // @sace-calls emit_expr_stmt
+    // @sace-calls heap_fail
+    fn emit_stmt(&mut self, stmt: &MirStmt) -> Result<(), WasmError> {
+        match stmt {
+            MirStmt::Let { name, ty, value } => self.emit_let(name, ty, value),
+            MirStmt::Assign { place, value } => self.emit_assign(place, value),
+            MirStmt::If { cond, then_body, else_body } => self.emit_if(cond, then_body, else_body),
+            MirStmt::While { cond, body } => self.emit_while(cond, body),
+            MirStmt::ForRange { var, ty, start, end, body } => self.emit_for_range(var, ty, start, end, body),
+            MirStmt::Break => self.emit_loop_exit(true),
+            MirStmt::Continue => self.emit_loop_exit(false),
+            MirStmt::ArraySet { place, index, value } => self.emit_array_set(place, index, value),
+            MirStmt::Match { scrutinee, arms } => self.emit_match(scrutinee, arms),
+            MirStmt::TrapIf { cond, .. } => self.emit_trap_if(cond),
+            MirStmt::Return(value) => self.emit_return(value.as_ref()),
+            MirStmt::Expr(e) => self.emit_expr_stmt(e),
+            MirStmt::Drop(place) if self.mir.needs_drop(&place.ty) => self.heap_fail("Own"),
+            MirStmt::Drop(_) => Ok(()),
+        }
+    }
+
+    // @sace-calls reject_heap_value
+    // @sace-calls store_value
+    // @sace-calls emit_scalar
+    fn emit_let(&mut self, name: &str, ty: &MirType, value: &MirExpr) -> Result<(), WasmError> {
+        if !wasm_supports(self.mir, ty) {
+            self.reject_heap_value(value)?;
+            return self.fail(format!("unsupported local binding type `{}` for `{name}` in WebAssembly 1.0", type_name(ty)));
+        }
+        if is_mem(ty) {
+            let loc = self.temp_slot(ty)?;
+            self.store_value(ty, value, &loc)?;
+            self.locals.insert(name.to_string(), Binding::Mem { ty: ty.clone(), loc });
+            return Ok(());
+        }
+        let scalar = self.emit_scalar(value)?;
+        let idx = self.fresh_local(wasm_val_type(scalar));
+        self.code.local_set(idx);
+        self.locals.insert(name.to_string(), Binding::Scalar { idx, scalar });
+        Ok(())
+    }
+
+    /// Storage of `place` (`x`, `x.a.b`).
+    pub fn place_ref(&self, place: &MirPlace) -> Result<PlaceRef, WasmError> {
+        let (mut ty, mut loc) = match self.locals.get(&place.local) {
+            Some(Binding::Scalar { idx, scalar }) if place.fields.is_empty() => {
+                return Ok(PlaceRef::Local { idx: *idx, scalar: *scalar });
+            }
+            Some(Binding::EditScalar { addr_local, .. }) if place.fields.is_empty() => {
+                return Ok(PlaceRef::Mem { ty: place.ty.clone(), loc: MemLoc::PtrLocal { idx: *addr_local, offset: 0 } });
+            }
+            Some(Binding::Mem { ty, loc }) => (ty.clone(), loc.clone()),
+            _ => return self.fail(format!("`{}` is not an assignable place", place.local)),
+        };
+        for field in &place.fields {
+            let Some(f) = self.mir.record_field(&ty, field) else {
+                return self.fail(format!("place has no field `.{field}`"));
+            };
+            loc = loc.add_offset(f.offset);
+            ty = f.ty.clone();
+        }
+        Ok(PlaceRef::Mem { ty, loc })
+    }
+
+    // @sace-calls place_ref
+    // @sace-calls agg_into
+    fn emit_assign(&mut self, place: &MirPlace, value: &MirExpr) -> Result<(), WasmError> {
+        match self.place_ref(place)? {
+            PlaceRef::Local { idx, .. } => {
+                self.emit_scalar(value)?;
+                self.code.local_set(idx);
+            }
+            PlaceRef::Mem { ty, loc } if is_mem(&ty) => {
+                let tmp = self.temp_slot(&ty)?;
+                self.agg_into(value, &tmp)?;
+                self.copy_bytes(&tmp, &loc, self.mir.size_of(&ty));
+            }
+            PlaceRef::Mem { ty, loc } => self.store_value(&ty, value, &loc)?,
+        }
+        Ok(())
+    }
+
+    /// Pushes the `i32` truth value of a scalar condition.
+    pub fn emit_cond(&mut self, cond: &MirExpr) -> Result<(), WasmError> {
+        if wasm_val_type(self.emit_scalar(cond)?) == ValType::I64 {
+            self.code.i64_const(0);
+            self.code.op(0x52);
+        }
+        Ok(())
+    }
+
+    fn emit_if(&mut self, cond: &MirExpr, then_body: &[MirStmt], else_body: &[MirStmt]) -> Result<(), WasmError> {
+        self.emit_cond(cond)?;
         self.code.if_void();
-        // @sace-calls emit_arm
-        self.emit_arm(then_body, sink)?;
-        if !else_body.is_empty() || sink.yields_value() {
+        self.emit_block(then_body)?;
+        if !else_body.is_empty() {
             self.code.else_();
-            self.emit_arm(else_body, sink)?;
+            self.emit_block(else_body)?;
         }
         self.code.end();
         Ok(())
     }
 
-    pub fn emit_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<(), WasmError> {
+    fn emit_while(&mut self, cond: &MirExpr, body: &[MirStmt]) -> Result<(), WasmError> {
         self.code.block_void();
         let exit = self.code.depth();
         self.code.loop_void();
         let head = self.code.depth();
-        let _ = self.emit_expr(cond)?;
-        self.code.op(0x50);
+        self.emit_cond(cond)?;
+        self.code.op(0x45);
         self.code.br_if(1);
-        let saved = self.bindings.clone();
         self.loop_stack.push((exit, head));
         let res = self.emit_block(body);
         self.loop_stack.pop();
-        self.bindings = saved;
         res?;
         self.code.br(0);
         self.code.end();
@@ -105,288 +158,227 @@ impl<'a> WasmEmitter<'a> {
         Ok(())
     }
 
-    pub fn emit_choice_match(
-        &mut self,
-        scrutinee: &Expr,
-        choice_name: &str,
-        arms: &[MatchArm],
-        sink: &mut WasmSink,
-    ) -> Result<(), WasmError> {
-        let kind = AggKind::Choice(choice_name.to_string());
-        let size = self.env.agg_byte_len(&kind)?;
-        let scrut_copy = MemLoc::Frame(self.reserve_frame(size)?);
-        self.emit_agg_into(scrutinee, &kind, &scrut_copy)?;
-        let tag_off = self.push_loc_base(&scrut_copy, 0)?;
-        self.code.load_val(ValType::I64, tag_off);
-        let tag_local = self.fresh_local(ValType::I64);
-        self.code.local_set(tag_local);
+    /// `for var in start..end`: bounds evaluated once; the counter never passes `end`, so the
+    /// increment cannot overflow, and unsigned bounds use unsigned compares.
+    /// Layout: `block $exit (loop (br_if $exit (i >= hi)) (block $cont body) i += 1 (br 0))`.
+    fn emit_for_range(&mut self, var: &str, ty: &MirType, start: &MirExpr, end: &MirExpr, body: &[MirStmt]) -> Result<(), WasmError> {
+        let Some(scalar @ WasmScalar::Int(width)) = scalar_of(ty) else {
+            return self.fail(format!("`for` range bounds must be integers, got {}", type_name(ty)));
+        };
+        let vty = wasm_val_type(scalar);
+        let (counter, hi) = (self.fresh_local(vty), self.fresh_local(vty));
+        self.emit_scalar(start)?;
+        self.code.local_set(counter);
+        self.emit_scalar(end)?;
+        self.code.local_set(hi);
+        let wide = vty == ValType::I64;
+        let lt_op = match (wide, width.is_signed()) {
+            (false, true) => 0x48,
+            (false, false) => 0x49,
+            (true, true) => 0x53,
+            (true, false) => 0x54,
+        };
         self.code.block_void();
-
-        for arm in arms {
-            match &arm.pattern {
-                Pattern::Wildcard => {
-                    self.emit_arm(&arm.body, sink)?;
-                    self.code.br(0);
-                    break;
-                }
-                Pattern::Variant { name, bindings } => {
-                    let Some(variant) = self
-                        .env
-                        .choices
-                        .get(choice_name)
-                        .and_then(|c| c.variants.iter().find(|v| v.name == *name))
-                        .cloned()
-                    else {
-                        return self.fail(format!("unknown variant `{name}` in `{choice_name}`"));
-                    };
-                    if bindings.len() != variant.order.len() {
-                        return self.fail(format!(
-                            "pattern `{name}` binds {} field(s), expected {}",
-                            bindings.len(),
-                            variant.order.len()
-                        ));
-                    }
-                    self.code.local_get(tag_local);
-                    self.code.i64_const(variant.tag);
-                    self.code.op(0x51);
-                    self.code.if_void();
-                    let saved = self.bindings.clone();
-                    for (bname, (_, slot)) in bindings.iter().zip(variant.order.iter()) {
-                        if bname == "_" {
-                            continue;
-                        }
-                        let field_loc = scrut_copy.add_offset(slot.offset);
-                        match &slot.ty {
-                            WasmType::Scalar(scalar) => {
-                                let off = self.push_loc_base(&field_loc, 0)?;
-                                let vty = wasm_val_type(*scalar);
-                                self.code.load_val(vty, off);
-                                let idx = self.fresh_local(vty);
-                                self.code.local_set(idx);
-                                self.bindings.insert(
-                                    bname.clone(),
-                                    Binding::Scalar { idx, scalar: *scalar },
-                                );
-                            }
-                            WasmType::Agg(sub_kind) => {
-                                self.bindings.insert(
-                                    bname.clone(),
-                                    Binding::Aggregate { kind: sub_kind.clone(), loc: field_loc },
-                                );
-                            }
-                        }
-                    }
-                    let res = self.emit_arm(&arm.body, sink);
-                    self.bindings = saved;
-                    res?;
-                    self.code.br(1);
-                    self.code.end();
-                }
-                Pattern::Int(_) | Pattern::Bool(_) => {
-                    return self.fail("scalar pattern cannot match choice scrutinee");
-                }
-            }
+        let exit = self.code.depth();
+        self.code.loop_void();
+        self.code.local_get(counter);
+        self.code.local_get(hi);
+        self.code.op(lt_op);
+        self.code.op(0x45);
+        self.code.br_if(1);
+        self.code.block_void();
+        let cont = self.code.depth();
+        self.locals.insert(var.to_string(), Binding::Scalar { idx: counter, scalar });
+        self.loop_stack.push((exit, cont));
+        let res = self.emit_block(body);
+        self.loop_stack.pop();
+        res?;
+        self.code.end();
+        self.code.local_get(counter);
+        if wide {
+            self.code.i64_const(1);
+            self.code.op(0x7C);
+        } else {
+            self.code.i32_const(1);
+            self.code.op(0x6A);
         }
-        if sink.yields_value() {
-            self.code.unreachable();
-        }
+        self.code.local_set(counter);
+        self.code.br(0);
+        self.code.end();
         self.code.end();
         Ok(())
     }
 
-    pub fn emit_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], sink: &mut WasmSink) -> Result<(), WasmError> {
-        if let Some(WasmType::Agg(AggKind::Choice(choice_name))) = self.infer_expr_type(scrutinee) {
-            return self.emit_choice_match(scrutinee, &choice_name, arms, sink);
-        }
-        let discr_scalar = self.emit_expr(scrutinee)?;
-        let discr_vty = wasm_val_type(discr_scalar);
-        if !matches!(discr_vty, ValType::I32 | ValType::I64) {
-            return self.fail("`match` scrutinee must be an integer, Bool, or Choice in WebAssembly 1.0");
-        }
-        let discr_local = self.fresh_local(discr_vty);
-        self.code.local_set(discr_local);
-        self.code.block_void();
+    /// `break` / `continue`: branch to the innermost loop's exit / continue block.
+    fn emit_loop_exit(&mut self, is_break: bool) -> Result<(), WasmError> {
+        let Some(&(exit, cont)) = self.loop_stack.last() else {
+            return self.fail("`break` / `continue` outside of a loop");
+        };
+        let target = if is_break { exit } else { cont };
+        self.code.br(self.code.depth().saturating_sub(target));
+        Ok(())
+    }
 
+    // @sace-calls bind_payload
+    /// Scalar (`Int` / `Bool` patterns) or `Choice` (tag + payload bindings) dispatch; arms are
+    /// tested in order and the first `_` arm ends the chain (patterns outside the scrutinee
+    /// width never match; the rest narrow exactly).
+    #[allow(clippy::cast_possible_truncation)]
+    fn emit_match(&mut self, scrutinee: &MirExpr, arms: &[MirArm]) -> Result<(), WasmError> {
+        let (disc, scalar, base) = if let MirType::Choice(_) = &scrutinee.ty {
+            let loc = self.agg_loc(scrutinee)?;
+            let off = self.push_loc_base(&loc, 0);
+            self.code.load_val(ValType::I64, off);
+            (self.fresh_local(ValType::I64), WasmScalar::Int(sal_core::numeric::IntWidth::Int64), Some(loc))
+        } else {
+            let scalar = self.emit_scalar(scrutinee)?;
+            (self.fresh_local(wasm_val_type(scalar)), scalar, None)
+        };
+        self.code.local_set(disc);
+        let wide = wasm_val_type(scalar) == ValType::I64;
+        self.code.block_void();
         for arm in arms {
-            match &arm.pattern {
-                Pattern::Wildcard => {
-                    self.emit_arm(&arm.body, sink)?;
+            let expected = match &arm.pattern {
+                MirPattern::Wildcard => {
+                    self.emit_block(&arm.body)?;
                     self.code.br(0);
                     break;
                 }
-                Pattern::Int(n) => {
-                    let in_range = match discr_scalar {
-                        WasmScalar::Int(w) => w.in_range(*n),
-                        _ => true,
-                    };
-                    if in_range {
-                        self.code.local_get(discr_local);
-                        if discr_vty == ValType::I32 {
-                            self.code.i32_const(*n as i32);
-                            self.code.op(0x46);
-                        } else {
-                            self.code.i64_const(*n as i64);
-                            self.code.op(0x51);
-                        }
-                    } else {
-                        self.code.i32_const(0);
-                    }
-                    self.code.if_void();
-                    let saved = self.bindings.clone();
-                    let res = self.emit_arm(&arm.body, sink);
-                    self.bindings = saved;
-                    res?;
-                    self.code.br(1);
-                    self.code.end();
-                }
-                Pattern::Bool(b) => {
-                    self.code.local_get(discr_local);
-                    if discr_vty == ValType::I32 {
-                        self.code.i32_const(i32::from(*b));
-                        self.code.op(0x46);
-                    } else {
-                        self.code.i64_const(i64::from(*b));
+                MirPattern::Variant { tag, .. } => Some(i128::from(*tag)),
+                MirPattern::Int(n) => match scalar {
+                    WasmScalar::Int(w) if !w.in_range(*n) => None,
+                    _ => Some(*n),
+                },
+                MirPattern::Bool(b) => Some(i128::from(*b)),
+            };
+            match expected {
+                Some(k) => {
+                    self.code.local_get(disc);
+                    if wide {
+                        self.code.i64_const(k as i64);
                         self.code.op(0x51);
+                    } else {
+                        self.code.i32_const(k as i32);
+                        self.code.op(0x46);
                     }
-                    self.code.if_void();
-                    let saved = self.bindings.clone();
-                    let res = self.emit_arm(&arm.body, sink);
-                    self.bindings = saved;
-                    res?;
-                    self.code.br(1);
-                    self.code.end();
                 }
-                Pattern::Variant { name, .. } => {
-                    return self.fail(format!("variant pattern `{name}` requires a Choice scrutinee"));
-                }
+                None => self.code.i32_const(0),
             }
-        }
-        if sink.yields_value() {
-            self.code.unreachable();
+            self.code.if_void();
+            if let (MirPattern::Variant { tag, bindings, .. }, Some(base)) = (&arm.pattern, &base) {
+                self.bind_payload(&scrutinee.ty, *tag, bindings, base)?;
+            }
+            self.emit_block(&arm.body)?;
+            self.code.br(1);
+            self.code.end();
         }
         self.code.end();
         Ok(())
     }
 
-    pub fn emit_expr_stmt(&mut self, expr: &Expr) -> Result<(), WasmError> {
-        match expr {
-            Expr::If { cond, then_body, else_body, .. } => {
-                return self.emit_if(cond, then_body, else_body, &mut WasmSink::Stmt);
+    /// Copies each bound payload field of variant `tag` out of the scrutinee at `base`.
+    fn bind_payload(&mut self, ty: &MirType, tag: i64, bindings: &[crate::mir::MirBinding], base: &MemLoc) -> Result<(), WasmError> {
+        let mir = self.mir;
+        let MirType::Choice(choice) = ty else { return self.fail("variant pattern on a non-choice scrutinee") };
+        let variant = mir.choices.get(choice).and_then(|c| c.variants.iter().find(|v| v.tag == tag));
+        for b in bindings {
+            let Some(field) = variant.and_then(|v| v.fields.iter().find(|f| f.name == b.field)) else {
+                return self.fail(format!("unknown payload field `{}` of `{choice}`", b.field));
+            };
+            let src = base.add_offset(field.offset);
+            let binding = if is_mem(&b.ty) {
+                let loc = self.temp_slot(&b.ty)?;
+                self.copy_bytes(&src, &loc, mir.size_of(&b.ty));
+                Binding::Mem { ty: b.ty.clone(), loc }
+            } else {
+                let Some(scalar) = scalar_of(&b.ty) else { return self.fail("unsupported payload binding type") };
+                let off = self.push_loc_base(&src, 0);
+                self.code.load_val(wasm_val_type(scalar), off);
+                let idx = self.fresh_local(wasm_val_type(scalar));
+                self.code.local_set(idx);
+                Binding::Scalar { idx, scalar }
+            };
+            self.locals.insert(b.local.clone(), binding);
+        }
+        Ok(())
+    }
+
+    /// Single choke-point for WASM trap cleanup: releases frame-scoped `Decimal128` handles
+    /// (when active), restores the linear-memory stack pointer, and traps.
+    // @sace-calls trap_exit
+    // @sace-calls emit_trap_exit
+    pub fn emit_trap_cleanup(&mut self) {
+        let exit = self.trap_exit();
+        emit_trap_exit(&mut self.code, exit);
+    }
+
+    // @sace-calls emit_trap_cleanup
+    fn emit_trap_if(&mut self, cond: &MirExpr) -> Result<(), WasmError> {
+        self.emit_cond(cond)?;
+        self.code.if_void();
+        self.emit_trap_cleanup();
+        self.code.end();
+        Ok(())
+    }
+
+    /// Evaluates a discarded expression (aggregates into a scratch slot).
+    pub fn emit_expr_stmt(&mut self, e: &MirExpr) -> Result<(), WasmError> {
+        if let MirExprKind::Call { callee, args } = &e.kind
+            && e.ty == MirType::Unit
+        {
+            if self.emit_call(callee, args, None)?.is_some() {
+                self.code.drop_();
             }
-            Expr::Match { scrutinee, arms, .. } => return self.emit_match(scrutinee, arms, &mut WasmSink::Stmt),
-            _ => {}
+            return Ok(());
         }
-        if let Expr::Call { callee, args, .. } = expr {
-            let ret = self
-                .env
-                .fns
-                .get(callee)
-                .map(|d| d.ret.clone())
-                .or_else(|| self.env.extern_fns.get(callee).map(|e| e.ret.clone()));
-            if let Some(ret) = ret {
-                match ret {
-                    RetShape::Void => {
-                        let _ = self.emit_invoke(callee, args, None)?;
-                        return Ok(());
-                    }
-                    RetShape::Sret(kind) => {
-                        let size = self.env.agg_byte_len(&kind)?;
-                        let loc = MemLoc::Frame(self.reserve_frame(size)?);
-                        let _ = self.emit_invoke(callee, args, Some(&loc))?;
-                        return Ok(());
-                    }
-                    RetShape::Scalar(_) => {}
-                }
-            }
+        if is_mem(&e.ty) {
+            let tmp = self.temp_slot(&e.ty)?;
+            return self.agg_into(e, &tmp);
         }
-        // A discarded aggregate value (record / choice / array) is still evaluated, into scratch.
-        if let Some(WasmType::Agg(kind)) = self.infer_expr_type(expr) {
-            let loc = MemLoc::Frame(self.reserve_frame(self.env.agg_byte_len(&kind)?)?);
-            return self.emit_agg_into(expr, &kind, &loc);
-        }
-        let _ = self.emit_expr(expr)?;
+        self.emit_scalar(e)?;
         self.code.drop_();
         Ok(())
     }
 
-    pub fn emit_block(&mut self, stmts: &[Stmt]) -> Result<(), WasmError> {
-        for stmt in stmts {
-            match stmt {
-                Stmt::Let { name, ty, value, .. } => self.emit_binding(name, ty.as_ref(), value)?,
-                Stmt::Assign { target, value, .. } => self.emit_mutation(target, value)?,
-                Stmt::If { cond, then_body, else_body, .. } => {
-                    self.emit_if(cond, then_body, else_body, &mut WasmSink::Stmt)?;
-                }
-                Stmt::While { cond, body, .. } => self.emit_while(cond, body)?,
-                // @sace-calls emit_for_range
-                Stmt::ForRange { var, start, end, body, .. } => self.emit_for_range(var, start, end, body)?,
-                // @sace-calls emit_loop_exit
-                Stmt::Break(_) => self.emit_loop_exit(true)?,
-                Stmt::Continue(_) => self.emit_loop_exit(false)?,
-                Stmt::Match { scrutinee, arms, .. } => self.emit_match(scrutinee, arms, &mut WasmSink::Stmt)?,
-                Stmt::Return { value, .. } => self.emit_exit(value.as_ref())?,
-                Stmt::Expr { expr, .. } => self.emit_expr_stmt(expr)?,
+    // @sace-calls emit_exit
+    fn emit_return(&mut self, value: Option<&MirExpr>) -> Result<(), WasmError> {
+        match (self.ret.clone(), value) {
+            (RetShape::Void, Some(v)) if !matches!(v.kind, MirExprKind::Zero) => self.emit_expr_stmt(v)?,
+            (RetShape::Scalar(_), Some(v)) => {
+                self.emit_scalar(v)?;
             }
+            (RetShape::Scalar(s), None) => emit_zero_val(&mut self.code, wasm_val_type(s)),
+            (RetShape::Sret, Some(v)) => {
+                let Some(sret) = self.sret_local else { return self.fail("missing sret pointer for aggregate return") };
+                self.agg_into(v, &MemLoc::PtrLocal { idx: sret, offset: 0 })?;
+            }
+            _ => {}
         }
-        Ok(())
+        self.emit_exit(value.is_some())
     }
 
-    pub fn emit_body(mut self, body: &[Stmt]) -> Result<(RawFuncBody, BTreeSet<String>), WasmError> {
-        self.emit_wasm_requires()?;
-        self.capture_wasm_old_snapshots()?;
-        self.emit_block(body)?;
-        if matches!(self.ret_shape, RetShape::Void) {
-            self.emit_wasm_ensures(None)?;
+    /// Fallthrough off the end of the body returns zero (or nothing) like `Return(None)`.
+    pub fn emit_fallthrough(&mut self) -> Result<(), WasmError> {
+        if let RetShape::Scalar(s) = self.ret {
+            emit_zero_val(&mut self.code, wasm_val_type(s));
         }
-        emit_dec_frame_release(&mut self, None)?;
-        self.restore_stack();
-        if let RetShape::Scalar(scalar) = self.ret_shape {
-            emit_zero_val(&mut self.code, wasm_val_type(scalar));
-        }
+        self.emit_exit(false)
+    }
 
-        let mut prologue = CodeBuf::new();
-        if 0 < self.frame_used {
-            let frame_size = (self.frame_used + 15) & !15;
-            if (STACK_INIT_BYTES as u32) < frame_size {
-                return self.fail("stack frame exceeds 64 KiB WebAssembly stack capacity");
-            }
-            let Some(saved) = self.saved_sp else {
-                return self.fail("missing saved stack pointer for stack frame prologue");
-            };
-            let Some(fp) = self.frame_ptr else {
-                return self.fail("missing frame pointer for stack frame prologue");
-            };
-            prologue.global_get(SP_GLOBAL_IDX);
-            prologue.local_set(saved);
-            prologue.local_get(saved);
-            prologue.i32_const(frame_size as i32);
-            prologue.op(0x6B);
-            prologue.local_set(fp);
-            prologue.local_get(fp);
-            prologue.global_set(SP_GLOBAL_IDX);
-        } else if self.used_restore
-            && let Some(saved) = self.saved_sp
-        {
-            prologue.global_get(SP_GLOBAL_IDX);
-            prologue.local_set(saved);
+    /// With the scalar result (if any) on the stack: release frame decimals, restore the
+    /// shadow stack, and `return`.
+    fn emit_exit(&mut self, has_value: bool) -> Result<(), WasmError> {
+        if let (RetShape::Scalar(s), Some(_)) = (self.ret.clone(), self.dec_mark) {
+            let tmp = self.fresh_local(wasm_val_type(s));
+            self.code.local_set(tmp);
+            emit_dec_frame_release(self, has_value.then_some(tmp), has_value)?;
+            self.restore_stack();
+            self.code.local_get(tmp);
+        } else {
+            emit_dec_frame_release(self, None, has_value)?;
+            self.restore_stack();
         }
-        if let Some(mark) = self.dec_mark {
-            self.used_imports.insert("sal_rt_dec_mark".to_string());
-            prologue.call_import("sal_rt_dec_mark");
-            prologue.local_set(mark);
-        }
-        self.code.prepend(prologue);
-
-        let mut locals: Vec<(u32, ValType)> = Vec::new();
-        for ty in self.extra_locals {
-            if let Some(last) = locals.last_mut()
-                && last.1 == ty
-            {
-                last.0 += 1;
-                continue;
-            }
-            locals.push((1, ty));
-        }
-        Ok((RawFuncBody { locals, code: self.code }, self.used_imports))
+        self.code.ret();
+        Ok(())
     }
 }

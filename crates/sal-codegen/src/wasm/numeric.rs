@@ -5,9 +5,9 @@ use super::checked::trap_if_top;
 use super::decimal::emit_dec_cast;
 use super::encode::{CodeBuf, ValType};
 use super::lower::WasmEmitter;
-use sal_core::ast::{BinOp, TypeExpr};
+use crate::mir::MirType;
+use sal_core::ast::BinOp;
 use sal_core::numeric::IntWidth;
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WasmScalar {
@@ -18,44 +18,17 @@ pub enum WasmScalar {
     Decimal,
 }
 
-pub fn peel_unit_with<'b>(
-    ty: &'b TypeExpr,
-    units: &'b BTreeMap<String, TypeExpr>,
-) -> &'b TypeExpr {
-    let mut cur = ty;
-    for _ in 0..16 {
-        match cur {
-            TypeExpr::Named(name) => match units.get(name) {
-                Some(base) => cur = base,
-                None => break,
-            },
-            TypeExpr::Generic { name, args } if name == "Secret" && args.len() == 1 => {
-                cur = &args[0];
-            }
-            TypeExpr::Generic { .. } | TypeExpr::Array { .. } => break,
-        }
-    }
-    cur
-}
-
-pub fn scalar_kind_with(
-    ty: &TypeExpr,
-    units: &BTreeMap<String, TypeExpr>,
-) -> Option<WasmScalar> {
-    match peel_unit_with(ty, units) {
-        TypeExpr::Named(name) => {
-            if let Some(w) = IntWidth::from_type_name(name) {
-                return Some(WasmScalar::Int(w));
-            }
-            match name.as_str() {
-                "Bool" => Some(WasmScalar::Bool),
-                "Float32" => Some(WasmScalar::F32),
-                "Float" | "Float64" => Some(WasmScalar::F64),
-                "Decimal" => Some(WasmScalar::Decimal),
-                _ => None,
-            }
-        }
-        TypeExpr::Generic { .. } | TypeExpr::Array { .. } => None,
+/// WebAssembly scalar class of a `SAL-MIR` type (`Unit` is an `i64` zero); `None` for aggregates
+/// and heap-runtime types.
+pub const fn scalar_of(ty: &MirType) -> Option<WasmScalar> {
+    match ty {
+        MirType::Int(w) => Some(WasmScalar::Int(*w)),
+        MirType::Unit => Some(WasmScalar::Int(IntWidth::Int64)),
+        MirType::Bool => Some(WasmScalar::Bool),
+        MirType::Float32 => Some(WasmScalar::F32),
+        MirType::Float64 => Some(WasmScalar::F64),
+        MirType::Decimal => Some(WasmScalar::Decimal),
+        _ => None,
     }
 }
 
@@ -183,6 +156,7 @@ pub fn emit_float_binop(
     Ok(ret)
 }
 
+// @sace-calls trap_exit
 pub fn emit_checked_wasm_int_cast(emitter: &mut WasmEmitter<'_>, sw: IntWidth, dw: IntWidth) {
     if sw == dw {
         return;
@@ -194,6 +168,7 @@ pub fn emit_checked_wasm_int_cast(emitter: &mut WasmEmitter<'_>, sw: IntWidth, d
         return;
     }
     let (v, _, _) = emitter.scratch_i64_triple();
+    let t = emitter.trap_exit();
     let c = &mut emitter.code;
     if sw.bit_width() <= 32 {
         c.op(if sw.is_signed() { 0xAC } else { 0xAD });
@@ -208,13 +183,13 @@ pub fn emit_checked_wasm_int_cast(emitter: &mut WasmEmitter<'_>, sw: IntWidth, d
             c.i64_const(dw.max_val() as i64);
             c.op(0x55);
             c.op(0x72);
-            trap_if_top(c);
+            trap_if_top(c, t);
         }
         (false, false) | (false, true) => {
             c.local_get(v);
             c.i64_const(dw.max_val() as i64);
             c.op(0x56);
-            trap_if_top(c);
+            trap_if_top(c, t);
         }
         (true, false) => {
             c.local_get(v);
@@ -226,7 +201,7 @@ pub fn emit_checked_wasm_int_cast(emitter: &mut WasmEmitter<'_>, sw: IntWidth, d
                 c.op(0x55);
                 c.op(0x72);
             }
-            trap_if_top(c);
+            trap_if_top(c, t);
         }
     }
     c.local_get(v);
@@ -235,6 +210,7 @@ pub fn emit_checked_wasm_int_cast(emitter: &mut WasmEmitter<'_>, sw: IntWidth, d
     }
 }
 
+// @sace-calls trap_exit
 pub fn emit_checked_wasm_cast(
     emitter: &mut WasmEmitter<'_>,
     src: WasmScalar,
@@ -285,6 +261,7 @@ pub fn emit_checked_wasm_cast(
         && dw.bit_width() < 32
     {
         let (a, _) = emitter.scratch_i32_pair();
+        let t = emitter.trap_exit();
         let c = &mut emitter.code;
         c.local_set(a);
         if dw.is_signed() {
@@ -300,7 +277,7 @@ pub fn emit_checked_wasm_cast(
             c.i32_const(dw.max_val() as i32);
             c.op(0x4B);
         }
-        trap_if_top(c);
+        trap_if_top(c, t);
         c.local_get(a);
     }
 }

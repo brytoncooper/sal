@@ -1,12 +1,23 @@
-use super::kotlin_call::{emit_kt_call, emit_kt_cast};
-use super::{TARGET, kt_ident, kt_type};
-use crate::emit::{EmitContext, EmitError, escape_quoted_str, format_f32_lit, unsupported};
-use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
+//! Kotlin expressions over `SAL-MIR`: literals typed by their `MirType`, locals through the
+//! per-function [`super::kotlin_names::Names`], checked integer arithmetic (`salAddI64` ...),
+//! `Decimal` through `BigDecimal.compareTo` / `salDec*`, IEEE 754 float operators, and value
+//! copies ([`owned`]) for array / record places flowing into a new owner.
+
+#![forbid(unsafe_code)]
+
+use super::kotlin_agg::{kt_copy_paren, kt_needs_copy};
+use super::kotlin_stmt::FnCx;
+use super::{TARGET, kt_ident, kt_name, kt_type};
+use crate::emit::{EmitError, escape_quoted_str, unsupported};
+use crate::mir::{MirExpr, MirExprKind, MirField, MirModule, MirPlace, MirType, ViewOp};
+use sal_core::ast::{BinOp, UnaryOp};
 use sal_core::numeric::IntWidth;
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-pub fn kt_int_tag(w: IntWidth) -> &'static str {
+/// A `Nothing`-typed placeholder for values on paths that never complete.
+const UNREACHABLE: &str = "throw IllegalStateException(\"SAL: unreachable value\")";
+
+pub const fn kt_int_tag(w: IntWidth) -> &'static str {
     match w {
         IntWidth::Int8 => "I8",
         IntWidth::Int16 => "I16",
@@ -19,7 +30,7 @@ pub fn kt_int_tag(w: IntWidth) -> &'static str {
     }
 }
 
-pub fn kt_to_method(w: IntWidth) -> &'static str {
+pub const fn kt_to_method(w: IntWidth) -> &'static str {
     match w {
         IntWidth::Int8 => "toByte",
         IntWidth::Int16 => "toShort",
@@ -63,202 +74,191 @@ pub fn format_kt_int(w: IntWidth, n: i128) -> String {
     }
 }
 
-pub fn emit_kt_int_lit(
-    n: i128,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-) -> Result<String, EmitError> {
-    if let Some(exp) = expected {
-        match ctx.resolve_base(exp) {
-            TypeExpr::Named(name) if name == "Decimal" => return Ok(format!("salDecLit(\"{n}\")")),
-            TypeExpr::Named(name) if name == "Float32" => return Ok(format!("{n}.0f")),
-            TypeExpr::Named(name) if matches!(name.as_str(), "Float" | "Float64") => {
-                return Ok(format!("{n}.0"));
-            }
-            TypeExpr::Named(name) => {
-                if let Some(w) = IntWidth::from_type_name(name) {
-                    if !w.in_range(n) {
-                        return Err(unsupported(
-                            TARGET,
-                            format!("integer literal `{n}` out of `{name}` range"),
-                        ));
-                    }
-                    return Ok(format_kt_int(w, n));
-                }
-            }
-            _ => {}
-        }
+/// `n` as a `ty` integer literal (fails closed outside the type's range).
+pub fn int_lit(ty: &MirType, n: i128) -> Result<String, EmitError> {
+    match ty {
+        MirType::Int(w) if w.in_range(n) => Ok(format_kt_int(*w, n)),
+        _ => Err(unsupported(TARGET, format!("integer literal `{n}` of type `{ty:?}`"))),
     }
-    if !IntWidth::Int64.in_range(n) {
-        return Err(unsupported(
-            TARGET,
-            format!("integer literal `{n}` out of 64-bit signed range"),
-        ));
-    }
-    Ok(format_kt_int(IntWidth::Int64, n))
 }
 
-pub fn emit_kt_float_lit(
-    v: f64,
-    raw: &str,
-    neg: bool,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-) -> Result<String, EmitError> {
-    if !v.is_finite() {
-        return Err(unsupported(TARGET, "non-finite float literal"));
+/// A float literal of `ty` (non-finite folds become `Double.NaN` / `Float.POSITIVE_INFINITY` ...).
+#[allow(clippy::cast_possible_truncation)] // `Float32` literals already hold an exact `f32` value.
+fn float_lit(f: f64, ty: &MirType) -> String {
+    let single = *ty == MirType::Float32;
+    let kind = if single { "Float" } else { "Double" };
+    if f.is_nan() {
+        return format!("{kind}.NaN");
     }
-    let lit = if neg { format!("-{raw}") } else { raw.to_string() };
-    if expected.is_some_and(|e| ctx.is_decimal(e)) {
-        return Ok(format!("salDecLit(\"{lit}\")"));
+    if f.is_infinite() {
+        return format!("{kind}.{}_INFINITY", if f > 0.0 { "POSITIVE" } else { "NEGATIVE" });
     }
-    if expected.is_some_and(|e| ctx.is_float32(e)) {
-        return Ok(format_f32_lit(&lit, "f"));
-    }
-    Ok(lit)
+    if single { format!("{:?}f", f as f32) } else { format!("{f:?}") }
 }
 
-pub fn emit_kt_binary(
-    op: BinOp,
-    lhs: &Expr,
-    rhs: &Expr,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<String, EmitError> {
-    if matches!(op, BinOp::And | BinOp::Or) {
-        let l = emit_kt_expr(lhs, Some(&TypeExpr::named("Bool")), ctx, locals)?;
-        let r = emit_kt_expr(rhs, Some(&TypeExpr::named("Bool")), ctx, locals)?;
-        let tok = if op == BinOp::And { "&&" } else { "||" };
-        return Ok(format!("(({l}) {tok} ({r}))"));
-    }
-    let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
-    let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, locals);
-    let l = emit_kt_expr(lhs, op_ty.as_ref(), ctx, locals)?;
-    let r = emit_kt_expr(rhs, op_ty.as_ref(), ctx, locals)?;
-    // @sace-calls kt_is_aggregate
-    if matches!(op, BinOp::Eq | BinOp::Ne) && op_ty.as_ref().is_some_and(|t| super::kotlin_agg::kt_is_aggregate(t, ctx)) {
-        let neg = if op == BinOp::Ne { "!" } else { "" };
-        return Ok(format!("{neg}salEq({l}, {r})"));
-    }
-    if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
-        return match op {
-            BinOp::Add => Ok(format!("salDecAdd({l}, {r})")),
-            BinOp::Sub => Ok(format!("salDecSub({l}, {r})")),
-            BinOp::Mul => Ok(format!("salDecMul({l}, {r})")),
-            BinOp::Div | BinOp::Rem => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
-            BinOp::Eq => Ok(format!("(({l}).compareTo({r}) == 0)")),
-            BinOp::Ne => Ok(format!("(({l}).compareTo({r}) != 0)")),
-            BinOp::Lt => Ok(format!("(({l}).compareTo({r}) < 0)")),
-            BinOp::Le => Ok(format!("(({l}).compareTo({r}) <= 0)")),
-            BinOp::Gt => Ok(format!("(({l}).compareTo({r}) > 0)")),
-            BinOp::Ge => Ok(format!("(({l}).compareTo({r}) >= 0)")),
-            BinOp::And | BinOp::Or | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => Err(unsupported(TARGET, format!("Decimal `{op}`"))),
-        };
-    }
-    if is_arith && let Some(w) = op_ty.as_ref().and_then(|t| ctx.int_width(t)) {
-        let fn_op = match op {
-            BinOp::Add => "Add",
-            BinOp::Sub => "Sub",
-            BinOp::Mul => "Mul",
-            BinOp::Div => "Div",
-            BinOp::Rem => "Rem",
-            _ => "",
-        };
-        return Ok(format!("sal{fn_op}{}({l}, {r})", kt_int_tag(w)));
-    }
-    let tok = match op {
-        BinOp::Add => "+",
-        BinOp::Sub => "-",
-        BinOp::Mul => "*",
-        BinOp::Div => "/",
-        BinOp::Rem => "%",
-        BinOp::Eq => "==",
-        BinOp::Ne => "!=",
-        BinOp::Lt => "<",
-        BinOp::Le => "<=",
-        BinOp::Gt => ">",
-        BinOp::Ge => ">=",
-        BinOp::And => "&&",
-        BinOp::Or => "||",
-        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => return Err(unsupported(TARGET, format!("bitwise `{op}`"))),
+/// The all-zero value of `ty` (a branch temporary's initial value; `Slice<T>` is an empty list).
+pub fn zero(ty: &MirType, mir: &MirModule) -> Result<String, EmitError> {
+    let fields = |fs: &[MirField]| -> Result<String, EmitError> {
+        let parts = fs.iter().map(|f| Ok(format!("{} = {}", kt_ident(&f.name), zero(&f.ty, mir)?)));
+        Ok(parts.collect::<Result<Vec<String>, EmitError>>()?.join(", "))
     };
-    Ok(format!("(({l}) {tok} ({r}))"))
+    Ok(match ty {
+        MirType::Int(w) => format_kt_int(*w, 0),
+        MirType::Float32 => "0.0f".to_string(),
+        MirType::Float64 => "0.0".to_string(),
+        MirType::Bool => "false".to_string(),
+        MirType::Decimal => "BigDecimal.ZERO".to_string(),
+        MirType::String => "\"\"".to_string(),
+        MirType::Unit => "Unit".to_string(),
+        MirType::Array(elem, len) => format!("Array<{}>({len}) {{ {} }}", kt_type(elem)?, zero(elem, mir)?),
+        MirType::Record(n) => match mir.records.get(n) {
+            Some(r) => format!("{}({})", kt_name(n), fields(&r.fields)?),
+            None => return Err(unsupported(TARGET, format!("unknown record `{n}`"))),
+        },
+        MirType::Choice(n) => match mir.choices.get(n).and_then(|c| c.variants.first()) {
+            Some(v) if v.fields.is_empty() => format!("{}.{}", kt_name(n), kt_name(&v.name)),
+            Some(v) => format!("{}.{}({})", kt_name(n), kt_name(&v.name), fields(&v.fields)?),
+            None => return Err(unsupported(TARGET, format!("unknown choice `{n}`"))),
+        },
+        MirType::Slice(_) => "emptyList()".to_string(),
+        MirType::Bytes => "ByteArray(0)".to_string(),
+        _ => UNREACHABLE.to_string(),
+    })
 }
 
-// @sace-calls emit_kt_bit_not
-// @sace-calls emit_kt_bitwise
-// @sace-calls emit_kt_array_lit
-pub fn emit_kt_expr(
-    expr: &Expr,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    locals: &BTreeMap<String, TypeExpr>,
-) -> Result<String, EmitError> {
-    match expr {
-        Expr::IntLit(n, _) => emit_kt_int_lit(*n, expected, ctx),
-        Expr::FloatLit(v, raw, _) => emit_kt_float_lit(*v, raw, false, expected, ctx),
-        Expr::BoolLit(b, _) => Ok(b.to_string()),
-        Expr::StrLit(s, _) => Ok(emit_kt_str_lit(s)),
-        Expr::Var(v, _) => {
-            if v == "Unit" {
-                return Ok("Unit".to_string());
-            }
-            if !locals.contains_key(v)
-                && let Some(choice) = ctx.variants.get(v)
-            {
-                return Ok(format!("{}.{}", kt_ident(choice), kt_ident(v)));
-            }
-            Ok(kt_ident(v))
-        }
-        Expr::UnitWrap { expr, unit, .. } => {
-            let base = ctx
-                .units
-                .get(unit)
-                .ok_or_else(|| unsupported(TARGET, format!("unknown unit `{unit}`")))?;
-            let _ = kt_type(base, ctx)?;
-            emit_kt_expr(expr, Some(base), ctx, locals)
-        }
-        Expr::Cast { expr, ty, .. } => emit_kt_cast(expr, ty, ctx, locals),
-        Expr::Unary { op, expr, .. } => match op {
-            UnaryOp::Not => Ok(format!("!({})", emit_kt_expr(expr, None, ctx, locals)?)),
-            UnaryOp::BitNot => super::kotlin_p111::emit_kt_bit_not(expr, expected, ctx, locals),
-            UnaryOp::Neg => {
-                if let Expr::IntLit(n, _) = expr.as_ref() {
-                    let neg = n
-                        .checked_neg()
-                        .ok_or_else(|| unsupported(TARGET, "integer literal negation overflow"))?;
-                    return emit_kt_int_lit(neg, expected, ctx);
-                }
-                if let Expr::FloatLit(v, raw, _) = expr.as_ref() {
-                    return emit_kt_float_lit(*v, raw, true, expected, ctx);
-                }
-                let inner_ty = ctx.infer_expr_type(expr, locals).or_else(|| expected.cloned());
-                let inner = emit_kt_expr(expr, inner_ty.as_ref(), ctx, locals)?;
-                if inner_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
-                    return Ok(format!("salDecNeg({inner})"));
-                }
-                if let Some(w) = inner_ty.as_ref().and_then(|t| ctx.int_width(t))
-                    && w.is_signed()
-                {
-                    return Ok(format!("salNeg{}({inner})", kt_int_tag(w)));
-                }
-                Ok(format!("-({inner})"))
-            }
-        },
-        Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => super::kotlin_p111::emit_kt_bitwise((*op, lhs, rhs), expected, ctx, locals),
-        Expr::Binary { op, lhs, rhs, .. } => emit_kt_binary(*op, lhs, rhs, expected, ctx, locals),
-        Expr::FieldAccess { base, field, .. } => {
-            let b = emit_kt_expr(base, None, ctx, locals)?;
-            Ok(format!("{b}.{}", kt_ident(field)))
-        }
-        Expr::Call { callee, args, .. } => emit_kt_call(callee, args, expected, ctx, locals),
-        Expr::MethodCall { method, .. } => {
-            Err(unsupported(TARGET, format!("method call `.{method}(...)`")))
-        }
-        Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
-        Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
-        Expr::If { .. } | Expr::Match { .. } => Err(unsupported(TARGET, "if/match expressions")),
-        Expr::ArrayLit { elements, .. } => super::kotlin_p111::emit_kt_array_lit(elements, expected, ctx, locals),
+/// `local.a.b` of an assignable place.
+pub fn place(p: &MirPlace, cx: &FnCx<'_>) -> String {
+    let mut out = cx.names.local(&p.local);
+    for f in &p.fields {
+        out.push('.');
+        out.push_str(&kt_ident(f));
     }
+    out
+}
+
+/// `true` for reads that alias existing storage (so an owner needs a copy).
+fn is_place(e: &MirExpr) -> bool {
+    matches!(e.kind, MirExprKind::Local(_) | MirExprKind::Field { .. } | MirExprKind::ArrayGet { .. } | MirExprKind::View { op: ViewOp::SliceGet, .. })
+}
+
+/// `e` as a fresh owned value: array / record places are deep-copied, fresh values kept.
+// @sace-calls kt_copy_paren
+pub fn owned(e: &MirExpr, cx: &FnCx<'_>) -> Result<String, EmitError> {
+    let v = expr(e, cx)?;
+    Ok(if kt_needs_copy(&e.ty) && is_place(e) { kt_copy_paren(&v, &e.ty) } else { v })
+}
+
+/// `e` as a Kotlin `Boolean` (an integer condition is true when non-zero).
+pub fn cond(e: &MirExpr, cx: &FnCx<'_>) -> Result<String, EmitError> {
+    let v = expr(e, cx)?;
+    match &e.ty {
+        MirType::Bool => Ok(v),
+        MirType::Int(w) => Ok(format!("(({v}) != {})", format_kt_int(*w, 0))),
+        other => Err(unsupported(TARGET, format!("condition of type `{other:?}`"))),
+    }
+}
+
+// @sace-calls format_kt_int
+// @sace-calls kt_int_tag
+fn unary(op: UnaryOp, v: &MirExpr, cx: &FnCx<'_>) -> Result<String, EmitError> {
+    let x = expr(v, cx)?;
+    Ok(match (op, &v.ty) {
+        (UnaryOp::Not, MirType::Int(w)) => format!("(({x}) == {})", format_kt_int(*w, 0)),
+        (UnaryOp::Not, MirType::Bool) => format!("!({x})"),
+        (UnaryOp::Neg, MirType::Decimal) => format!("salDecNeg({x})"),
+        (UnaryOp::Neg, MirType::Int(w)) if w.is_signed() => format!("salNeg{}({x})", kt_int_tag(*w)),
+        (UnaryOp::Neg, MirType::Int(w)) => {
+            let z = format_kt_int(*w, 0);
+            format!("(if (({x}) != {z}) throw ArithmeticException(\"SAL unsigned negation overflow\") else {z})")
+        }
+        (UnaryOp::Neg, MirType::Float32 | MirType::Float64) => format!("-({x})"),
+        (UnaryOp::BitNot, MirType::Int(w)) => format!("({x}).toLong().inv().{}()", kt_to_method(*w)),
+        _ => return Err(unsupported(TARGET, format!("unary `{op:?}` on `{:?}`", v.ty))),
+    })
+}
+
+const fn compare_token(op: BinOp) -> Option<&'static str> {
+    match op {
+        BinOp::Eq => Some("=="),
+        BinOp::Ne => Some("!="),
+        BinOp::Lt => Some("<"),
+        BinOp::Le => Some("<="),
+        BinOp::Gt => Some(">"),
+        BinOp::Ge => Some(">="),
+        _ => None,
+    }
+}
+
+// @sace-calls compare_token
+// @sace-calls kt_int_tag
+fn binary(op: BinOp, lhs: &MirExpr, rhs: &MirExpr, cx: &FnCx<'_>) -> Result<String, EmitError> {
+    if matches!(op, BinOp::And | BinOp::Or) {
+        let tok = if op == BinOp::And { "&&" } else { "||" };
+        return Ok(format!("(({}) {tok} ({}))", cond(lhs, cx)?, cond(rhs, cx)?));
+    }
+    let (a, b) = (expr(lhs, cx)?, expr(rhs, cx)?);
+    let arith = match op {
+        BinOp::Add => Some(("Add", "+")),
+        BinOp::Sub => Some(("Sub", "-")),
+        BinOp::Mul => Some(("Mul", "*")),
+        BinOp::Div => Some(("Div", "/")),
+        BinOp::Rem => Some(("Rem", "%")),
+        _ => None,
+    };
+    let denied = || unsupported(TARGET, format!("binary `{op}` on `{:?}`", lhs.ty));
+    match (&lhs.ty, compare_token(op), arith) {
+        (MirType::Decimal, Some(tok), _) => Ok(format!("(({a}).compareTo({b}) {tok} 0)")),
+        (MirType::Decimal, None, Some((name @ ("Add" | "Sub" | "Mul"), _))) => Ok(format!("salDec{name}({a}, {b})")),
+        (MirType::String, Some(tok), _) if matches!(op, BinOp::Eq | BinOp::Ne) => Ok(format!("(({a}) {tok} ({b}))")),
+        (MirType::String, Some(tok), _) => Ok(format!("(salStrCmp({a}, {b}) {tok} 0)")),
+        (MirType::Int(_) | MirType::Float32 | MirType::Float64 | MirType::Bool, Some(tok), _) => Ok(format!("(({a}) {tok} ({b}))")),
+        (MirType::Int(w), None, Some((name, _))) => Ok(format!("sal{name}{}({a}, {b})", kt_int_tag(*w))),
+        (MirType::Float32 | MirType::Float64, None, Some((name, tok))) if name != "Rem" => Ok(format!("(({a}) {tok} ({b}))")),
+        _ => Err(denied()),
+    }
+}
+
+/// `e` rendered as a Kotlin expression.
+// @sace-calls unary
+// @sace-calls binary
+// @sace-calls int_lit
+// @sace-calls float_lit
+// @sace-calls zero
+// @sace-calls bitwise
+// @sace-calls cast
+// @sace-calls call
+// @sace-calls runtime
+// @sace-calls ctor
+// @sace-calls variant
+// @sace-calls array_lit
+// @sace-calls array_get
+// @sace-calls rotate
+// @sace-calls view
+pub fn expr(e: &MirExpr, cx: &FnCx<'_>) -> Result<String, EmitError> {
+    use super::{kotlin_call as call, kotlin_p111 as p111};
+    Ok(match &e.kind {
+        MirExprKind::Int(n) => int_lit(&e.ty, *n)?,
+        MirExprKind::Float(f) => float_lit(*f, &e.ty),
+        MirExprKind::Bool(b) => b.to_string(),
+        MirExprKind::Str(s) => emit_kt_str_lit(s),
+        MirExprKind::DecLit(s) => format!("salDecLit(\"{s}\")"),
+        MirExprKind::Zero => zero(&e.ty, cx.mir)?,
+        MirExprKind::Local(n) => cx.names.local(n),
+        MirExprKind::Field { base, field } => format!("{}.{}", expr(base, cx)?, kt_ident(field)),
+        MirExprKind::Unary { op, operand } => unary(*op, operand, cx)?,
+        MirExprKind::Binary { op, lhs, rhs } if op.is_bitwise() => p111::bitwise(*op, lhs, rhs, &e.ty, cx)?,
+        MirExprKind::Binary { op, lhs, rhs } => binary(*op, lhs, rhs, cx)?,
+        MirExprKind::Cast(inner) => call::cast(inner, &e.ty, cx)?,
+        MirExprKind::Call { callee, args } => call::call(callee, args, cx)?,
+        MirExprKind::Runtime { symbol, args, .. } => call::runtime(symbol, args, cx)?,
+        MirExprKind::Record { name, fields } => call::ctor(&kt_name(name), fields, cx)?,
+        MirExprKind::Variant { choice, tag, fields } => call::variant(choice, *tag, fields, cx)?,
+        MirExprKind::ArrayLit(items) => p111::array_lit(items, &e.ty, cx)?,
+        MirExprKind::ArrayGet { array, index } => p111::array_get(array, index, cx)?,
+        MirExprKind::Rotate { left, value, count } => p111::rotate(*left, value, count, cx)?,
+        MirExprKind::View { op, args } => p111::view(*op, args, cx)?,
+        MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => {
+            return Err(unsupported(TARGET, "Own<T> boxes need the SAL heap runtime"));
+        }
+    })
 }

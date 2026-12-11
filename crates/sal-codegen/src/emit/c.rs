@@ -1,35 +1,41 @@
+//! Zero-alloc C11 emitter (and `--header` public header) printed directly from `SAL-MIR`:
+//! [`lower_for_emit`] + [`gate_mir`] under [`C_FEATURES`], then records / choices in lexical
+//! dependency order (over [`topo_type_order`]), `unit` typedefs, extern declarations and
+//! prototypes, and (unless `--header`) every function body; structural-hash helpers are
+//! attached from [`mir_hash_use`]. Namespaced functions and types use the `sal_ns_…` ABI of the
+//! AOT objects; externs keep their bare C names. Every construct C11 cannot lower soundly fails
+//! closed.
+
+#[path = "c_conv.rs"]
+mod c_conv;
+
+#[path = "c_ctrl.rs"]
+mod c_ctrl;
+
 #[path = "c_expr.rs"]
 mod c_expr;
+
+#[path = "c_fn.rs"]
+mod c_fn;
 
 #[path = "c_ops.rs"]
 mod c_ops;
 
-#[path = "c_p111.rs"]
-mod c_p111;
-
-#[path = "c_p112.rs"]
-mod c_p112;
-
 #[path = "c_runtime.rs"]
 mod c_runtime;
 
-#[path = "c_seq.rs"]
-mod c_seq;
-
-use super::contracts::{lower_fn_contracts, stmts_always_returns};
+use super::EmitError;
+use super::mir_common::{MirTargetFeatures, gate_mir, lower_for_emit, mir_hash_use, topo_type_order};
 use super::order::types_in_dependency_order;
-use super::{EmitContext, EmitError, choice_has_payload, unsupported};
-use c_expr::{
-    CFnState, TARGET, c_decl, c_type, emit_c_contract_checks, emit_c_entry_contracts, emit_c_expr,
-    emit_c_return, strip_outer_parens,
-};
-use c_ops::{c_ident, c_int_lit_typed};
+use super::p111_walk::Node;
+use super::p112::{C_DEC_HASH, DEC_HASH, HashUse, attach_hash_helpers, walk_fn};
+use super::p112_views::require_view_place;
+use crate::mir::{MirFunction, MirModule, MirType, extern_symbol};
+use c_fn::{emit_fn, param_list};
+use c_ops::{TARGET, c_decl, c_ident, c_name, c_type};
 use c_runtime::{CUses, emit_c_preamble};
-use c_seq::{CSetup, emit_c_discard};
-use sal_core::ast::{
-    ChoiceDecl, Expr, FnDecl, FnSig, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr,
-};
-use std::collections::{BTreeMap, BTreeSet};
+use sal_core::ast::{Expr, Item, Module};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,373 +44,154 @@ pub struct CEmitOptions {
     pub fault_flag: bool,
 }
 
-fn c_param_list(sig: &FnSig, ctx: &EmitContext, uses: &mut CUses) -> Result<String, EmitError> {
-    if sig.params.is_empty() {
-        return Ok("void".to_string());
+/// What C11 lowers: 64-bit scalars, `Decimal128`, UTF-8 `String`, payload choices, `match`,
+/// recursion, effects, structural `hash`, scalar `Slice<T>` views, and externs. `Bytes`,
+/// aggregate views, `Own<T>` boxes, and runtime containers need the SAL heap runtime.
+const C_FEATURES: MirTargetFeatures = MirTargetFeatures {
+    allow_64bit: true, allow_decimal: true, allow_string: true, allow_bytes: false,
+    allow_choice_payload: true, allow_match: true, allow_recursion: true, allow_impure: true,
+    allow_hash: true, allow_slice_scalar: true, allow_slice_agg: false, allow_own: false,
+    allow_containers: false, allow_externs: true,
+};
+
+/// Structural-hash externs, defined natively instead of declared.
+const HASH_EXTERNS: [&str; 3] = ["sal_rt_hash_init", "sal_rt_hash_mix", DEC_HASH];
+
+/// The record / choice a field of type `ty` holds by value (and so must follow).
+fn value_dep(ty: &MirType) -> Option<&str> {
+    match ty {
+        MirType::Record(n) | MirType::Choice(n) => Some(n),
+        MirType::Array(elem, _) => value_dep(elem),
+        _ => None,
     }
-    let mut parts = Vec::with_capacity(sig.params.len());
-    for p in &sig.params {
-        if matches!(ctx.resolve_base(&p.ty), TypeExpr::Array { .. }) {
-            let decl = c_decl(&p.ty, &p.name, ctx, uses)?;
-            parts.push(if p.mode == ParamMode::Read { format!("const {decl}") } else { decl });
+}
+
+/// Every record / choice as `(name, is_choice)` after the types it holds by value, choosing the
+/// lexically first ready type each step (Kahn), so declaration order never depends on source
+/// order and matches the other emitters' `Beta, Zulu, Alpha` contract.
+// @sace-calls topo_type_order
+// @sace-calls value_dep
+fn type_order(mir: &MirModule) -> Vec<(&str, bool)> {
+    let mut pending: BTreeSet<(&str, bool)> = topo_type_order(mir).into_iter().collect();
+    let deps = |name: &str, is_choice: bool| -> Vec<&MirType> {
+        let record = mir.records.get(name).filter(|_| !is_choice).into_iter().flat_map(|r| &r.fields);
+        let choice = mir.choices.get(name).filter(|_| is_choice).into_iter().flat_map(|c| &c.variants).flat_map(|v| &v.fields);
+        record.chain(choice).map(|f| &f.ty).collect()
+    };
+    let mut order = Vec::with_capacity(pending.len());
+    while let Some(&next) = pending.iter().find(|(n, c)| deps(n, *c).into_iter().filter_map(value_dep).all(|d| order.iter().any(|(o, _)| *o == d))) {
+        pending.remove(&next);
+        order.push(next);
+    }
+    order.extend(pending);
+    order
+}
+
+/// `typedef`s of every record and choice in [`type_order`], then the erased `unit` aliases.
+// @sace-calls type_order
+// @sace-calls c_name
+// @sace-calls c_ident
+// @sace-calls c_decl
+// @sace-calls c_type
+fn emit_types(mir: &MirModule, uses: &mut CUses, out: &mut String) -> Result<(), EmitError> {
+    for (name, is_choice) in type_order(mir) {
+        let cname = c_name(name);
+        if let Some(r) = mir.records.get(name).filter(|_| !is_choice) {
+            out.push_str("typedef struct {\n");
+            if r.fields.is_empty() {
+                out.push_str("    uint8_t _empty;\n");
+            }
+            for f in &r.fields {
+                let _ = writeln!(out, "    {};", c_decl(&f.ty, &c_ident(&f.name), uses)?);
+            }
+            let _ = writeln!(out, "}} {cname};\n");
             continue;
         }
-        let t = c_type(&p.ty, ctx, uses)?;
-        let is_rec = ctx.is_record_type(&p.ty);
-        let pname = c_ident(&p.name);
-        parts.push(match (p.mode, is_rec) {
-            (ParamMode::Edit, _) => format!("{t} *restrict {pname}"),
-            (ParamMode::Read, true) => format!("const {t} *restrict {pname}"),
-            _ => format!("{t} {pname}"),
-        });
-    }
-    Ok(parts.join(", "))
-}
-
-fn emit_c_match_arm(
-    out: &mut String,
-    arm: &MatchArm,
-    scr: (&str, &TypeExpr),
-    indent: usize,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-) -> Result<bool, EmitError> {
-    let (tmp, scr_ty) = scr;
-    let pad = " ".repeat(indent);
-    let inner_pad = " ".repeat(indent + 4);
-    let saved_locals = st.locals.clone();
-    let saved_r = st.record_ptrs.clone();
-    let saved_s = st.scalar_ptrs.clone();
-    let mut is_wildcard = false;
-
-    match &arm.pattern {
-        Pattern::Wildcard => {
-            is_wildcard = true;
-            let _ = writeln!(out, "{pad}default: {{");
-        }
-        Pattern::Bool(b) => {
-            let _ = writeln!(out, "{pad}case {}: {{", i32::from(*b));
-        }
-        Pattern::Int(n) => {
-            let lit = c_int_lit_typed(*n, ctx.int_width(scr_ty))?;
-            let _ = writeln!(out, "{pad}case {lit}: {{");
-        }
-        Pattern::Variant { name, bindings } => {
-            let (ch, variant) = ctx.resolve_variant_pattern(scr_ty, name, TARGET)?;
-            let cname = c_ident(&ch.name);
-            let vname = c_ident(name);
-            if choice_has_payload(ch) {
-                let _ = writeln!(out, "{pad}case {cname}_TAG_{vname}: {{");
-                for (bname, field) in bindings.iter().zip(variant.fields.iter()) {
-                    if bname == "_" {
-                        continue;
-                    }
-                    st.record_ptrs.remove(bname.as_str());
-                    st.scalar_ptrs.remove(bname.as_str());
-                    st.locals.insert(bname.clone(), field.ty.clone());
-                    let decl = c_decl(&field.ty, bname, ctx, uses)?;
-                    let cb = c_ident(bname);
-                    let cf = c_ident(&field.name);
-                    if matches!(ctx.resolve_base(&field.ty), TypeExpr::Array { .. }) {
-                        uses.uses_memcpy = true;
-                        let _ = writeln!(
-                            out,
-                            "{inner_pad}{decl}; memcpy({cb}, {tmp}.data.{vname}.{cf}, sizeof({cb})); (void){cb};"
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "{inner_pad}{decl} = {tmp}.data.{vname}.{cf}; (void){cb};"
-                        );
-                    }
-                }
-            } else {
-                let _ = writeln!(out, "{pad}case {cname}_{vname}: {{");
-            }
-        }
-    }
-
-    for s in &arm.body {
-        emit_c_stmt(out, s, indent + 4, ctx, st, uses)?;
-    }
-    st.locals = saved_locals;
-    st.record_ptrs = saved_r;
-    st.scalar_ptrs = saved_s;
-    if !matches!(arm.body.last(), Some(Stmt::Return { .. })) {
-        let _ = writeln!(out, "{inner_pad}break;");
-    }
-    let _ = writeln!(out, "{pad}}}");
-    Ok(is_wildcard)
-}
-
-// @sace-calls flush
-pub fn emit_c_match(
-    out: &mut String,
-    scrutinee: &Expr,
-    arms: &[MatchArm],
-    indent: usize,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    let scr_ty = ctx
-        .infer_expr_type(scrutinee, &st.locals)
-        .ok_or_else(|| unsupported(TARGET, "match on unknown scrutinee type"))?;
-    let scr_c = c_type(&scr_ty, ctx, uses)?;
-    let mut setup = CSetup::default();
-    let scr_expr = emit_c_expr(scrutinee, Some(&scr_ty), ctx, st, uses, &mut setup)?;
-    setup.flush(out, &pad);
-    let tmp = format!("sal_m{}", st.tmp_counter);
-    st.tmp_counter += 1;
-    let _ = writeln!(out, "{pad}{scr_c} {tmp} = {scr_expr};");
-    let sw_expr = match ctx.resolve_base(&scr_ty) {
-        TypeExpr::Named(n) if n == "Bool" => format!("(int)({tmp})"),
-        TypeExpr::Named(n) if ctx.choices.get(n).is_some_and(choice_has_payload) => {
-            format!("{tmp}.tag")
-        }
-        _ => tmp.clone(),
-    };
-    let _ = writeln!(out, "{pad}switch ({sw_expr}) {{");
-    let mut has_wildcard = false;
-    // @sace-calls enter_switch
-    st.loops.enter_switch();
-    for arm in arms {
-        if emit_c_match_arm(out, arm, (&tmp, &scr_ty), indent + 4, ctx, st, uses)? {
-            has_wildcard = true;
-        }
-    }
-    // @sace-calls leave_switch
-    st.loops.leave_switch();
-    if !has_wildcard {
-        if uses.fault_flag {
-            let ret_c = c_type(st.ret_ty, ctx, uses)?;
-            if ret_c == "void" {
-                let _ = writeln!(out, "{pad}    default: {{ sal_fault = 1; sal_fault_code = 4; return; }}");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{pad}    default: {{ sal_fault = 1; sal_fault_code = 4; return ({ret_c}){{0}}; }}"
-                );
-            }
-        } else {
-            uses.uses_abort = true;
-            let _ = writeln!(out, "{pad}    default: abort();");
-        }
-    }
-    let _ = writeln!(out, "{pad}}}");
-    Ok(())
-}
-
-// @sace-calls strip_outer_parens emit_c_return flush emit_c_discard
-fn emit_c_stmt(
-    out: &mut String,
-    stmt: &Stmt,
-    indent: usize,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    match stmt {
-        Stmt::Let { name, ty, value, .. } if name == "_" => {
-            emit_c_discard(out, ty.as_ref(), value, &pad, ctx, st, uses)?;
-        }
-        Stmt::Let { .. } => c_p111::emit_c_let(out, stmt, &pad, ctx, st, uses)?,
-        Stmt::Assign { target, value, .. } => c_p111::emit_c_assign(out, target, value, &pad, ctx, st, uses)?,
-        Stmt::If { cond, then_body, else_body, .. } => {
-            let bt = TypeExpr::named("Bool");
-            let mut setup = CSetup::default();
-            let c = emit_c_expr(cond, Some(&bt), ctx, st, uses, &mut setup)?;
-            setup.flush(out, &pad);
-            let _ = writeln!(out, "{pad}if ({}) {{", strip_outer_parens(&c));
-            let (saved_l, saved_r, saved_s) = (st.locals.clone(), st.record_ptrs.clone(), st.scalar_ptrs.clone());
-            for s in then_body { emit_c_stmt(out, s, indent + 4, ctx, st, uses)?; }
-            (st.locals, st.record_ptrs, st.scalar_ptrs) = (saved_l.clone(), saved_r.clone(), saved_s.clone());
-            if !else_body.is_empty() {
-                let _ = writeln!(out, "{pad}}} else {{");
-                for s in else_body { emit_c_stmt(out, s, indent + 4, ctx, st, uses)?; }
-                (st.locals, st.record_ptrs, st.scalar_ptrs) = (saved_l, saved_r, saved_s);
-            }
-            let _ = writeln!(out, "{pad}}}");
-        }
-        Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` range without an integer type")),
-        Stmt::Break(_) | Stmt::Continue(_) => c_p111::emit_c_jump(out, matches!(stmt, Stmt::Break(_)), &pad, st)?,
-        Stmt::While { cond, body, .. } => c_p111::emit_c_while(out, cond, body, indent, ctx, st, uses)?,
-        Stmt::Return { value, .. } => {
-            emit_c_return(out, value.as_ref(), indent, ctx, st, uses)?;
-        }
-        Stmt::Expr { expr, .. } => {
-            let mut setup = CSetup::default();
-            let rendered = emit_c_expr(expr, None, ctx, st, uses, &mut setup)?;
-            setup.flush(out, &pad);
-            let _ = writeln!(out, "{pad}{rendered};");
-        }
-        Stmt::Match { scrutinee, arms, .. } => {
-            emit_c_match(out, scrutinee, arms, indent, ctx, st, uses)?;
-        }
-    }
-    Ok(())
-}
-
-fn emit_c_choice(
-    out: &mut String,
-    c: &ChoiceDecl,
-    ctx: &EmitContext,
-    uses: &mut CUses,
-) -> Result<(), EmitError> {
-    let cname = c_ident(&c.name);
-    if !choice_has_payload(c) {
-        let _ = writeln!(out, "typedef enum {{");
-        for v in &c.variants {
-            let _ = writeln!(out, "    {cname}_{},", c_ident(&v.name));
-        }
-        let _ = writeln!(out, "}} {cname};\n");
-        return Ok(());
-    }
-    let _ = writeln!(out, "typedef enum {{");
-    for (idx, v) in c.variants.iter().enumerate() {
-        let _ = writeln!(out, "    {cname}_TAG_{} = {idx},", c_ident(&v.name));
-    }
-    let _ = writeln!(out, "}} {cname}_Tag;\n");
-    let _ = writeln!(out, "typedef struct {{\n    {cname}_Tag tag;\n    union {{");
-    for v in &c.variants {
-        if v.fields.is_empty() {
+        let Some(c) = mir.choices.get(name) else { continue };
+        out.push_str("typedef enum {\n");
+        if !c.variants.iter().any(|v| !v.fields.is_empty()) {
+            c.variants.iter().for_each(|v| { let _ = writeln!(out, "    {cname}_{},", c_name(&v.name)); });
+            let _ = writeln!(out, "}} {cname};\n");
             continue;
         }
-        let _ = writeln!(out, "        struct {{");
-        for f in &v.fields {
-            let _ = writeln!(out, "            {};", c_decl(&f.ty, &f.name, ctx, uses)?);
+        c.variants.iter().for_each(|v| { let _ = writeln!(out, "    {cname}_TAG_{} = {},", c_name(&v.name), v.tag); });
+        let _ = writeln!(out, "}} {cname}_Tag;\n\ntypedef struct {{\n    {cname}_Tag tag;\n    union {{");
+        for v in c.variants.iter().filter(|v| !v.fields.is_empty()) {
+            out.push_str("        struct {\n");
+            for f in &v.fields {
+                let _ = writeln!(out, "            {};", c_decl(&f.ty, &c_ident(&f.name), uses)?);
+            }
+            let _ = writeln!(out, "        }} {};", c_name(&v.name));
         }
-        let _ = writeln!(out, "        }} {};", c_ident(&v.name));
+        let _ = writeln!(out, "    }} data;\n}} {cname};\n");
     }
-    let _ = writeln!(out, "    }} data;\n}} {cname};\n");
+    for (name, ty) in &mir.units {
+        let _ = writeln!(out, "typedef {} {}; /* compile-time unit erased */", c_type(ty, uses)?, c_name(name));
+    }
     Ok(())
 }
 
-fn emit_c_fn(
-    out: &mut String,
-    f: &FnDecl,
-    ctx: &EmitContext,
-    uses: &mut CUses,
-) -> Result<(), EmitError> {
-    // @sace-calls lower_fn_contracts
-    // @sace-calls stmts_always_returns
-    let ret = c_type(&f.sig.ret, ctx, uses)?;
-    let params = c_param_list(&f.sig, ctx, uses)?;
-    let lc = lower_fn_contracts(f, "sal_old_", "sal_res");
-    let mut state = CFnState {
-        record_ptrs: BTreeSet::new(),
-        scalar_ptrs: BTreeSet::new(),
-        locals: BTreeMap::new(),
-        ret_ty: &f.sig.ret,
-        tmp_counter: 0,
-        ensures: &lc.ensures,
-        result_name: &lc.result_name,
-        loops: c_p111::CLoops::default(),
-    };
-    for p in &f.sig.params {
-        state.locals.insert(p.name.clone(), p.ty.clone());
-        let is_arr = matches!(ctx.resolve_base(&p.ty), TypeExpr::Array { .. });
-        let is_rec = ctx.is_record_type(&p.ty);
-        if is_rec && matches!(p.mode, ParamMode::Edit | ParamMode::Read) {
-            state.record_ptrs.insert(p.name.as_str());
-        } else if !is_rec && !is_arr && p.mode == ParamMode::Edit {
-            state.scalar_ptrs.insert(p.name.as_str());
-        }
+/// The `--header` text: includes, the `SalDecimal` / view typedefs and fault flag it needs,
+/// then `body` (types and prototypes).
+fn header(body: &str, uses: &CUses, opts: CEmitOptions) -> String {
+    let mut hdr = String::with_capacity(body.len() + 256);
+    hdr.push_str("/* Generated by SAL Stage 0 — C11 public header */\n#pragma once\n#include <stdint.h>\n#include <stdbool.h>\n\n");
+    if uses.uses_decimal {
+        hdr.push_str(
+            "__extension__ typedef __int128 sal_i128;\n\
+             __extension__ typedef unsigned __int128 sal_u128;\n\
+             typedef struct { sal_i128 mantissa; uint8_t scale; } SalDecimal;\n\n",
+        );
     }
-    let _ = writeln!(out, "{ret} {}({params}) {{", c_ident(&f.sig.name));
-    if !lc.requires.is_empty() || !lc.old_bindings.is_empty() {
-        emit_c_entry_contracts(out, &lc, ctx, &mut state, uses)?;
+    for typedef in &uses.slice_typedefs {
+        hdr.push_str(typedef);
+        hdr.push('\n');
     }
-    for s in &f.body {
-        emit_c_stmt(out, s, 4, ctx, &mut state, uses)?;
+    if opts.fault_flag {
+        hdr.push_str("extern int sal_fault;\nextern int sal_fault_code;\n\n");
     }
-    if ctx.resolve_base(&f.sig.ret) == &TypeExpr::named("Unit")
-        && !lc.ensures.is_empty()
-        && !stmts_always_returns(&f.body)
-    {
-        emit_c_contract_checks(out, &lc.ensures, 4, ctx, &mut state, uses)?;
-    }
-    out.push_str("}\n\n");
-    Ok(())
+    hdr.push_str(body);
+    hdr
 }
 
-pub fn emit_with_options(
-    items: &[&Item],
-    ctx: &EmitContext,
-    opts: CEmitOptions,
-) -> Result<String, EmitError> {
-    if let Some(Item::Interface(i)) = items.iter().copied().find(|i| matches!(i, Item::Interface(_))) {
-        return Err(unsupported(TARGET, format!("interface `{}`", i.name)));
-    }
-    let mut uses = CUses {
-        fault_flag: opts.fault_flag,
-        ..CUses::default()
-    };
+/// The C11 source (or header) of a gated `SAL-MIR` module.
+// @sace-calls emit_types
+// @sace-calls mir_hash_use
+// @sace-calls extern_symbol
+// @sace-calls c_ident
+// @sace-calls c_type
+// @sace-calls param_list
+// @sace-calls c_name
+// @sace-calls header
+// @sace-calls emit_fn
+// @sace-calls emit_c_preamble
+fn emit_mir(mir: &MirModule, opts: CEmitOptions) -> Result<String, EmitError> {
+    let mut uses = CUses { fault_flag: opts.fault_flag, ..CUses::default() };
     let mut body = String::new();
-    // @sace-calls types_in_dependency_order
-    for item in types_in_dependency_order(items, TARGET)? {
-        match item {
-            Item::Unit(u) => {
-                let base = c_type(&u.base, ctx, &mut uses)?;
-                let _ = writeln!(body, "typedef {base} {}; /* compile-time unit erased */", c_ident(&u.name));
-            }
-            Item::Record(r) => {
-                let _ = writeln!(body, "typedef struct {{");
-                if r.fields.is_empty() { body.push_str("    uint8_t _empty;\n"); }
-                for f in &r.fields {
-                    let _ = writeln!(body, "    {};", c_decl(&f.ty, &f.name, ctx, &mut uses)?);
-                }
-                let _ = writeln!(body, "}} {};\n", c_ident(&r.name));
-            }
-            Item::Choice(c) => emit_c_choice(&mut body, c, ctx, &mut uses)?,
-            _ => {}
-        }
-    }
-    // The structural-hash externs are stripped from `items`; `sal_rt_dec_hash` is defined here,
-    // after the record typedefs and once `SalDecimal` is in the preamble.
-    if !opts.emit_header && ctx.functions.contains_key(super::p112::DEC_HASH) {
+    emit_types(mir, &mut uses, &mut body)?;
+    // `sal_rt_dec_hash` follows the typedefs, once `SalDecimal` is in the preamble.
+    if !opts.emit_header && mir_hash_use(mir).dec {
         uses.uses_decimal = true;
-        body.push_str(super::p112::C_DEC_HASH);
+        body.push_str(C_DEC_HASH);
     }
-    for &item in items {
-        if let Item::ExternFn(sig) = item {
-            let (ret, params) = (c_type(&sig.ret, ctx, &mut uses)?, c_param_list(sig, ctx, &mut uses)?);
-            let _ = writeln!(body, "extern {ret} {}({params});\n", c_ident(&sig.name));
-        } else if let Item::Fn(f) = item {
-            let (ret, params) = (c_type(&f.sig.ret, ctx, &mut uses)?, c_param_list(&f.sig, ctx, &mut uses)?);
-            let _ = writeln!(body, "{ret} {}({params});", c_ident(&f.sig.name));
-        }
+    let mut externs: Vec<_> = mir.externs.iter().filter(|e| !HASH_EXTERNS.contains(&e.name.as_str())).collect();
+    externs.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in externs {
+        let (ret, params) = (c_type(&e.ret, &mut uses)?, param_list(&e.params, &mut uses)?);
+        let _ = writeln!(body, "extern {ret} {}({params});\n", c_ident(extern_symbol(&e.name)));
+    }
+    let mut fns: Vec<&MirFunction> = mir.functions.iter().collect();
+    fns.sort_by(|a, b| a.name.cmp(&b.name));
+    for f in &fns {
+        let (ret, params) = (c_type(&f.ret, &mut uses)?, param_list(&f.params, &mut uses)?);
+        let _ = writeln!(body, "{ret} {}({params});", c_name(&f.name));
     }
     if opts.emit_header {
-        let mut hdr = String::with_capacity(body.len() + 256);
-        hdr.push_str(
-            "/* Generated by SAL Stage 0 — C11 public header */\n\
-             #pragma once\n\
-             #include <stdint.h>\n\
-             #include <stdbool.h>\n\n",
-        );
-        if uses.uses_decimal {
-            hdr.push_str(
-                "__extension__ typedef __int128 sal_i128;\n\
-                 __extension__ typedef unsigned __int128 sal_u128;\n\
-                 typedef struct { sal_i128 mantissa; uint8_t scale; } SalDecimal;\n\n",
-            );
-        }
-        for typedef in &uses.slice_typedefs {
-            hdr.push_str(typedef);
-            hdr.push('\n');
-        }
-        if opts.fault_flag {
-            hdr.push_str("extern int sal_fault;\nextern int sal_fault_code;\n\n");
-        }
-        hdr.push_str(&body);
-        return Ok(hdr);
+        return Ok(header(&body, &uses, opts));
     }
-    for &item in items {
-        if let Item::Fn(f) = item { emit_c_fn(&mut body, f, ctx, &mut uses)?; }
+    body.push('\n');
+    for f in fns {
+        emit_fn(mir, f, &mut uses, &mut body)?;
     }
     let mut out = String::with_capacity(body.len() + 512);
     emit_c_preamble(&mut out, &uses);
@@ -412,6 +199,58 @@ pub fn emit_with_options(
     Ok(out)
 }
 
-pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
-    emit_with_options(items, ctx, CEmitOptions::default())
+/// `asSlice` must borrow a variable or field: a view over a temporary array would keep a
+/// pointer into an expired compound literal (same diagnostic as the other view emitters).
+// @sace-calls walk_fn
+// @sace-calls require_view_place
+// @sace-calls require_view_place
+fn check_view_places(module: &Module) -> Result<(), EmitError> {
+    let mut found = Ok(());
+    for item in &module.items {
+        if let Item::Fn(f) = item {
+            walk_fn(f, &mut |node| {
+                if let (Ok(()), Node::Expr(Expr::Call { callee, args, .. })) = (&found, node)
+                    && callee == "asSlice"
+                    && let Some(array) = args.first()
+                {
+                    found = require_view_place(TARGET, &array.expr);
+                }
+            });
+        }
+    }
+    found
+}
+
+/// Names the heap runtime in [`gate_mir`] denials of `Own<T>` boxes, typed containers and
+/// their builtins, and `StrSlice` views (the diagnostic every source emitter shares).
+fn heap_note(e: EmitError) -> EmitError {
+    let EmitError::Unsupported { target, construct } = e;
+    let heap = ["Own<T>", "runtime containers", "runtime builtin", "StrSlice"].iter().any(|k| construct.contains(k));
+    let construct = if heap { format!("{construct}: Own boxes, typed containers and StrSlice views need the SAL heap runtime, which C11 does not link") } else { construct };
+    EmitError::Unsupported { target, construct }
+}
+
+/// Emit `module` as C11 (`emit::emit_c_with_options` / `emit::emit_module` dispatch here).
+// @sace-calls check_view_places
+// @sace-calls lower_for_emit
+// @sace-calls types_in_dependency_order
+// @sace-calls gate_mir
+// @sace-calls heap_note
+// @sace-calls emit_mir
+// @sace-calls mir_hash_use
+// @sace-calls attach_hash_helpers
+pub fn emit_c_from_module(module: &Module, opts: CEmitOptions) -> Result<String, EmitError> {
+    check_view_places(module)?;
+    // Cyclic by-value types fail closed as `cyclic type`; recursion through `Own<T>` or a
+    // container reaches the heap-runtime diagnostic of the gate first.
+    let items: Vec<&Item> = module.items.iter().collect();
+    let mir = match lower_for_emit(module, TARGET) {
+        Ok(mir) => mir,
+        Err(e) => return Err(types_in_dependency_order(&items, TARGET).err().unwrap_or(e)),
+    };
+    gate_mir(&mir, TARGET, &C_FEATURES).map_err(heap_note)?;
+    types_in_dependency_order(&items, TARGET)?;
+    let code = emit_mir(&mir, opts).map_err(heap_note)?;
+    let hash = mir_hash_use(&mir);
+    Ok(attach_hash_helpers(TARGET, code, HashUse { mix: hash.mix && !opts.emit_header, ..hash }))
 }

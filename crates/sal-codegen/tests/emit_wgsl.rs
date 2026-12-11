@@ -40,10 +40,12 @@ end\n";
     let wgsl = check_and_emit(src);
     assert!(wgsl.contains("alias Meters = f32;"), "{wgsl}");
     assert!(wgsl.contains("struct Vec3 {\n    x: f32,\n    y: f32,\n    z: f32,\n}"), "{wgsl}");
-    assert!(wgsl.contains("struct Transform {\n    pos: Vec3,\n    scale: Meters,\n}"), "{wgsl}");
+    // SAL-MIR resolves `unit` fields to their base scalar; the alias is still declared.
+    assert!(wgsl.contains("struct Transform {\n    pos: Vec3,\n    scale: f32,\n}"), "{wgsl}");
     assert!(wgsl.contains("fn dotProduct(a: Vec3, b: Vec3) -> f32 {"), "{wgsl}");
     assert!(wgsl.contains("fn sumVec4(v: array<f32, 4>) -> f32 {"), "{wgsl}");
-    assert!(wgsl.contains("u32(4)"), "{wgsl}");
+    // `arrayLength(v) as UInt32` folds to the constant length with its explicit `u` suffix.
+    assert!(wgsl.contains("let n: u32 = 4u;"), "{wgsl}");
     assert!(wgsl.contains("f32(n)"), "{wgsl}");
     assert!(wgsl.contains("Vec3("), "{wgsl}");
     assert!(!wgsl.contains("sal_fault"), "pure f32 module should not emit checked-int helpers:\n{wgsl}");
@@ -146,7 +148,8 @@ end\n";
         "sal_mul_i32(d, b)",
         "sal_div_i32(p, b)",
         "sal_rem_i32(q, b)",
-        "sal_add_i32(1000, 2000)",
+        // SAL-MIR folds the non-overflowing constant sum; `a + b` above still uses the helper.
+        "let ov: i32 = 3000;",
         "let mn: i32 = -2147483648;",
         "sal_neg_i32(r)",
         "sal_add_u32(a, b)",
@@ -380,7 +383,7 @@ end
         wgsl.contains(concat!(
             "    var sal_temp0: bool = flag;\n",
             "    if (sal_temp0) {\n",
-            "        sal_temp0 = (sal_div_i32(i32(1), 0) == 0);\n",
+            "        sal_temp0 = (sal_div_i32(1, 0) == 0);\n",
             "    }\n",
         )),
         "{wgsl}",

@@ -1,6 +1,6 @@
 //! Phase 1.1.1 intrinsics in `SAL-MIR`: fixed-size array literals and `arrayGet` /
 //! `arraySet` / `arrayLength`, bitwise operators with checked shift counts, `rotateLeft` /
-//! `rotateRight`, and `assert` / `assertEq` (both trap with `TRAP_CONTRACT`).
+//! `rotateRight`, and `assert` / `assertEq` (both trap with `TRAP_ASSERT`).
 //!
 //! Every operand is evaluated exactly once, left to right: `assertEq` binds both sides to
 //! temporaries before its structural `!=` test, `arraySet` evaluates index then value before
@@ -9,7 +9,7 @@
 use super::branch::truth;
 use super::lower::{FnLower, not};
 use super::stmt::lowered_ends;
-use super::{MirArm, MirBinding, MirError, MirExpr, MirExprKind, MirPattern, MirPlace, MirStmt, MirType, TRAP_CONTRACT};
+use super::{MirArm, MirBinding, MirError, MirExpr, MirExprKind, MirPattern, MirPlace, MirStmt, MirType, TRAP_ASSERT};
 use sal_core::ast::{BinOp, CallArg, Expr, UnaryOp};
 use sal_core::builtins::lookup_builtin;
 use sal_core::numeric::IntWidth;
@@ -144,7 +144,7 @@ impl FnLower<'_, '_> {
                 if cond.ty != MirType::Bool {
                     return self.err(format!("`assert` expects Bool, got {:?}", cond.ty));
                 }
-                self.pre.push(MirStmt::TrapIf { cond: not(cond), code: TRAP_CONTRACT });
+                self.pre.push(MirStmt::TrapIf { cond: not(cond), code: TRAP_ASSERT });
                 unit()
             }
             ("assertEq", [l, r]) => self.lower_assert_eq(&l.expr, &r.expr)?,
@@ -268,7 +268,7 @@ impl FnLower<'_, '_> {
         }
         let (a, b) = (self.spill_value(a), self.spill_value(b));
         let cond = self.not_equal(&a, &b)?;
-        self.pre.push(MirStmt::TrapIf { cond, code: TRAP_CONTRACT });
+        self.pre.push(MirStmt::TrapIf { cond, code: TRAP_ASSERT });
         Ok(unit())
     }
 

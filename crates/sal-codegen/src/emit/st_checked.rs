@@ -1,7 +1,10 @@
-use super::super::contracts::LoweredContracts;
-use super::super::{EmitContext, EmitError, unsupported};
-use super::st_expr::{st_infer_ty, st_type};
-use sal_core::ast::{FnDecl, Pattern, Stmt, TypeExpr};
+//! Structured Text identifiers, `SAL-MIR` type mapping, and the checked-arithmetic helper
+//! `FUNCTION`s (overflow 1, division by zero 2, cast 3) raising `SAL_FAULT` / `SAL_FAULT_CODE`.
+
+#![forbid(unsafe_code)]
+
+use super::super::{EmitError, unsupported};
+use crate::mir::MirType;
 use sal_core::numeric::IntWidth;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -47,6 +50,7 @@ pub fn st_ident(name: &str) -> String {
     }
 }
 
+// @sace-calls st_ident
 pub fn st_register_unique(
     seen: &mut BTreeSet<String>,
     raw: &str,
@@ -60,6 +64,72 @@ pub fn st_register_unique(
         ));
     }
     Ok(escaped)
+}
+
+/// `true` for the emitter's own variable names (`SAL_FAULT*`, `SAL_RES`, `SAL_TEMP_*`, `SAL_OLD_*`).
+pub fn st_reserved(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(upper.as_str(), "SAL_FAULT" | "SAL_FAULT_CODE" | "SAL_RES")
+        || upper.starts_with("SAL_TEMP_")
+        || upper.starts_with("SAL_OLD_")
+}
+
+/// A valid ST identifier for a mangled / synthetic `SAL-MIR` name: every run of characters
+/// outside `[A-Za-z0-9]` becomes one `_` (IEC forbids `__`), with no leading / trailing `_`.
+pub fn st_sanitize(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            text.push(ch);
+        } else if !text.is_empty() && !text.ends_with('_') {
+            text.push('_');
+        }
+    }
+    let text = text.trim_end_matches('_');
+    if text.is_empty() || text.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("sal_{text}")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Module-wide ST names: `SAL-MIR` record / choice name -> `TYPE`, function name -> `FUNCTION`.
+pub struct StGlobals {
+    pub types: BTreeMap<String, String>,
+    pub fns: BTreeMap<String, String>,
+}
+
+impl StGlobals {
+    pub fn type_name(&self, name: &str) -> Result<&str, EmitError> {
+        self.types.get(name).map(String::as_str).ok_or_else(|| unsupported(TARGET, format!("type `{name}`")))
+    }
+
+    pub fn fn_name(&self, name: &str) -> Result<&str, EmitError> {
+        self.fns.get(name).map(String::as_str).ok_or_else(|| unsupported(TARGET, format!("call to `{name}`")))
+    }
+}
+
+/// The ST type of a `SAL-MIR` value type (`Unit` is not a value type; see [`st_return_type`]).
+// @sace-calls type_name
+// @sace-calls st_int_width
+pub fn st_type(ty: &MirType, g: &StGlobals) -> Result<String, EmitError> {
+    Ok(match ty {
+        MirType::Int(w) => st_int_width(*w).to_string(),
+        MirType::Float32 => "REAL".to_string(),
+        MirType::Float64 => "LREAL".to_string(),
+        MirType::Bool => "BOOL".to_string(),
+        MirType::Record(n) | MirType::Choice(n) => g.type_name(n)?.to_string(),
+        MirType::Array(_, 0) => return Err(unsupported(TARGET, "zero-length Array")),
+        MirType::Array(elem, size) => format!("ARRAY[0..{}] OF {}", size - 1, st_type(elem, g)?),
+        MirType::Unit => return Err(unsupported(TARGET, "Unit value type")),
+        other => return Err(unsupported(TARGET, format!("type `{other:?}`"))),
+    })
+}
+
+/// `Unit` functions return a dummy `BOOL` (every ST `FUNCTION` has a result).
+// @sace-calls st_type
+pub fn st_return_type(ty: &MirType, g: &StGlobals) -> Result<String, EmitError> {
+    if *ty == MirType::Unit { Ok("BOOL".to_string()) } else { st_type(ty, g) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -76,8 +146,7 @@ pub enum StHelper {
 
 pub struct StModuleTracker {
     pub helpers: BTreeSet<StHelper>,
-    pub ctors: BTreeSet<String>,
-    /// Phase 1.1.1 helper `FUNCTION` sources (shift / rotate / index / assert).
+    /// Phase 1.1.1 helper `FUNCTION` sources (shift / rotate / index).
     pub p111: BTreeSet<String>,
 }
 
@@ -231,6 +300,7 @@ fn emit_div_mod_helper(out: &mut String, w: IntWidth, is_div: bool) {
     let _ = writeln!(out, "    {name} := a {op} b;\nEND_FUNCTION\n");
 }
 
+/// `-a`: traps on `MIN` (signed) or on any non-zero value (unsigned).
 fn emit_neg_helper(out: &mut String, w: IntWidth) {
     let ty = st_int_width(w);
     let name = format!("SAL_NEG_{ty}");
@@ -238,9 +308,15 @@ fn emit_neg_helper(out: &mut String, w: IntWidth) {
         out,
         "FUNCTION {name} : {ty}\nVAR_INPUT\n    a : {ty};\nEND_VAR\n{ST_FAULT_PARAMS}\n    {ST_FAULT_GUARD}"
     );
-    let _ = writeln!(out, "    IF a = {} THEN", st_min_lit(w));
-    emit_fault_ret(out, &name, 1, 8);
-    let _ = writeln!(out, "    END_IF;\n    {name} := -a;\nEND_FUNCTION\n");
+    if w.is_signed() {
+        let _ = writeln!(out, "    IF a = {} THEN", st_min_lit(w));
+        emit_fault_ret(out, &name, 1, 8);
+        let _ = writeln!(out, "    END_IF;\n    {name} := -a;\nEND_FUNCTION\n");
+    } else {
+        let _ = writeln!(out, "    IF a <> 0 THEN");
+        emit_fault_ret(out, &name, 1, 8);
+        let _ = writeln!(out, "    END_IF;\n    {name} := 0;\nEND_FUNCTION\n");
+    }
 }
 
 fn emit_int_cast_helper(out: &mut String, sw: IntWidth, dw: IntWidth) {
@@ -282,16 +358,20 @@ fn emit_float_cast_helper(out: &mut String, is_f32: bool, dst: IntWidth) {
         IntWidth::UInt32 => (">", "-1.0", "4294967296.0"),
         IntWidth::UInt64 => (">", "-1.0", "18446744073709551616.0"),
     };
+    // `TRUNC` is overloaded on its result type, and an untyped one defaults to `DINT` on many
+    // PLCs: assign it only to a 64-bit `LINT` / `ULINT` (the result itself, or `t`), then narrow
+    // the in-range value explicitly. (MatIEC's `LREAL_TO_*` round through the runtime's
+    // `iec_lib_fmod`, so they are not used.)
+    let wide = if dst.is_signed() { "LINT" } else { "ULINT" };
+    let vars = if dt == wide { String::new() } else { format!("\nVAR\n    t : {wide};\nEND_VAR") };
     let _ = writeln!(
         out,
-        "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {src};\nEND_VAR\n{ST_FAULT_PARAMS}\n    {ST_FAULT_GUARD}"
+        "FUNCTION {name} : {dt}\nVAR_INPUT\n    v : {src};\nEND_VAR\n{ST_FAULT_PARAMS}{vars}\n    {ST_FAULT_GUARD}"
     );
     let _ = writeln!(out, "    IF NOT ((v {lo_op} {lo}) AND (v < {hi})) THEN");
     emit_fault_ret(out, &name, 3, 8);
-    let _ = writeln!(
-        out,
-        "    END_IF;\n    {name} := TRUNC(v);\nEND_FUNCTION\n"
-    );
+    let assign = if dt == wide { format!("{name} := TRUNC(v);") } else { format!("t := TRUNC(v);\n    {name} := {wide}_TO_{dt}(t);") };
+    let _ = writeln!(out, "    END_IF;\n    {assign}\nEND_FUNCTION\n");
 }
 
 pub fn emit_st_checked_helpers(out: &mut String, used: &BTreeSet<StHelper>) {
@@ -310,119 +390,4 @@ pub fn emit_st_checked_helpers(out: &mut String, used: &BTreeSet<StHelper>) {
             StHelper::FloatToInt { is_f32, dst } => emit_float_cast_helper(out, is_f32, dst),
         }
     }
-}
-
-pub fn emit_st_record_ctors(
-    out: &mut String,
-    ctors: &BTreeSet<String>,
-    ctx: &EmitContext,
-) -> Result<(), EmitError> {
-    for rname in ctors {
-        let Some(rec) = ctx.records.get(rname) else {
-            continue;
-        };
-        let fn_name = format!("SAL_MK_{rname}");
-        let rty = st_ident(rname);
-        let _ = writeln!(out, "FUNCTION {fn_name} : {rty}\nVAR_INPUT");
-        for f in &rec.fields {
-            let ft = st_type(&f.ty, ctx)?;
-            let fname = st_ident(&f.name);
-            let _ = writeln!(out, "    {fname} : {ft};");
-        }
-        out.push_str("END_VAR\n");
-        for f in &rec.fields {
-            let fname = st_ident(&f.name);
-            let _ = writeln!(out, "    {fn_name}.{fname} := {fname};");
-        }
-        out.push_str("END_FUNCTION\n\n");
-    }
-    Ok(())
-}
-
-pub fn collect_st_locals(
-    stmts: &[Stmt],
-    ctx: &EmitContext,
-    locals: &mut BTreeMap<String, TypeExpr>,
-    seen: &mut BTreeSet<String>,
-    decls: &mut Vec<(String, String)>,
-) -> Result<(), EmitError> {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let {
-                name, ty, value, ..
-            } => {
-                let escaped = st_register_unique(seen, name, "local")?;
-                if let Some(t) = ty {
-                    let _ = st_type(t, ctx)?;
-                }
-                let var_ty = match ty {
-                    Some(t) => t.clone(),
-                    None => st_infer_ty(value, None, ctx, locals)
-                        .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?,
-                };
-                let st_ty = st_type(&var_ty, ctx)?;
-                decls.push((escaped, st_ty));
-                locals.insert(name.clone(), var_ty);
-            }
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_st_locals(then_body, ctx, locals, seen, decls)?;
-                collect_st_locals(else_body, ctx, locals, seen, decls)?;
-            }
-            Stmt::While { body, .. } => collect_st_locals(body, ctx, locals, seen, decls)?,
-            Stmt::ForRange { .. } => return Err(unsupported(TARGET, "`for` loops")),
-            Stmt::Break(_) | Stmt::Continue(_) => {}
-            Stmt::Match { arms, .. } => {
-                for arm in arms {
-                    if let Pattern::Variant { name, bindings } = &arm.pattern
-                        && !bindings.is_empty()
-                    {
-                        return Err(unsupported(
-                            TARGET,
-                            format!("choice variant `{name}` with payload bindings"),
-                        ));
-                    }
-                    collect_st_locals(&arm.body, ctx, locals, seen, decls)?;
-                }
-            }
-            Stmt::Assign { .. } | Stmt::Return { .. } | Stmt::Expr { .. } => {}
-        }
-    }
-    Ok(())
-}
-
-pub fn prepare_st_contract_locals(
-    f: &FnDecl,
-    ret_st: &str,
-    lc: &LoweredContracts,
-    ctx: &EmitContext,
-    locals: &mut BTreeMap<String, TypeExpr>,
-    local_decls: &mut Vec<(String, String)>,
-) -> Result<(), EmitError> {
-    for name in std::iter::once(&f.sig.name).chain(locals.keys()) {
-        let upper = name.to_ascii_uppercase();
-        if matches!(upper.as_str(), "SAL_FAULT" | "SAL_FAULT_CODE" | "SAL_RES")
-            || upper.starts_with("SAL_TEMP_")
-            || upper.starts_with("SAL_OLD_")
-        {
-            return Err(unsupported(TARGET, format!("reserved ST name `{name}`")));
-        }
-    }
-    for (old_name, old_expr) in &lc.old_bindings {
-        let old_ty = st_infer_ty(old_expr, None, ctx, locals).ok_or_else(|| {
-            unsupported(TARGET, format!("untyped old(...) expression `{old_name}`"))
-        })?;
-        let old_st_ty = st_type(&old_ty, ctx)?;
-        local_decls.push((old_name.clone(), old_st_ty));
-        locals.insert(old_name.clone(), old_ty);
-    }
-    let is_unit = ctx.resolve_base(&f.sig.ret) == &TypeExpr::named("Unit");
-    if !lc.ensures.is_empty() && !is_unit {
-        local_decls.push(("SAL_RES".to_string(), ret_st.to_string()));
-        locals.insert("SAL_RES".to_string(), f.sig.ret.clone());
-    }
-    Ok(())
 }

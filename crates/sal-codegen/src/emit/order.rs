@@ -1,5 +1,5 @@
 use super::{EmitError, unsupported};
-use sal_core::ast::{Expr, Item, Stmt, TypeExpr};
+use sal_core::ast::{Item, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn types_in_dependency_order<'a>(
@@ -14,22 +14,6 @@ pub(super) fn types_in_dependency_order<'a>(
         .filter(|item| matches!(item, Item::Unit(_) | Item::Record(_) | Item::Choice(_)))
         .map(|item| (item, item_type_dependencies(item)));
     dependency_order(declarations, target, "cyclic type")
-}
-
-pub(super) fn functions_in_dependency_order<'a>(
-    items: &[&'a Item],
-    target: &'static str,
-) -> Result<Vec<&'a Item>, EmitError> {
-    // @sace-calls collect_stmt_calls
-    let declarations = items.iter().copied().filter_map(|item| {
-        let Item::Fn(function) = item else {
-            return None;
-        };
-        let mut callees = BTreeSet::new();
-        collect_stmt_calls(&function.body, &mut callees);
-        Some((item, callees))
-    });
-    dependency_order(declarations, target, "recursive call")
 }
 
 // Kahn's algorithm picks the lexically first declaration among all ready nodes.
@@ -103,88 +87,4 @@ fn item_type_dependencies(item: &Item) -> BTreeSet<&str> {
         Item::Fn(_) | Item::ExternFn(_) | Item::Interface(_) | Item::Test(_) => {}
     }
     deps
-}
-
-fn collect_expr_calls<'a>(expr: &'a Expr, out: &mut BTreeSet<&'a str>) {
-    match expr {
-        Expr::IntLit(_, _)
-        | Expr::FloatLit(_, _, _)
-        | Expr::BoolLit(_, _)
-        | Expr::StrLit(_, _)
-        | Expr::Var(_, _) => {}
-        Expr::UnitWrap { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Unary { expr, .. }
-        | Expr::FieldAccess { base: expr, .. }
-        | Expr::Old { expr, .. }
-        | Expr::Try { expr, .. } => {
-            collect_expr_calls(expr, out);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_calls(lhs, out);
-            collect_expr_calls(rhs, out);
-        }
-        Expr::Call { callee, args, .. } => {
-            out.insert(callee.as_str());
-            args.iter().for_each(|a| collect_expr_calls(&a.expr, out));
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            collect_expr_calls(receiver, out);
-            args.iter().for_each(|a| collect_expr_calls(&a.expr, out));
-        }
-        // @sace-calls collect_stmt_calls
-        Expr::If { cond, then_body, else_body, .. } => {
-            collect_expr_calls(cond, out);
-            collect_stmt_calls(then_body, out);
-            collect_stmt_calls(else_body, out);
-        }
-        Expr::Match { scrutinee, arms, .. } => {
-            collect_expr_calls(scrutinee, out);
-            arms.iter().for_each(|arm| collect_stmt_calls(&arm.body, out));
-        }
-        Expr::ArrayLit { elements, .. } => elements.iter().for_each(|e| collect_expr_calls(e, out)),
-    }
-}
-
-fn collect_stmt_calls<'a>(stmts: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
-    // @sace-calls collect_expr_calls
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let { value, .. } => collect_expr_calls(value, out),
-            Stmt::Assign { target, value, .. } => {
-                collect_expr_calls(target, out);
-                collect_expr_calls(value, out);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_expr_calls(cond, out);
-                collect_stmt_calls(then_body, out);
-                collect_stmt_calls(else_body, out);
-            }
-            Stmt::While { cond, body, .. } => {
-                collect_expr_calls(cond, out);
-                collect_stmt_calls(body, out);
-            }
-            Stmt::ForRange { start, end, body, .. } => {
-                collect_expr_calls(start, out);
-                collect_expr_calls(end, out);
-                collect_stmt_calls(body, out);
-            }
-            Stmt::Break(_) | Stmt::Continue(_) => {}
-            Stmt::Match {
-                scrutinee, arms, ..
-            } => {
-                collect_expr_calls(scrutinee, out);
-                arms.iter().for_each(|a| collect_stmt_calls(&a.body, out));
-            }
-            Stmt::Return { value: Some(e), .. } | Stmt::Expr { expr: e, .. } => {
-                collect_expr_calls(e, out)
-            }
-            Stmt::Return { value: None, .. } => {}
-        }
-    }
 }

@@ -9,6 +9,9 @@
 //! runtime compares raw words: a `String` or `Float` key would compare by handle / bit pattern
 //! and diverge from the interpreter.
 //!
+//! `Own<T>` boxes are word-copied, cloned and freed by the native box runtime, so `T` may not
+//! hold (at any depth) a container, `Bytes`, an opaque handle, a view or a `Decimal`.
+//!
 //! An `asSlice` view of an inline array borrows the array's storage, so (defense in depth
 //! behind the checker) the array must be a named local place (never an rvalue or compiler
 //! temporary) and the view may not be stored into a local, or returned, beyond that local's scope.
@@ -41,10 +44,43 @@ fn key_problem(ty: &MirType) -> Option<String> {
     }
 }
 
+/// Why a value of `ty` cannot live inside an `Own` box (`None` if it can): containers, byte
+/// buffers, opaque handles, views and frame-scoped `Decimal128` handles, at any depth of nested
+/// records, choices, arrays and boxes. The box runtime copies, clones and frees words, so such
+/// a payload would alias or leak its runtime object. Every `Own<T>` in record / choice fields,
+/// signatures, locals and expressions reaches this check through [`verify_special_type`], so
+/// every backend fails closed.
+fn unboxable<'m>(module: &'m MirModule, ty: &'m MirType, seen: &mut Vec<&'m str>) -> Option<&'static str> {
+    match ty {
+        MirType::Decimal => Some("Decimal"),
+        MirType::Bytes => Some("Bytes"),
+        MirType::Handle => Some("runtime handle"),
+        MirType::StrSlice | MirType::Slice(_) => Some("borrowed view"),
+        MirType::Container(fam, _) if fam != "Id" => Some("container"),
+        MirType::Own(inner) | MirType::Array(inner, _) => unboxable(module, inner, seen),
+        MirType::Record(n) | MirType::Choice(n) if seen.contains(&n.as_str()) => None,
+        MirType::Record(n) => {
+            seen.push(n);
+            let found = module.records.get(n).into_iter().flat_map(|r| &r.fields).find_map(|f| unboxable(module, &f.ty, seen));
+            seen.pop();
+            found
+        }
+        MirType::Choice(n) => {
+            seen.push(n);
+            let mut fields = module.choices.get(n).into_iter().flat_map(|c| &c.variants).flat_map(|v| &v.fields);
+            let found = fields.find_map(|f| unboxable(module, &f.ty, seen));
+            seen.pop();
+            found
+        }
+        _ => None,
+    }
+}
+
 // @sace-calls word_problem
 // @sace-calls key_problem
 // @sace-calls verr
 // @sace-calls verify_type
+// @sace-calls unboxable
 /// Well-formedness of `Own<T>`, `Slice<T>`, `StrSlice` and typed container types.
 // @sace-calls contains_decimal
 pub(super) fn verify_special_type(module: &MirModule, ty: &MirType, scope: &str) -> Result<(), MirError> {
@@ -52,7 +88,10 @@ pub(super) fn verify_special_type(module: &MirModule, ty: &MirType, scope: &str)
         MirType::Own(inner) => {
             verify_type(module, inner, scope)?;
             if module.contains_decimal(inner) || module.holds_view(inner) {
-                return Err(verr(scope, format!("`Own<{inner:?}>` cannot box `Decimal` values or borrowed views")));
+                return Err(verr(scope, format!("`Own<{inner:?}>`: a `Decimal` value or borrowed view cannot be boxed")));
+            }
+            if let Some(what) = unboxable(module, inner, &mut Vec::new()) {
+                return Err(verr(scope, format!("`Own<{inner:?}>`: a {what} cannot be boxed by the native runtime yet")));
             }
             Ok(())
         }
@@ -86,6 +125,7 @@ pub(super) fn verify_special_type(module: &MirModule, ty: &MirType, scope: &str)
 // @sace-calls verr
 // @sace-calls sliced_array
 // @sace-calls place_root
+// @sace-calls verify_special_type
 /// `OwnNew` (`Own(T)` of a `T` operand), `Unbox` (`T` of an `Own(T)` operand), `DeepClone`
 /// (same owning type) and `View` (operand types per [`super::ViewOp::result_type`]).
 pub(super) fn verify_own_expr(ctx: &FnCtx<'_>, expr: &MirExpr) -> Result<(), MirError> {
@@ -96,6 +136,7 @@ pub(super) fn verify_own_expr(ctx: &FnCtx<'_>, expr: &MirExpr) -> Result<(), Mir
             if expr.ty != MirType::Own(Box::new(inner.ty.clone())) {
                 return Err(verr(scope, format!("`own` of {:?} annotated as {:?}", inner.ty, expr.ty)));
             }
+            verify_special_type(ctx.module, &expr.ty, scope)?;
         }
         MirExprKind::Unbox { boxed, .. } => {
             verify_expr(ctx, boxed)?;

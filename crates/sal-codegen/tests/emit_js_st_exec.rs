@@ -246,8 +246,8 @@ function checkedMath(a: Int8, b: Int8, w: Int16, u: UInt8) returns Int\n  effect
     // CASE ... OF for Choice, Bool, and Int with ELSE
     assert!(st.contains("CASE m OF"), "missing choice CASE:\n{st}");
     assert!(st.contains("Idle:"), "missing choice arm:\n{st}");
-    assert!(st.contains("CASE flag OF"), "missing bool CASE:\n{st}");
-    assert!(st.contains("TRUE:"), "missing TRUE arm:\n{st}");
+    assert!(st.contains("IF flag THEN"), "missing bool IF:\n{st}");
+    assert!(!st.contains("CASE flag OF"), "BOOL is not a CASE selector:\n{st}");
     assert!(st.contains("CASE n OF"), "missing int CASE:\n{st}");
     assert!(st.contains("END_CASE;"), "missing END_CASE:\n{st}");
 

@@ -1,449 +1,396 @@
-use super::c_ops::{c_decimal_lit, c_ident, c_int_lit_typed, emit_c_call, emit_c_cast};
-use super::{c_p112::{c_str_lit, c_string_cmp}, c_runtime::{CUses, c_width_suffix}};
-use super::c_seq::{COperand, CSetup, is_pure_c_literal};
-use super::super::contracts::LoweredContracts;
-use super::super::{
-    EmitContext, EmitError, choice_has_payload, format_f32_lit, parse_decimal_lit, unsupported,
-};
-use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
-use std::collections::{BTreeMap, BTreeSet};
+//! C11 expression printer over `SAL-MIR`. C11 leaves the order of function arguments, binary
+//! operands (other than `&&` / `||`), and initializer lists unspecified, so [`FnCx::seq`]
+//! renders operands left to right and hoists an earlier operand into an ordered temporary
+//! whenever a later one has effects (a call, an `edit`, or a trapping checked operation) or
+//! needed setup statements; a right `&&` / `||` operand that needs setup stays lazy.
+//! Every rendering returns `(code, effectful)`; setup statements go to `pre` in order.
+
+#![forbid(unsafe_code)]
+
+use super::c_conv::{cast, dec_binary, index_helper, runtime, shift_helper, str_compare, view};
+use super::c_fn::FnCx;
+use super::c_ops::{TARGET, c_decimal_lit, c_decl, c_float_lit, c_ident, c_int_lit_typed, c_local, c_name, c_str_lit, c_type, c_zero, strip_outer_parens};
+use super::c_runtime::{c_width_suffix, c_width_type};
+use super::super::{EmitError, unsupported};
+use crate::mir::{MirArg, MirExpr, MirExprKind, MirParam, MirPlace, MirType, ViewOp, extern_symbol};
+use sal_core::ast::{BinOp, ParamMode, UnaryOp};
 use std::fmt::Write as _;
 
-pub const TARGET: &str = "c";
+type Out = Result<(String, bool), EmitError>;
 
-pub struct CFnState<'a> {
-    pub record_ptrs: BTreeSet<&'a str>,
-    pub scalar_ptrs: BTreeSet<&'a str>,
-    pub locals: BTreeMap<String, TypeExpr>,
-    pub ret_ty: &'a TypeExpr,
-    pub tmp_counter: usize,
-    pub ensures: &'a [Expr],
-    pub result_name: &'a str,
-    pub loops: super::c_p111::CLoops,
+/// `true` for operands whose value no later effect can change (literals).
+fn is_lit(e: &MirExpr) -> bool {
+    matches!(e.kind, MirExprKind::Int(_) | MirExprKind::Float(_) | MirExprKind::Bool(_) | MirExprKind::Str(_) | MirExprKind::DecLit(_) | MirExprKind::Zero)
 }
 
-pub fn strip_outer_parens(mut s: &str) -> &str {
-    loop {
-        let bytes = s.as_bytes();
-        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
-            return s;
-        }
-        let mut depth = 0usize;
-        let mut in_str = false;
-        let mut escaped = false;
-        let mut wraps_all = true;
-        for (i, &b) in bytes.iter().enumerate() {
-            if in_str {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-                continue;
-            }
-            match b {
-                b'"' => in_str = true,
-                b'(' => depth += 1,
-                b')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 && i + 1 < bytes.len() {
-                        wraps_all = false;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if wraps_all && depth == 0 {
-            s = &s[1..s.len() - 1];
-        } else {
-            return s;
-        }
+/// `x.a.b` of a local path expression as `["x", "a", "b"]`.
+fn expr_path(e: &MirExpr) -> Option<Vec<&str>> {
+    match &e.kind {
+        MirExprKind::Local(n) => Some(vec![n.as_str()]),
+        MirExprKind::Field { base, field } => expr_path(base).map(|mut p| {
+            p.push(field);
+            p
+        }),
+        _ => None,
     }
 }
 
-pub fn c_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut CUses) -> Result<String, EmitError> {
-    match ctx.resolve_base(ty) {
-        TypeExpr::Named(n) => match n.as_str() {
-            "Int" | "Int64" => Ok("int64_t".to_string()),
-            "Int32" => Ok("int32_t".to_string()),
-            "Int16" => Ok("int16_t".to_string()),
-            "Int8" => Ok("int8_t".to_string()),
-            "UInt64" => Ok("uint64_t".to_string()),
-            "UInt32" => Ok("uint32_t".to_string()),
-            "UInt16" => Ok("uint16_t".to_string()),
-            "UInt8" => Ok("uint8_t".to_string()),
-            "Float" | "Float64" => Ok("double".to_string()),
-            "Float32" => Ok("float".to_string()),
-            "Bool" => Ok("bool".to_string()),
-            "Unit" => Ok("void".to_string()),
-            "String" => Ok("const char*".to_string()),
-            "Decimal" => {
-                uses.uses_decimal = true;
-                Ok("SalDecimal".to_string())
-            }
-            "Bytes" => Err(unsupported(TARGET, "Bytes")),
-            other if ctx.records.contains_key(other) || ctx.choices.contains_key(other) => {
-                Ok(c_ident(other))
-            }
-            other => Err(unsupported(TARGET, format!("type `{other}`"))),
-        },
-        TypeExpr::Generic { name, args } => super::c_p112::c_generic_type(name, args, ctx, uses),
-        TypeExpr::Array { .. } => Err(unsupported(TARGET, "Array value type")),
-    }
-}
-
-pub fn c_decl(
-    ty: &TypeExpr,
-    name: &str,
-    ctx: &EmitContext,
-    uses: &mut CUses,
-) -> Result<String, EmitError> {
-    let mut cur = ty;
-    let mut declarator = c_ident(name);
-    while let TypeExpr::Array { elem, size } = ctx.resolve_base(cur) {
-        if *size == 0 {
-            return Err(unsupported(TARGET, "zero-length Array"));
-        }
-        let _ = write!(declarator, "[{size}]");
-        cur = elem;
-    }
-    Ok(format!("{} {declarator}", c_type(cur, ctx, uses)?))
-}
-
-fn c_zero_value(c_ty: &str) -> String {
-    match c_ty {
-        "bool" => "false".to_string(),
-        "int8_t" | "int16_t" | "int32_t" | "int64_t" | "uint8_t" | "uint16_t" | "uint32_t"
-        | "uint64_t" => "0".to_string(),
-        "float" => "0.0f".to_string(),
-        "double" => "0.0".to_string(),
-        "const char*" => "(const char*)0".to_string(),
-        "SalDecimal" => "(SalDecimal){ 0, 0 }".to_string(),
-        other => format!("({other}){{0}}"),
-    }
-}
-
-fn c_contract_trap(
-    ret_ty: &TypeExpr,
-    ctx: &EmitContext,
-    uses: &mut CUses,
-) -> Result<String, EmitError> {
-    if uses.fault_flag {
-        let ret_c = c_type(ret_ty, ctx, uses)?;
-        if ret_c == "void" {
-            Ok("sal_fault = 1; sal_fault_code = 4; return;".to_string())
-        } else {
-            Ok(format!(
-                "sal_fault = 1; sal_fault_code = 4; return {};",
-                c_zero_value(&ret_c)
-            ))
-        }
-    } else {
-        uses.uses_abort = true;
-        Ok("abort();".to_string())
-    }
-}
-
-// @sace-calls flush
-pub fn emit_c_contract_checks(
-    out: &mut String,
-    exprs: &[Expr],
-    indent: usize,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    let bt = TypeExpr::named("Bool");
-    let trap = c_contract_trap(st.ret_ty, ctx, uses)?;
-    for expr in exprs {
-        let mut setup = CSetup::default();
-        let cond = emit_c_expr(expr, Some(&bt), ctx, st, uses, &mut setup)?;
-        setup.flush(out, &pad);
-        let inner = strip_outer_parens(&cond);
-        let _ = writeln!(out, "{pad}if (!({inner})) {{ {trap} }}");
-    }
-    Ok(())
-}
-
-// @sace-calls flush
-pub fn emit_c_entry_contracts(
-    out: &mut String,
-    lc: &LoweredContracts,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-) -> Result<(), EmitError> {
-    if !lc.requires.is_empty() {
-        emit_c_contract_checks(out, &lc.requires, 4, ctx, st, uses)?;
-    }
-    for (name, expr) in &lc.old_bindings {
-        let ty = ctx
-            .infer_expr_type(expr, &st.locals)
-            .ok_or_else(|| unsupported(TARGET, format!("untyped old(...) snapshot `{name}`")))?;
-        let decl = c_decl(&ty, name, ctx, uses)?;
-        let mut setup = CSetup::default();
-        let rhs = emit_c_expr(expr, Some(&ty), ctx, st, uses, &mut setup)?;
-        setup.flush(out, "    ");
-        if matches!(ctx.resolve_base(&ty), TypeExpr::Array { .. }) {
-            uses.uses_memcpy = true;
-            let _ = writeln!(out, "    {decl}; memcpy({name}, {rhs}, sizeof({name}));");
-        } else {
-            let _ = writeln!(out, "    const {decl} = {rhs};");
-        }
-        st.record_ptrs.remove(name.as_str());
-        st.scalar_ptrs.remove(name.as_str());
-        st.locals.insert(name.clone(), ty);
-    }
-    Ok(())
-}
-
-// @sace-calls flush
-pub fn emit_c_return(
-    out: &mut String,
-    value: Option<&Expr>,
-    indent: usize,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-) -> Result<(), EmitError> {
-    let pad = " ".repeat(indent);
-    if matches!(ctx.resolve_base(st.ret_ty), TypeExpr::Named(n) if n == "Unit") {
-        if let Some(e) = value
-            && !matches!(e, Expr::Var(name, _) if name == "Unit")
-        {
-            let mut setup = CSetup::default();
-            let v = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses, &mut setup)?;
-            setup.flush(out, &pad);
-            let _ = writeln!(out, "{pad}{v};");
-        }
-        if !st.ensures.is_empty() {
-            emit_c_contract_checks(out, st.ensures, indent, ctx, st, uses)?;
-        }
-        let _ = writeln!(out, "{pad}return;");
-        return Ok(());
-    }
-    if st.ensures.is_empty() {
-        match value {
-            Some(e) => {
-                let mut setup = CSetup::default();
-                let val = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses, &mut setup)?;
-                setup.flush(out, &pad);
-                let _ = writeln!(out, "{pad}return {val};");
-            }
-            None => {
-                let _ = writeln!(out, "{pad}return;");
-            }
-        }
-        return Ok(());
-    }
-    match value {
-        Some(e) => {
-            let mut setup = CSetup::default();
-            let val = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses, &mut setup)?;
-            let res_name = st.result_name;
-            let ret_decl = c_decl(st.ret_ty, res_name, ctx, uses)?;
-            let _ = writeln!(out, "{pad}{{");
-            setup.flush(out, &format!("{pad}    "));
-            let _ = writeln!(out, "{pad}    const {ret_decl} = {val};");
-            let prev_local = st.locals.insert(res_name.to_string(), st.ret_ty.clone());
-            let (prev_rec, prev_scalar) = (st.record_ptrs.remove(res_name), st.scalar_ptrs.remove(res_name));
-            let check_res = emit_c_contract_checks(out, st.ensures, indent + 4, ctx, st, uses);
-            match prev_local {
-                Some(prev) => { st.locals.insert(res_name.to_string(), prev); }
-                None => { st.locals.remove(res_name); }
-            }
-            if prev_rec { st.record_ptrs.insert(res_name); }
-            if prev_scalar { st.scalar_ptrs.insert(res_name); }
-            check_res?;
-            let _ = writeln!(out, "{pad}    return {res_name};");
-            let _ = writeln!(out, "{pad}}}");
-        }
-        None => {
-            emit_c_contract_checks(out, st.ensures, indent, ctx, st, uses)?;
-            let _ = writeln!(out, "{pad}return;");
-        }
-    }
-    Ok(())
-}
-
-fn c_float_lit(raw: &str, expected: Option<&TypeExpr>, ctx: &EmitContext) -> String {
-    if expected.is_some_and(|t| ctx.is_float32(t)) {
-        format_f32_lit(raw, "f")
-    } else {
-        raw.to_string()
-    }
-}
-
-// @sace-calls wrap_short_circuit sequence_operands is_pure_c_literal effect
-// @sace-calls c_string_cmp
-fn emit_c_binary(
-    (op, lhs, rhs): (BinOp, &Expr, &Expr),
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-    setup: &mut CSetup,
-) -> Result<String, EmitError> {
-    if matches!(op, BinOp::And | BinOp::Or) {
-        let bt = TypeExpr::named("Bool");
-        let l = emit_c_expr(lhs, Some(&bt), ctx, st, uses, setup)?;
-        let rhs_start = setup.stmts.len();
-        let r = emit_c_expr(rhs, Some(&bt), ctx, st, uses, setup)?;
-        if setup.stmts.len() == rhs_start {
-            return Ok(format!("({l} {} {r})", if op == BinOp::And { "&&" } else { "||" }));
-        }
-        return Ok(setup.wrap_short_circuit(op == BinOp::And, &l, &r, rhs_start, st));
-    }
-    let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
-    let op_ty = ctx.binary_operand_type(op, lhs, rhs, expected, &st.locals);
-    if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) && op_ty.as_ref().is_some_and(|t| ctx.resolve_base(t) == &TypeExpr::named("String")) {
-        return c_string_cmp(op, lhs, rhs, ctx, st, uses, setup);
-    }
-    let l_ty = op_ty.clone().or_else(|| ctx.infer_expr_type(lhs, &st.locals));
-    let r_ty = op_ty.clone().or_else(|| ctx.infer_expr_type(rhs, &st.locals));
-    let (e0, s0) = (setup.effects, setup.stmts.len());
-    let l = emit_c_expr(lhs, op_ty.as_ref(), ctx, st, uses, setup)?;
-    let op0 = COperand { ty: l_ty.as_ref(), pos: setup.stmts.len(), had_effect: setup.effects > e0 || setup.stmts.len() > s0, is_literal: is_pure_c_literal(lhs), is_edit: false };
-    let (e1, s1) = (setup.effects, setup.stmts.len());
-    let r = emit_c_expr(rhs, op_ty.as_ref(), ctx, st, uses, setup)?;
-    let op1 = COperand { ty: r_ty.as_ref(), pos: setup.stmts.len(), had_effect: setup.effects > e1 || setup.stmts.len() > s1, is_literal: is_pure_c_literal(rhs), is_edit: false };
-    let mut pair = [l, r];
-    let _ = setup.sequence_operands(&mut pair, &[op0, op1], ctx, st, uses)?;
-    let [l, r] = pair;
-    if op_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
-        uses.uses_decimal = true;
-        let rendered = match op {
-            BinOp::Add => format!("sal_dec_add({l}, {r})"),
-            BinOp::Sub => format!("sal_dec_sub({l}, {r})"),
-            BinOp::Mul => format!("sal_dec_mul({l}, {r})"),
-            BinOp::Eq => format!("sal_dec_eq({l}, {r})"),
-            BinOp::Ne => format!("(!sal_dec_eq({l}, {r}))"),
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => format!("(sal_dec_cmp({l}, {r}) {op} 0)"),
-            _ => return Err(unsupported(TARGET, format!("Decimal `{op}`"))),
+/// MVS aliasing (checked by `sal-core`, re-checked here so unchecked modules fail closed): two
+/// place arguments conflict iff one path is a prefix of the other and either is `edit` / `take`
+/// (`take` moves the whole root).
+// @sace-calls expr_path
+fn check_aliasing(args: &[MirArg], params: &[MirParam]) -> Result<(), EmitError> {
+    let mut seen: Vec<(Vec<&str>, ParamMode)> = Vec::with_capacity(args.len());
+    for (arg, param) in args.iter().zip(params) {
+        let (mut path, mode) = match arg {
+            MirArg::Place(p) => (std::iter::once(p.local.as_str()).chain(p.fields.iter().map(String::as_str)).collect(), ParamMode::Edit),
+            MirArg::Value(e) => match expr_path(e) {
+                Some(path) => (path, param.mode),
+                None => continue,
+            },
         };
-        return Ok(setup.effect(rendered));
+        if mode == ParamMode::Take {
+            path.truncate(1);
+        }
+        if seen.iter().any(|(prev, m)| prev.iter().zip(&path).all(|(a, b)| a == b) && (*m != ParamMode::Read || mode != ParamMode::Read)) {
+            return Err(unsupported(TARGET, format!("aliased `edit` argument `{}`", path.join("."))));
+        }
+        seen.push((path, mode));
     }
-    if is_arith && let Some(w) = op_ty.as_ref().and_then(|t| ctx.int_width(t)) {
-        uses.arith_widths.insert(w);
-        let tag = match op { BinOp::Add => "add", BinOp::Sub => "sub", BinOp::Mul => "mul", BinOp::Div => "div", _ => "rem" };
-        return Ok(setup.effect(format!("sal_{tag}_{}({l}, {r})", c_width_suffix(w))));
-    }
-    Ok(format!("({l} {op} {r})"))
+    Ok(())
 }
 
-// @sace-calls effect
-// @sace-calls c_str_lit
-// @sace-calls emit_c_array_lit
-// @sace-calls emit_c_bit_not
-// @sace-calls emit_c_bitwise
-pub fn emit_c_expr(
-    expr: &Expr,
-    expected: Option<&TypeExpr>,
-    ctx: &EmitContext,
-    st: &mut CFnState<'_>,
-    uses: &mut CUses,
-    setup: &mut CSetup,
-) -> Result<String, EmitError> {
-    match expr {
-        Expr::IntLit(n, _) => {
-            if expected.is_some_and(|t| ctx.is_decimal(t)) {
-                return Ok(c_decimal_lit(parse_decimal_lit(&n.to_string(), false, TARGET)?, uses));
-            }
-            c_int_lit_typed(*n, expected.and_then(|t| ctx.int_width(t)))
+impl FnCx<'_> {
+    /// `true` if `choice` is a tagged union (some variant has a payload).
+    pub fn has_payload(&self, choice: &str) -> bool {
+        self.m.choices.get(choice).is_some_and(|c| c.variants.iter().any(|v| !v.fields.is_empty()))
+    }
+
+    /// `x`, `x.a.b`, `(*p)`, `p->a.b` for a local path (`None` for any other expression).
+    // @sace-calls c_local
+    // @sace-calls c_ident
+    pub fn path_str(&self, e: &MirExpr) -> Option<String> {
+        match &e.kind {
+            MirExprKind::Local(n) if self.ptrs.contains(n.as_str()) => Some(format!("(*{})", c_local(n))),
+            MirExprKind::Local(n) => Some(c_local(n)),
+            MirExprKind::Field { base, field } => match &base.kind {
+                MirExprKind::Local(n) if self.ptrs.contains(n.as_str()) => Some(format!("{}->{}", c_local(n), c_ident(field))),
+                _ => Some(format!("{}.{}", self.path_str(base)?, c_ident(field))),
+            },
+            _ => None,
         }
-        Expr::FloatLit(v, raw, _) => {
-            if !v.is_finite() {
-                return Err(unsupported(TARGET, "non-finite float literal"));
-            }
-            if expected.is_some_and(|t| ctx.is_decimal(t)) {
-                return Ok(c_decimal_lit(parse_decimal_lit(raw, false, TARGET)?, uses));
-            }
-            Ok(c_float_lit(raw, expected, ctx))
+    }
+
+    /// The lvalue of an assignable place.
+    // @sace-calls c_local
+    // @sace-calls c_ident
+    pub fn place_str(&self, place: &MirPlace) -> String {
+        let root = c_local(&place.local);
+        let mut fields = String::new();
+        for f in &place.fields {
+            let _ = write!(fields, ".{}", c_ident(f));
         }
-        Expr::BoolLit(b, _) => Ok(b.to_string()),
-        Expr::StrLit(s, _) => c_str_lit(s),
-        Expr::Var(v, _) => {
-            if !st.locals.contains_key(v)
-                && let Some(choice) = ctx.variants.get(v)
-                && let Some(ch) = ctx.choices.get(choice)
-            {
-                let c_ch = c_ident(choice);
-                let c_v = c_ident(v);
-                return Ok(if choice_has_payload(ch) {
-                    format!("({c_ch}){{ .tag = {c_ch}_TAG_{c_v} }}")
-                } else {
-                    format!("{c_ch}_{c_v}")
-                });
+        match (self.ptrs.contains(place.local.as_str()), fields.strip_prefix('.')) {
+            (true, Some(rest)) => format!("{root}->{rest}"),
+            (true, None) => format!("(*{root})"),
+            (false, _) => format!("{root}{fields}"),
+        }
+    }
+
+    /// Binds rendered `value` of type `ty` to a fresh temporary inserted at `pre[at]`.
+    // @sace-calls fresh
+    // @sace-calls c_decl
+    fn hoist(&mut self, ty: &MirType, value: &str, pre: &mut Vec<String>, at: usize) -> Result<String, EmitError> {
+        if *ty == MirType::Unit {
+            return Ok(value.to_string());
+        }
+        let tmp = self.fresh();
+        let decl = c_decl(ty, &tmp, self.uses)?;
+        let line = if matches!(ty, MirType::Array(..)) {
+            self.uses.uses_memcpy = true;
+            format!("{decl}; memcpy({tmp}, {value}, sizeof({tmp}));")
+        } else {
+            format!("{decl} = {value};")
+        };
+        pre.insert(at, line);
+        Ok(tmp)
+    }
+
+    /// Renders `es` left to right; `.1[i]` is `true` when operand `i` was hoisted.
+    // @sace-calls rv
+    // @sace-calls hoist
+    // @sace-calls is_lit
+    pub fn seq(&mut self, es: &[&MirExpr], pre: &mut Vec<String>) -> Result<(Vec<String>, Vec<bool>, bool), EmitError> {
+        let (mut vals, mut meta) = (Vec::with_capacity(es.len()), Vec::with_capacity(es.len()));
+        for e in es {
+            let (v, eff) = self.rv(e, pre)?;
+            vals.push(v);
+            meta.push((pre.len(), eff, is_lit(e)));
+        }
+        let (mut hoisted, mut any_eff) = (vec![false; es.len()], false);
+        let (mut later_eff, mut later_non_lit) = (false, false);
+        for i in (0..es.len()).rev() {
+            let (pos, eff, lit) = meta[i];
+            if (!lit && (pos < pre.len() || later_eff)) || (eff && later_non_lit) {
+                vals[i] = self.hoist(&es[i].ty, &vals[i], pre, pos)?;
+                hoisted[i] = true;
+            } else {
+                any_eff |= eff;
             }
-            let cv = c_ident(v);
-            if st.scalar_ptrs.contains(v.as_str()) || st.record_ptrs.contains(v.as_str()) {
-                return Ok(format!("(*{cv})"));
+            later_eff |= eff;
+            later_non_lit |= !lit;
+        }
+        Ok((vals, hoisted, any_eff))
+    }
+
+    // @sace-calls seq
+    fn seq2(&mut self, a: &MirExpr, b: &MirExpr, pre: &mut Vec<String>) -> Result<(String, String, bool), EmitError> {
+        let (vals, _, eff) = self.seq(&[a, b], pre)?;
+        let mut it = vals.into_iter();
+        match (it.next(), it.next()) {
+            (Some(x), Some(y)) => Ok((x, y, eff)),
+            _ => Err(unsupported(TARGET, "binary operands")),
+        }
+    }
+
+    /// Renders `e` as a C rvalue (setup statements, if any, are appended to `pre`).
+    // @sace-calls c_int_lit_typed
+    // @sace-calls c_float_lit
+    // @sace-calls c_str_lit
+    // @sace-calls c_decimal_lit
+    // @sace-calls zero_value
+    // @sace-calls path_str
+    // @sace-calls unary
+    // @sace-calls binary
+    // @sace-calls cast
+    // @sace-calls call
+    // @sace-calls seq
+    // @sace-calls runtime
+    // @sace-calls ctor
+    // @sace-calls indexed
+    // @sace-calls view_expr
+    pub fn rv(&mut self, e: &MirExpr, pre: &mut Vec<String>) -> Out {
+        Ok(match &e.kind {
+            MirExprKind::Int(n) if e.ty == MirType::Bool => ((*n != 0).to_string(), false),
+            MirExprKind::Int(n) => (c_int_lit_typed(*n, e.ty.int_width())?, false),
+            MirExprKind::Float(v) => (c_float_lit(*v, e.ty == MirType::Float32)?, false),
+            MirExprKind::Bool(b) => (b.to_string(), false),
+            MirExprKind::Str(s) => (c_str_lit(s)?, false),
+            MirExprKind::DecLit(text) => (c_decimal_lit(text, self.uses)?, false),
+            MirExprKind::Zero => (self.zero_value(&e.ty)?, false),
+            MirExprKind::Local(_) | MirExprKind::Field { .. } if self.path_str(e).is_some() => (self.path_str(e).unwrap_or_default(), false),
+            MirExprKind::Local(n) => return Err(unsupported(TARGET, format!("local `{n}`"))),
+            MirExprKind::Field { base, field } => {
+                let (b, eff) = self.rv(base, pre)?;
+                (format!("{b}.{}", c_ident(field)), eff)
             }
-            Ok(cv)
-        }
-        Expr::UnitWrap { expr, unit, .. } => {
-            let base = ctx
-                .units
-                .get(unit)
-                .ok_or_else(|| unsupported(TARGET, format!("unknown unit `{unit}`")))?;
-            let _ = c_type(base, ctx, uses)?;
-            emit_c_expr(expr, Some(base), ctx, st, uses, setup)
-        }
-        Expr::Old { .. } => Err(unsupported(TARGET, "old(...)")),
-        Expr::Try { .. } => Err(unsupported(TARGET, "try (?)")),
-        Expr::If { .. } | Expr::Match { .. } => Err(unsupported(TARGET, "if/match expressions")),
-        Expr::ArrayLit { elements, .. } => super::c_p111::emit_c_array_lit(elements, expected, ctx, st, uses, setup),
-        Expr::Cast { expr, ty, .. } => emit_c_cast(expr, ty, ctx, st, uses, setup),
-        Expr::Unary { op: UnaryOp::BitNot, expr, .. } => super::c_p111::emit_c_bit_not(expr, expected, ctx, st, uses, setup),
-        Expr::Unary { op: UnaryOp::Not, expr, .. } => {
-            let bt = TypeExpr::named("Bool");
-            Ok(format!("!({})", emit_c_expr(expr, Some(&bt), ctx, st, uses, setup)?))
-        }
-        Expr::Unary { op: UnaryOp::Neg, expr, .. } => {
-            if let Expr::IntLit(n, _) = expr.as_ref() {
-                let neg = n.checked_neg().ok_or_else(|| unsupported(TARGET, "int literal overflow"))?;
-                if expected.is_some_and(|t| ctx.is_decimal(t)) {
-                    return Ok(c_decimal_lit(parse_decimal_lit(&n.to_string(), true, TARGET)?, uses));
+            MirExprKind::Unary { op, operand } => self.unary(*op, operand, &e.ty, pre)?,
+            MirExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, pre)?,
+            MirExprKind::Cast(inner) => {
+                let (v, eff) = self.rv(inner, pre)?;
+                let (code, traps) = cast(&inner.ty, &e.ty, &v, self.uses)?;
+                (code, eff || traps)
+            }
+            MirExprKind::Call { callee, args } => self.call(callee, args, pre)?,
+            MirExprKind::Runtime { symbol, args, .. } => {
+                let (vals, _, eff) = self.seq(&args.iter().collect::<Vec<_>>(), pre)?;
+                let (code, traps) = runtime(symbol, &vals, self.uses)?;
+                (code, eff || traps)
+            }
+            MirExprKind::Record { name, fields } => self.ctor(name, None, fields, pre)?,
+            MirExprKind::Variant { choice, tag, fields } => self.ctor(choice, Some(*tag), fields, pre)?,
+            MirExprKind::ArrayLit(items) => {
+                let MirType::Array(elem, n) = &e.ty else { return Err(unsupported(TARGET, "untyped array literal")) };
+                if matches!(**elem, MirType::Array(..)) {
+                    return Err(unsupported(TARGET, "nested Array element access"));
                 }
-                return c_int_lit_typed(neg, expected.and_then(|t| ctx.int_width(t)));
+                let (vals, _, eff) = self.seq(&items.iter().collect::<Vec<_>>(), pre)?;
+                (format!("({}[{n}]){{ {} }}", c_type(elem, self.uses)?, vals.join(", ")), eff)
             }
-            if let Expr::FloatLit(v, raw, _) = expr.as_ref() {
-                if !v.is_finite() {
-                    return Err(unsupported(TARGET, "non-finite float literal"));
+            MirExprKind::ArrayGet { array, index } => self.indexed(array, index, pre)?,
+            MirExprKind::Rotate { left, value, count } => {
+                let (v, c, _) = self.seq2(value, count, pre)?;
+                let (Some(w), Some(cw)) = (value.ty.int_width(), count.ty.int_width()) else { return Err(unsupported(TARGET, "rotate operands")) };
+                (format!("{}({v}, {c})", shift_helper(self.uses, if *left { "rotl" } else { "rotr" }, w, cw)), true)
+            }
+            MirExprKind::View { op, args } => self.view_expr(*op, args, pre)?,
+            MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => return Err(unsupported(TARGET, "Own<T> boxes")),
+        })
+    }
+
+    /// The zero value of `ty` as an rvalue (`(T[N]){0}` for arrays).
+    // @sace-calls c_zero
+    // @sace-calls c_decl
+    fn zero_value(&mut self, ty: &MirType) -> Result<String, EmitError> {
+        match ty {
+            MirType::Unit => Ok("((void)0)".to_string()),
+            MirType::Array(..) => Ok(format!("({}){{0}}", c_decl(ty, "", self.uses)?.replace(" [", "["))),
+            _ => c_zero(ty, self.uses),
+        }
+    }
+
+    // @sace-calls rv
+    // @sace-calls strip_outer_parens
+    // @sace-calls c_width_type
+    // @sace-calls c_width_suffix
+    fn unary(&mut self, op: UnaryOp, operand: &MirExpr, ty: &MirType, pre: &mut Vec<String>) -> Out {
+        let (v, eff) = self.rv(operand, pre)?;
+        Ok(match (op, ty) {
+            (UnaryOp::Not, _) => (format!("!({})", strip_outer_parens(&v)), eff),
+            (UnaryOp::BitNot, MirType::Int(w)) => (format!("(({})~{v})", c_width_type(*w)), eff),
+            // Unsigned `-u` traps unless `u == 0` (like Rust, ST, and JS).
+            (UnaryOp::Neg, MirType::Int(w)) => {
+                self.uses.arith_widths.insert(*w);
+                (format!("sal_neg_{}({v})", c_width_suffix(*w)), true)
+            }
+            (UnaryOp::Neg, MirType::Float32 | MirType::Float64) => (format!("-({v})"), eff),
+            (UnaryOp::Neg, MirType::Decimal) => {
+                self.uses.uses_decimal = true;
+                (format!("sal_dec_neg({v})"), true)
+            }
+            _ => return Err(unsupported(TARGET, format!("unary `{op:?}` on `{ty:?}`"))),
+        })
+    }
+
+    /// `&&` / `||` keep a right operand that needs setup lazy (`bool t = l; if (t) { …; t = r; }`).
+    // @sace-calls rv
+    // @sace-calls fresh
+    fn logical(&mut self, and: bool, lhs: &MirExpr, rhs: &MirExpr, pre: &mut Vec<String>) -> Out {
+        let (l, l_eff) = self.rv(lhs, pre)?;
+        let mut rhs_pre = Vec::new();
+        let (r, r_eff) = self.rv(rhs, &mut rhs_pre)?;
+        let tok = if and { "&&" } else { "||" };
+        if rhs_pre.is_empty() {
+            return Ok((format!("({l} {tok} {r})"), l_eff || r_eff));
+        }
+        let tmp = self.fresh();
+        let mut block = format!("bool {tmp} = {l};\nif ({}{tmp}) {{\n", if and { "" } else { "!" });
+        for line in rhs_pre.iter().flat_map(|chunk| chunk.lines()) {
+            let _ = writeln!(block, "    {line}");
+        }
+        let _ = write!(block, "    {tmp} = {r};\n}}");
+        pre.push(block);
+        Ok((tmp, false))
+    }
+
+    // @sace-calls logical
+    // @sace-calls seq2
+    // @sace-calls dec_binary
+    // @sace-calls str_compare
+    // @sace-calls shift_helper
+    // @sace-calls c_width_type
+    // @sace-calls c_width_suffix
+    fn binary(&mut self, op: BinOp, lhs: &MirExpr, rhs: &MirExpr, pre: &mut Vec<String>) -> Out {
+        if matches!(op, BinOp::And | BinOp::Or) {
+            return self.logical(op == BinOp::And, lhs, rhs, pre);
+        }
+        let (l, r, eff) = self.seq2(lhs, rhs, pre)?;
+        let compare = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        Ok(match (&lhs.ty, op) {
+            (MirType::Decimal, _) => (dec_binary(op, &l, &r, self.uses)?, true),
+            (MirType::String, _) => (str_compare(op, &l, &r, self.uses)?, eff),
+            (_, _) if compare => (format!("({l} {op} {r})"), eff),
+            (MirType::Int(w), BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) => {
+                self.uses.arith_widths.insert(*w);
+                let tag = match op { BinOp::Add => "add", BinOp::Sub => "sub", BinOp::Mul => "mul", BinOp::Div => "div", _ => "rem" };
+                (format!("sal_{tag}_{}({l}, {r})", c_width_suffix(*w)), true)
+            }
+            (MirType::Int(w), BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) => {
+                let sym = match op { BinOp::BitAnd => "&", BinOp::BitOr => "|", _ => "^" };
+                (format!("(({})({l} {sym} {r}))", c_width_type(*w)), eff)
+            }
+            (MirType::Int(w), BinOp::Shl | BinOp::Shr) => {
+                let cw = rhs.ty.int_width().ok_or_else(|| unsupported(TARGET, "shift count"))?;
+                let name = shift_helper(self.uses, if op == BinOp::Shl { "shl" } else { "shr" }, *w, cw);
+                (format!("{name}({l}, {r})"), true)
+            }
+            (MirType::Float32 | MirType::Float64, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) => (format!("({l} {op} {r})"), eff),
+            (ty, _) => return Err(unsupported(TARGET, format!("`{op}` on `{ty:?}`"))),
+        })
+    }
+
+    /// A user function / extern call (`edit` places by address, `read` records by pointer).
+    // @sace-calls seq
+    // @sace-calls c_name
+    // @sace-calls extern_symbol
+    // @sace-calls c_ident
+    // @sace-calls edit_arg
+    // @sace-calls c_type
+    // @sace-calls c_decl
+    // @sace-calls check_aliasing
+    fn call(&mut self, callee: &str, args: &[MirArg], pre: &mut Vec<String>) -> Out {
+        let m = self.m;
+        let values: Vec<&MirExpr> = args.iter().filter_map(|a| if let MirArg::Value(v) = a { Some(v) } else { None }).collect();
+        let (name, params) = match (m.function(callee), m.extern_fn(callee)) {
+            (Some(f), _) => (c_name(callee), f.params.as_slice()),
+            (None, Some(x)) => (c_ident(extern_symbol(callee)), x.params.as_slice()),
+            (None, None) => return Err(unsupported(TARGET, format!("call to `{callee}`"))),
+        };
+        check_aliasing(args, params)?;
+        let (vals, hoisted, _) = self.seq(&values, pre)?;
+        let mut rendered = Vec::with_capacity(args.len());
+        let mut next = vals.into_iter().zip(hoisted).zip(values);
+        for (arg, param) in args.iter().zip(params) {
+            match arg {
+                MirArg::Place(p) => rendered.push(self.edit_arg(p)),
+                MirArg::Value(_) => {
+                    let Some(((v, hoisted), e)) = next.next() else { return Err(unsupported(TARGET, "call arguments")) };
+                    let by_ptr = param.mode == ParamMode::Read && matches!(param.ty, MirType::Record(_));
+                    let row = match &param.ty { MirType::Array(row, _) if matches!(**row, MirType::Array(..)) => Some(&**row), _ => None };
+                    rendered.push(match (&e.kind, by_ptr) {
+                        // A 2-D row pointer converts across `const` only explicitly (the callee
+                        // never writes a `read` array).
+                        (_, false) => match row {
+                            Some(row) => format!("({})({v})", c_decl(row, "(*)", self.uses)?),
+                            None => v,
+                        },
+                        (MirExprKind::Local(n), true) if !hoisted && self.ptrs.contains(n.as_str()) => c_local(n),
+                        _ if hoisted || self.path_str(e).is_some() => format!("&{v}"),
+                        _ => format!("(&(const {}[1]){{ {v} }}[0])", c_type(&param.ty, self.uses)?),
+                    });
                 }
-                if expected.is_some_and(|t| ctx.is_decimal(t)) {
-                    return Ok(c_decimal_lit(parse_decimal_lit(raw, true, TARGET)?, uses));
-                }
-                return Ok(format!("-({})", c_float_lit(raw, expected, ctx)));
             }
-            let val_ty = ctx.infer_expr_type(expr, &st.locals).or_else(|| expected.cloned());
-            let inner = emit_c_expr(expr, val_ty.as_ref(), ctx, st, uses, setup)?;
-            if val_ty.as_ref().is_some_and(|t| ctx.is_decimal(t)) {
-                uses.uses_decimal = true;
-                return Ok(setup.effect(format!("sal_dec_neg({inner})")));
-            }
-            if let Some(w) = val_ty.as_ref().and_then(|t| ctx.int_width(t)) && w.is_signed() {
-                uses.arith_widths.insert(w);
-                return Ok(setup.effect(format!("sal_neg_{}({inner})", c_width_suffix(w))));
-            }
-            Ok(format!("-({inner})"))
         }
-        Expr::Binary { op, lhs, rhs, .. } if op.is_bitwise() => super::c_p111::emit_c_bitwise((*op, lhs, rhs), expected, ctx, st, uses, setup),
-        Expr::Binary { op, lhs, rhs, .. } => emit_c_binary((*op, lhs, rhs), expected, ctx, st, uses, setup),
-        Expr::FieldAccess { base, field, .. } => {
-            let cf = c_ident(field);
-            if let Expr::Var(v, _) = base.as_ref() && st.record_ptrs.contains(v.as_str()) {
-                return Ok(format!("{}->{cf}", c_ident(v)));
-            }
-            Ok(format!("{}.{cf}", emit_c_expr(base, None, ctx, st, uses, setup)?))
+        Ok((format!("{name}({})", rendered.join(", ")), true))
+    }
+
+    /// An `edit` argument: arrays pass themselves, pointer parameters pass through.
+    // @sace-calls place_str
+    // @sace-calls c_local
+    fn edit_arg(&self, p: &MirPlace) -> String {
+        if matches!(p.ty, MirType::Array(..)) {
+            self.place_str(p)
+        } else if p.fields.is_empty() && self.ptrs.contains(p.local.as_str()) {
+            c_local(&p.local)
+        } else {
+            format!("&{}", self.place_str(p))
         }
-        Expr::Call { callee, args, .. } => emit_c_call(callee, args, expected, ctx, st, uses, setup),
-        Expr::MethodCall { method, .. } => {
-            Err(unsupported(TARGET, format!("method call `.{method}(...)`")))
+    }
+
+    /// Bounds-checked `array[index]` read.
+    // @sace-calls seq2
+    // @sace-calls index_helper
+    fn indexed(&mut self, array: &MirExpr, index: &MirExpr, pre: &mut Vec<String>) -> Out {
+        let MirType::Array(elem, n) = &array.ty else { return Err(unsupported(TARGET, "index into a non-Array")) };
+        if matches!(**elem, MirType::Array(..)) {
+            return Err(unsupported(TARGET, "nested Array element access"));
         }
+        let cw = index.ty.int_width().ok_or_else(|| unsupported(TARGET, "array index type"))?;
+        let (a, i, _) = self.seq2(array, index, pre)?;
+        Ok((format!("({a}[{}({i}, {n}u)])", index_helper(self.uses, cw)), true))
+    }
+
+    /// `asSlice` borrows a variable or field only: a view over a temporary would dangle.
+    // @sace-calls path_str
+    // @sace-calls seq
+    // @sace-calls view
+    fn view_expr(&mut self, op: ViewOp, args: &[MirExpr], pre: &mut Vec<String>) -> Out {
+        if op == ViewOp::AsSlice && args.first().is_none_or(|a| self.path_str(a).is_none()) {
+            return Err(unsupported(TARGET, "`asSlice` over a temporary array (bind it with `let` and borrow the variable)"));
+        }
+        let (vals, _, eff) = self.seq(&args.iter().collect::<Vec<_>>(), pre)?;
+        let tys: Vec<MirType> = args.iter().map(|a| a.ty.clone()).collect();
+        let (code, traps) = view(op, &tys, &vals, self.uses)?;
+        Ok((code, eff || traps))
     }
 }

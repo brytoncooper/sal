@@ -1,68 +1,65 @@
-//! Lowering for `edit record.field` arguments and operand sequencing in WGSL.
-//! Core WGSL only lets a pointer to a whole `var` be passed to a function, so such a call
-//! goes through a wrapper that copies the field into a local, calls the callee, and writes
-//! the local back. `sequence_wgsl_operands` sequences multi-call and `edit`/read operands
-//! into ordered `let` temporaries so evaluation order stays strictly left-to-right.
+//! WGSL identifiers and wrappers. Core WGSL only lets a pointer to a whole `var` be passed to
+//! a function, so a call passing `edit record.field` goes through a wrapper that copies the
+//! field into a local, calls the callee, and writes the local back; two `edit` fields of one
+//! root (`swap(edit bank.low, edit bank.high)`) share the root pointer. A record constructor
+//! whose named arguments are out of field order goes through a wrapper taking them in source
+//! order, so they still evaluate left to right.
 
-use super::wgsl_wrappers::WrapperKey;
-use super::{TARGET, WgslFnState, WgslSetup, wgsl_type};
-use crate::emit::{EmitContext, EmitError, unsupported};
-use sal_core::ast::{Expr, FnSig, ParamMode, TypeExpr, UnaryOp};
+use super::wgsl_check::wgsl_type_of;
+use super::wgsl_expr::WgslFn;
+use super::{TARGET, wgsl_fn_ident};
+use crate::emit::{EmitError, unsupported};
+use crate::mir::{MirFunction, MirRecord, MirType};
+use sal_core::ast::ParamMode;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-pub(super) struct WgslOperand<'a> {
-    pub(super) ty: Option<&'a TypeExpr>,
-    pub(super) pos: usize,
-    pub(super) had_call: bool,
-    pub(super) had_user_call: bool,
-    pub(super) is_literal: bool,
-    pub(super) is_edit: bool,
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum WgslWrapperKey {
+    Edit(String, Vec<(usize, String, String)>),
+    Record(String, Vec<usize>),
 }
 
-pub(super) fn is_pure_wgsl_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) => true,
-        Expr::Unary { op: UnaryOp::Neg, expr: inner, .. } => {
-            matches!(inner.as_ref(), Expr::IntLit(..) | Expr::FloatLit(..))
-        }
-        Expr::UnitWrap { expr: inner, .. } => is_pure_wgsl_literal(inner),
-        _ => false,
-    }
+/// Wrapper registry. Every user name of the module stays reserved, because a local may shadow
+/// a module function; wrappers are emitted right before their first user.
+pub(super) struct WgslWrappers {
+    occupied: BTreeSet<String>,
+    names: BTreeMap<WgslWrapperKey, String>,
+    pending: Vec<String>,
 }
 
-// @sace-calls capture_operand
-pub(super) fn sequence_wgsl_operands(
-    setup: &mut WgslSetup,
-    values: &mut [String],
-    ops: &[WgslOperand<'_>],
-    ctx: &EmitContext,
-    st: &WgslFnState<'_>,
-) -> Result<(), EmitError> {
-    if ops.len() < 2 {
-        return Ok(());
+impl WgslWrappers {
+    pub(super) const fn with_reserved(occupied: BTreeSet<String>) -> Self {
+        Self { occupied, names: BTreeMap::new(), pending: Vec::new() }
     }
-    let end = setup.statements.len();
-    let Some(last) = ops.last() else {
-        return Ok(());
-    };
-    let mut later_call = last.had_call;
-    let mut later_user_call = last.had_user_call;
-    let mut later_non_lit = !last.is_literal && !last.is_edit;
-    for i in (0..ops.len() - 1).rev() {
-        let op = &ops[i];
-        let needs_hoist = !op.is_edit
-            && ((op.pos < end && !op.is_literal)
-                || (op.had_call && later_call)
-                || (op.had_user_call && later_non_lit)
-                || (!op.is_literal && later_user_call));
-        if needs_hoist {
-            setup.capture_operand(&mut values[i], op.ty, op.pos, ctx, st)?;
+
+    /// `stem`, or `stem_<n>` for the first `n` not taken by a user name or wrapper.
+    pub(super) fn available_name(&self, stem: &str) -> String {
+        let mut name = stem.to_owned();
+        let mut suffix = 0;
+        while self.occupied.contains(&name) {
+            suffix += 1;
+            name = format!("{stem}_{suffix}");
         }
-        later_call |= op.had_call;
-        later_user_call |= op.had_user_call;
-        later_non_lit |= !op.is_literal && !op.is_edit;
+        name
     }
-    Ok(())
+
+    /// The wrapper for `key`, declaring `fn <name><declaration>` the first time.
+    // @sace-calls available_name
+    fn register_wgsl_wrapper(&mut self, key: WgslWrapperKey, stem: &str, declaration: &str) -> String {
+        if let Some(name) = self.names.get(&key) {
+            return name.clone();
+        }
+        let name = self.available_name(stem);
+        self.pending.push(format!("fn {name}{declaration}"));
+        self.occupied.insert(name.clone());
+        self.names.insert(key, name.clone());
+        name
+    }
+
+    pub(super) fn emit_pending(&mut self, out: &mut String) {
+        self.pending.drain(..).for_each(|declaration| out.push_str(&declaration));
+    }
 }
 
 pub(super) fn wgsl_ident(name: &str) -> String {
@@ -115,94 +112,87 @@ pub(super) fn wgsl_ident(name: &str) -> String {
     }
 }
 
-/// Root variable and `.a.b` field path (empty for a whole variable) of an `edit` argument.
-pub(super) fn edit_place(expr: &Expr) -> Result<(&str, String), EmitError> {
-    match expr {
-        Expr::Var(name, _) => Ok((name, String::new())),
-        Expr::FieldAccess { base, field, .. } => {
-            let (root, path) = edit_place(base)?;
-            Ok((root, format!("{path}.{}", wgsl_ident(field))))
-        }
-        _ => Err(unsupported(
-            TARGET,
-            "`edit` argument that is not a variable or record field",
-        )),
-    }
-}
-
-/// Register the wrapper for a call whose `fields` (argument index, root, path) edit record
-/// fields, and return its name. The caller passes each root pointer in place of the field.
-/// Call aliasing rules only let arguments share a root through disjoint fields; those share
-/// one root pointer, since WGSL rejects aliased pointer arguments.
-// @sace-calls available_wrapper_name
-// @sace-calls register_wrapper
-pub(super) fn edit_wrapper(
-    sig: &FnSig,
-    fields: &[(usize, &str, String)],
-    ctx: &EmitContext,
-    st: &WgslFnState<'_>,
-) -> Result<String, EmitError> {
-    let callee = wgsl_ident(&sig.name);
-    let mut stem = format!("sal_edit_{callee}");
+/// Register the wrapper for a call to `callee` whose `fields` (argument index, root local,
+/// `.a.b` path) edit record fields, and return its name. The caller passes each root pointer in
+/// place of the field; arguments sharing a root (disjoint fields, per MVS aliasing) share one
+/// root pointer, since WGSL rejects aliased pointer arguments.
+// @sace-calls wgsl_fn_ident
+// @sace-calls wgsl_type_of
+// @sace-calls available_name
+// @sace-calls register_wgsl_wrapper
+pub(super) fn edit_wrapper(f: &mut WgslFn<'_, '_>, callee: &MirFunction, fields: &[(usize, String, String)]) -> Result<String, EmitError> {
+    let name = wgsl_fn_ident(&callee.name);
+    let mut stem = format!("sal_edit_{name}");
     let mut shape = Vec::with_capacity(fields.len());
-    let mut wrappers = st.wrappers.borrow_mut();
     let (mut params, mut args) = (Vec::new(), Vec::new());
     let (mut copy_in, mut copy_out) = (String::new(), String::new());
     let mut roots: Vec<(&str, usize, String)> = Vec::new();
-    for (idx, p) in sig.params.iter().enumerate() {
-        let ty = wgsl_type(&p.ty, ctx)?;
-        let arg = wrappers.available_wrapper_name(&format!("sal_argument{idx}"));
-        if let Some((_, root, path)) = fields.iter().find(|field| field.0 == idx) {
-            let root_ty = st
-                .locals
-                .get(*root)
-                .ok_or_else(|| unsupported(TARGET, format!("`edit` of unknown `{root}`")))?;
-            let mut root_ty = wgsl_type(root_ty, ctx)?;
-            let shared = roots.iter().find(|r| r.0 == *root).map(|r| (r.1, r.2.clone()));
-            let _ = write!(stem, "_{idx}_{}{root_ty}", root_ty.len());
-            for field in path.split('.').skip(1) {
-                let _ = write!(stem, "_{}{field}", field.len());
-            }
-            let temporary = wrappers.available_wrapper_name(&format!("sal_field{idx}"));
-            let pointer = shared.as_ref().map_or(arg.as_str(), |s| s.1.as_str());
-            let _ = writeln!(copy_in, "    var {temporary}: {ty} = (*{pointer}){path};");
-            let _ = writeln!(copy_out, "    (*{pointer}){path} = {temporary};");
-            if let Some((first, _)) = shared {
-                let _ = write!(stem, "_s{first}");
-                root_ty = format!("@{first}");
-            } else {
-                params.push(format!("{arg}: ptr<function, {root_ty}>"));
-                roots.push((root, idx, arg.clone()));
-            }
-            args.push(format!("&{temporary}"));
-            shape.push((idx, root_ty, path.clone()));
-        } else {
-            let pointer = p.mode == ParamMode::Edit;
-            params.push(if pointer {
-                format!("{arg}: ptr<function, {ty}>")
-            } else {
-                format!("{arg}: {ty}")
-            });
+    let wrappers = &mut f.module.wrappers;
+    for (idx, p) in callee.params.iter().enumerate() {
+        let ty = wgsl_type_of(&p.ty)?;
+        let arg = wrappers.available_name(&format!("sal_argument{idx}"));
+        let Some((_, root, path)) = fields.iter().find(|field| field.0 == idx) else {
+            params.push(if p.mode == ParamMode::Edit { format!("{arg}: ptr<function, {ty}>") } else { format!("{arg}: {ty}") });
             args.push(arg);
+            continue;
+        };
+        let root_ty = f.locals.get(root.as_str()).ok_or_else(|| unsupported(TARGET, format!("`edit` of unknown `{root}`")))?;
+        let mut root_ty = wgsl_type_of(root_ty)?;
+        let shared = roots.iter().find(|r| r.0 == root.as_str()).map(|r| (r.1, r.2.clone()));
+        let _ = write!(stem, "_{idx}_{}{root_ty}", root_ty.len());
+        for field in path.split('.').skip(1) {
+            let _ = write!(stem, "_{}{field}", field.len());
         }
+        let temporary = wrappers.available_name(&format!("sal_field{idx}"));
+        let pointer = shared.as_ref().map_or(arg.as_str(), |s| s.1.as_str());
+        let _ = writeln!(copy_in, "    var {temporary}: {ty} = (*{pointer}){path};");
+        let _ = writeln!(copy_out, "    (*{pointer}){path} = {temporary};");
+        if let Some((first, _)) = shared {
+            let _ = write!(stem, "_s{first}");
+            root_ty = format!("@{first}");
+        } else {
+            params.push(format!("{arg}: ptr<function, {root_ty}>"));
+            roots.push((root.as_str(), idx, arg.clone()));
+        }
+        args.push(format!("&{temporary}"));
+        shape.push((idx, root_ty, path.clone()));
     }
-    let call = format!("{callee}({})", args.join(", "));
-    let (ret, body) = if ctx.resolve_base(&sig.ret) == &TypeExpr::named("Unit") {
+    let call = format!("{name}({})", args.join(", "));
+    let (ret, body) = if callee.ret == MirType::Unit {
         (String::new(), format!("{copy_in}    {call};\n{copy_out}"))
     } else {
-        let ty = wgsl_type(&sig.ret, ctx)?;
-        let result = wrappers.available_wrapper_name("sal_result");
-        (
-            format!(" -> {ty}"),
-            format!("{copy_in}    let {result}: {ty} = {call};\n{copy_out}    return {result};\n"),
-        )
+        let ty = wgsl_type_of(&callee.ret)?;
+        let result = wrappers.available_name("sal_result");
+        (format!(" -> {ty}"), format!("{copy_in}    let {result}: {ty} = {call};\n{copy_out}    return {result};\n"))
     };
     let declaration = format!("({}){ret} {{\n{body}}}\n\n", params.join(", "));
-    Ok(wrappers.register_wrapper(
-        WrapperKey::Edit(sig.name.clone(), shape),
-        &stem,
-        &declaration,
-    ))
+    Ok(wrappers.register_wgsl_wrapper(WgslWrapperKey::Edit(callee.name.clone(), shape), &stem, &declaration))
+}
+
+/// `sal_construct_<R>(args in source order) -> R`: arguments are evaluated left to right where
+/// the constructor occurs; the parameters hold them until the struct is built in field order.
+// @sace-calls wgsl_fn_ident
+// @sace-calls wgsl_type_of
+// @sace-calls available_name
+// @sace-calls register_wgsl_wrapper
+pub(super) fn record_wrapper(f: &mut WgslFn<'_, '_>, record: &MirRecord, order: Vec<usize>) -> Result<String, EmitError> {
+    let wrappers = &mut f.module.wrappers;
+    let mut params = Vec::with_capacity(order.len());
+    let mut fields = vec![String::new(); record.fields.len()];
+    for (index, &position) in order.iter().enumerate() {
+        let name = wrappers.available_name(&format!("sal_argument{index}"));
+        let field = record.fields.get(position).ok_or_else(|| unsupported(TARGET, format!("field #{position} of `{}`", record.name)))?;
+        params.push(format!("{name}: {}", wgsl_type_of(&field.ty)?));
+        if let Some(slot) = fields.get_mut(position) {
+            *slot = name;
+        }
+    }
+    if fields.iter().any(String::is_empty) {
+        return Err(unsupported(TARGET, format!("duplicate field on `{}`", record.name)));
+    }
+    let callee = wgsl_fn_ident(&record.name);
+    let declaration = format!("({}) -> {callee} {{\n    return {callee}({});\n}}\n\n", params.join(", "), fields.join(", "));
+    Ok(wrappers.register_wgsl_wrapper(WgslWrapperKey::Record(callee.clone(), order), &format!("sal_construct_{callee}"), &declaration))
 }
 
 #[cfg(test)]

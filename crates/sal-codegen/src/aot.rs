@@ -5,20 +5,12 @@ mod link;
 
 pub use link::{build_runtime_staticlib, object_needs_sal_runtime};
 
-use crate::jit::builtins::BuiltinCache;
-use crate::jit::checked::ClifTargetMode;
-use crate::jit::dec_scope::module_uses_decimal;
-use crate::jit::layout::build_aggregate_layouts;
-use crate::jit::lower::{LowerEnv, RecordLayout, lower_function};
-use crate::jit::{ChoiceLayout, JitError, JitType, clif_type_of, jit_type_of, unwrap_unit_type};
-use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
+use crate::jit::JitError;
+use crate::jit::driver::{ClifTargetMode, declare_mir, define_mir, mir_error};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_frontend::FunctionBuilderContext;
-use cranelift_module::{FuncId, Linkage, Module as ClifModule};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 pub(crate) use link::run_tool_capture;
-use sal_core::ast::{ChoiceDecl, FnDecl, FnSig, Item, Module, ParamMode, RecordDecl, TypeExpr};
-use std::collections::BTreeMap;
+use sal_core::ast::Module;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
@@ -55,224 +47,50 @@ pub struct AotArtifact {
     pub exports: Vec<String>,
 }
 
-struct CollectedItems<'a> {
-    units: BTreeMap<String, TypeExpr>,
-    record_decls: BTreeMap<String, RecordDecl>,
-    choice_decls: BTreeMap<String, ChoiceDecl>,
-    extern_fns: Vec<&'a FnSig>,
-    fns: Vec<&'a FnDecl>,
-}
-
-struct DeclaredObjectFns<'a> {
-    func_ids: BTreeMap<String, FuncId>,
-    fn_sigs: BTreeMap<String, &'a FnSig>,
-    ordered: Vec<(&'a FnDecl, FuncId, Signature, JitType)>,
-    exports: Vec<String>,
-}
-
-fn collect_module_items(sal_mod: &Module) -> CollectedItems<'_> {
-    let mut units = BTreeMap::new();
-    let mut record_decls = BTreeMap::new();
-    let mut choice_decls = BTreeMap::new();
-    let mut extern_fns = Vec::new();
-    let mut fns = Vec::new();
-    for item in &sal_mod.items {
-        match item {
-            Item::Unit(u) => {
-                units.insert(u.name.clone(), u.base.clone());
-            }
-            Item::Record(r) => {
-                record_decls.insert(r.name.clone(), r.clone());
-            }
-            Item::Choice(c) => {
-                choice_decls.insert(c.name.clone(), c.clone());
-            }
-            Item::ExternFn(sig) => extern_fns.push(sig),
-            Item::Fn(f) => fns.push(f),
-            Item::Interface(_) | Item::Test(_) => {}
-        }
-    }
-    CollectedItems {
-        units,
-        record_decls,
-        choice_decls,
-        extern_fns,
-        fns,
-    }
-}
-
-// @sace-calls extern_symbol
-// @sace-calls object_symbol
-fn declare_object_functions<'a>(
-    obj_mod: &mut ObjectModule,
-    items: &CollectedItems<'a>,
-    records: &BTreeMap<String, RecordLayout>,
-    choices: &BTreeMap<String, ChoiceLayout>,
-    ptr_ty: Type,
-) -> Result<DeclaredObjectFns<'a>, AotError> {
-    let make_sig = |m: &ObjectModule, sig: &FnSig, is_extern: bool| {
-        let mut clif_sig = m.make_signature();
-        for p in &sig.params {
-            let jty = jit_type_of(&p.ty, &items.units, records, choices);
-            let ty = match &jty {
-                JitType::Scalar(_) if p.mode == ParamMode::Edit => ptr_ty,
-                JitType::Scalar(s) => clif_type_of(*s),
-                JitType::Record(_) | JitType::Choice(_) | JitType::Array(..) => ptr_ty,
-            };
-            clif_sig.params.push(AbiParam::new(ty));
-        }
-        let ret_ty = jit_type_of(&sig.ret, &items.units, records, choices);
-        match &ret_ty {
-            JitType::Record(_) | JitType::Choice(_) | JitType::Array(..) => {
-                clif_sig.params.push(AbiParam::new(ptr_ty));
-                clif_sig.returns.push(AbiParam::new(types::I64));
-            }
-            JitType::Scalar(_)
-                if is_extern
-                    && matches!(unwrap_unit_type(&sig.ret, &items.units), TypeExpr::Named(n) if n == "Unit") => {}
-            JitType::Scalar(s) => clif_sig.returns.push(AbiParam::new(clif_type_of(*s))),
-        }
-        (clif_sig, ret_ty)
-    };
-
-    let mut func_ids = BTreeMap::new();
-    let mut fn_sigs = BTreeMap::new();
-    for ext in &items.extern_fns {
-        let (sig, _) = make_sig(obj_mod, ext, true);
-        let id = obj_mod
-            .declare_function(extern_symbol(&ext.name), Linkage::Import, &sig)
-            .map_err(|e| AotError::Module(format!("import `{}`: {e}", ext.name)))?;
-        func_ids.insert(ext.name.clone(), id);
-        fn_sigs.insert(ext.name.clone(), *ext);
-    }
-
-    let mut ordered = Vec::with_capacity(items.fns.len());
-    let mut exports = Vec::with_capacity(items.fns.len());
-    for f in &items.fns {
-        let (sig, ret_ty) = make_sig(obj_mod, &f.sig, false);
-        let symbol = object_symbol(&f.sig.name);
-        let id = obj_mod
-            .declare_function(&symbol, Linkage::Export, &sig)
-            .map_err(|e| AotError::Module(format!("declare `{}`: {e}", f.sig.name)))?;
-        func_ids.insert(f.sig.name.clone(), id);
-        fn_sigs.insert(f.sig.name.clone(), &f.sig);
-        ordered.push((*f, id, sig, ret_ty));
-        exports.push(symbol);
-    }
-    Ok(DeclaredObjectFns {
-        func_ids,
-        fn_sigs,
-        ordered,
-        exports,
-    })
-}
-
-/// Prefix of mangled namespaced symbols (shared with the SAL-MIR / LLVM object backend).
-const NS_SYMBOL_PREFIX: &str = "sal_ns_";
-
+// @sace-calls mangle_symbol
 /// Object-file symbol of a SAL function: namespaced names (`bank::open`) become the C identifier
-/// `sal_ns_4bank4open` (length-prefixed segments, as in the LLVM backend); top-level names are
-/// unchanged unless they would collide with that prefix.
+/// `sal_ns_4bank4open` (length-prefixed segments, shared with the LLVM backend); top-level names
+/// are unchanged unless they would collide with that prefix.
 #[must_use]
 pub fn object_symbol(name: &str) -> String {
-    if !name.contains("::") && !name.starts_with(NS_SYMBOL_PREFIX) {
-        return name.to_string();
-    }
-    name.split("::").fold(NS_SYMBOL_PREFIX.to_string(), |mut out, segment| {
-        out.push_str(&segment.len().to_string());
-        out.push_str(segment);
-        out
-    })
+    crate::mir::mangle_symbol(name)
 }
 
-/// Link-time symbol of an `extern` function: its unqualified C name, even inside a namespace.
-fn extern_symbol(name: &str) -> &str {
-    name.rsplit("::").next().unwrap_or(name)
-}
-
-/// Compile a checked SAL module into a standalone relocatable native object file (`.o`).
-/// Namespaces are resolved and generics monomorphized first; `test` items are skipped.
-// @sace-calls monomorphize
-pub fn compile_module_object(sal_mod: &Module) -> Result<AotArtifact, AotError> {
-    let start = Instant::now();
-    let resolved = crate::jit::monomorphize(sal_mod).map_err(|e| match e {
-        JitError::Lower { function, message } => AotError::Lower { function, message },
-        other => AotError::Module(other.to_string()),
-    })?;
-    let sal_mod = &resolved;
-    let mut flag_builder = settings::builder();
-    flag_builder
-        .set("opt_level", "speed")
-        .map_err(|e| AotError::Isa(e.to_string()))?;
-    flag_builder
-        .set("is_pic", "true")
-        .map_err(|e| AotError::Isa(e.to_string()))?;
-    let isa_builder = cranelift_native::builder().map_err(|e| AotError::Isa(e.to_string()))?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| AotError::Isa(e.to_string()))?;
-    let target_triple = isa.triple().to_string();
-    let frontend_config = isa.frontend_config();
-    let ptr_ty = isa.pointer_type();
-    let builder = ObjectBuilder::new(
-        isa,
-        "sal_aot_module",
-        cranelift_module::default_libcall_names(),
-    )
-    .map_err(|e| AotError::Module(e.to_string()))?;
-    let mut obj_mod = ObjectModule::new(builder);
-
-    let map_err = |err: JitError| match err {
+/// Map a shared Cranelift lowering error onto the AOT error space.
+fn aot_error(err: JitError) -> AotError {
+    match err {
         JitError::Isa(m) => AotError::Isa(m),
         JitError::Lower { function, message } => AotError::Lower { function, message },
         other => AotError::Module(other.to_string()),
-    };
-
-    let items = collect_module_items(sal_mod);
-    let (records, choices, variants) =
-        build_aggregate_layouts(&items.units, &items.record_decls, &items.choice_decls)
-            .map_err(map_err)?;
-    let declared = declare_object_functions(&mut obj_mod, &items, &records, &choices, ptr_ty)?;
-    let env = LowerEnv {
-        units: &items.units,
-        records: &records,
-        record_decls: &items.record_decls,
-        choice_decls: &items.choice_decls,
-        choices: &choices,
-        variants: &variants,
-        func_ids: &declared.func_ids,
-        fn_sigs: &declared.fn_sigs,
-        ptr_ty,
-        frontend_config,
-        module_uses_decimal: module_uses_decimal(sal_mod),
-        mode: ClifTargetMode::Aot,
-        uses_own: crate::jit::module_uses_own(sal_mod),
-    };
-    let mut builtins = BuiltinCache::new(ClifTargetMode::Aot.data_linkage());
-    let mut clif_ctx = obj_mod.make_context();
-    let mut fn_ctx = FunctionBuilderContext::new();
-    for (decl, func_id, sig, ret_ty) in declared.ordered {
-        clif_ctx.func.signature = sig;
-        lower_function(
-            &mut clif_ctx.func,
-            &mut fn_ctx,
-            &mut obj_mod,
-            &env,
-            &mut builtins,
-            decl,
-            ret_ty,
-        )
-        .map_err(map_err)?;
-        obj_mod
-            .define_function(func_id, &mut clif_ctx)
-            .map_err(|e| AotError::Module(format!("define `{}`: {e}", decl.sig.name)))?;
-        obj_mod.clear_context(&mut clif_ctx);
     }
+}
 
+/// Compile a checked SAL module into a standalone relocatable native object file (`.o`).
+/// The module is lowered through `SAL-MIR` (namespaces resolved, generics monomorphized,
+/// contracts and `Own<T>` drops made explicit); `test` items are skipped.
+// @sace-calls lower_module_to_mir
+// @sace-calls mir_error
+// @sace-calls aot_error
+// @sace-calls declare_mir
+// @sace-calls define_mir
+pub fn compile_module_object(sal_mod: &Module) -> Result<AotArtifact, AotError> {
+    let start = Instant::now();
+    let mir = crate::mir::lower_module_to_mir(sal_mod, None).map_err(|e| aot_error(mir_error(e)))?;
+    let mut flag_builder = settings::builder();
+    flag_builder.set("opt_level", "speed").map_err(|e| AotError::Isa(e.to_string()))?;
+    flag_builder.set("is_pic", "true").map_err(|e| AotError::Isa(e.to_string()))?;
+    let isa_builder = cranelift_native::builder().map_err(|e| AotError::Isa(e.to_string()))?;
+    let isa = isa_builder.finish(settings::Flags::new(flag_builder)).map_err(|e| AotError::Isa(e.to_string()))?;
+    let target_triple = isa.triple().to_string();
+    let frontend_config = isa.frontend_config();
+    let ptr_ty = isa.pointer_type();
+    let builder = ObjectBuilder::new(isa, "sal_aot_module", cranelift_module::default_libcall_names())
+        .map_err(|e| AotError::Module(e.to_string()))?;
+    let mut obj_mod = ObjectModule::new(builder);
+    let declared = declare_mir(&mut obj_mod, &mir, ptr_ty, |_| true).map_err(aot_error)?;
+    define_mir(&mut obj_mod, &mir, &declared, ptr_ty, frontend_config, ClifTargetMode::Aot).map_err(aot_error)?;
     let product = obj_mod.finish();
-    let object_bytes = product
-        .emit()
-        .map_err(|e| AotError::ObjectEmit(e.to_string()))?;
+    let object_bytes = product.emit().map_err(|e| AotError::ObjectEmit(e.to_string()))?;
     Ok(AotArtifact {
         object_bytes,
         target_triple,

@@ -21,6 +21,7 @@
 use super::lower::{FnLower, not};
 use super::stmt::lowered_ends;
 use super::{MirError, MirExpr, MirExprKind, MirPlace, MirStmt, MirType, TRAP_CONTRACT, ViewOp};
+use crate::jit::contracts::ensures_reads_outside_old;
 use sal_core::ast::{CallArg, ContractClause, Expr, ParamMode};
 
 fn whole(local: &str, ty: &MirType) -> MirPlace {
@@ -224,16 +225,23 @@ impl FnLower<'_, '_> {
 
     /// `e` (already lowered to `v`) as the value leaving scopes deeper than `base`: a plain
     /// owned local declared there is moved (its last use), anything else is `owned_value`.
+    // @sace-calls last_use_moves
     pub(super) fn last_use(&mut self, e: &Expr, v: MirExpr, base: usize) -> MirExpr {
-        if let (Expr::Var(..), MirExprKind::Local(name)) = (e, &v.kind)
-            && self.owning(&v.ty)
-            && self.owned.iter().any(|(d, l, _)| l == name && *d > base)
+        if self.last_use_moves(e, &v, base)
+            && let MirExprKind::Local(name) = &v.kind
         {
             let name = name.clone();
             let moved = self.move_local(&name, &v.ty);
             return self.owned_value(moved);
         }
         self.owned_value(v)
+    }
+
+    /// Whether [`Self::last_use`] moves `v` (the lowering of `e`): a plain owned local declared
+    /// deeper than `base`.
+    fn last_use_moves(&self, e: &Expr, v: &MirExpr, base: usize) -> bool {
+        matches!((e, &v.kind), (Expr::Var(..), MirExprKind::Local(name))
+            if self.owning(&v.ty) && self.owned.iter().any(|(d, l, _)| l == name && *d > base))
     }
 
     /// Bind `v` to an unowned temporary in `out` so it is computed before pending drops
@@ -249,19 +257,72 @@ impl FnLower<'_, '_> {
         read_local(&name, &ty)
     }
 
+    // @sace-calls ensures_reads_outside_old
+    // @sace-calls own_local
+    // @sace-calls fresh
+    // @sace-calls read_local
+    /// Deep-clone every owning `take` parameter that `ensures` reads (outside `old(...)`) into a
+    /// hidden owned `$ens_param_<name>` local at entry. The body may move the parameter (zeroing
+    /// it) before any `return`, so `ensures` reads the snapshot, while `return x` still moves
+    /// `x` itself into `result`. The snapshot is dropped with the function scope on every
+    /// return and before a failing `ensures` traps.
+    pub(super) fn snapshot_ensures_params(&mut self, out: &mut Vec<MirStmt>) {
+        let decl = self.decl;
+        for p in &decl.sig.params {
+            if p.mode != ParamMode::Take || !ensures_reads_outside_old(&decl.contracts, &p.name) {
+                continue;
+            }
+            let Some((local, ty)) = self.params.get(&p.name).cloned() else { continue };
+            if !self.owning(&ty) {
+                continue;
+            }
+            let name = self.fresh(&format!("$ens_param_{}", p.name));
+            let value = MirExpr::new(ty.clone(), MirExprKind::DeepClone(Box::new(read_local(&local, &ty))));
+            out.push(MirStmt::Let { name: name.clone(), ty: ty.clone(), value });
+            self.own_local(&name, &ty);
+            self.ens_params.insert(p.name.clone(), (name, ty));
+        }
+    }
+
+    // @sace-calls drops_above
+    // @sace-calls whole
+    // @sace-calls not
+    /// The check of one lowered `ensures` condition. On failure every owned local (and an
+    /// owning `result`) is dropped before the contract trap, so a failed contract leaks nothing.
+    fn ensures_check(&self, cond: MirExpr, result: Option<&str>) -> MirStmt {
+        let mut drops = self.drops_above(0);
+        if let Some(name) = result.filter(|_| self.owning(&self.ret)) {
+            drops.push(MirStmt::Drop(whole(name, &self.ret)));
+        }
+        if drops.is_empty() {
+            return MirStmt::TrapIf { cond: not(cond), code: TRAP_CONTRACT };
+        }
+        drops.push(MirStmt::TrapIf { cond: MirExpr::new(MirType::Bool, MirExprKind::Bool(true)), code: TRAP_CONTRACT });
+        MirStmt::If { cond: not(cond), then_body: drops, else_body: Vec::new() }
+    }
+
     // @sace-calls flush
     // @sace-calls lowered_ends
     // @sace-calls last_use
     // @sace-calls park
     // @sace-calls drops_above
+    // @sace-calls last_use_moves
+    // @sace-calls ensures_check
     /// `return [value]`: the value (moved when it is a local), every owned local dropped, then
     /// the `ensures` checks over `result`.
     pub(super) fn lower_return(&mut self, value: Option<&Expr>, out: &mut Vec<MirStmt>) -> Result<(), MirError> {
         let ret = self.ret.clone();
         let mark = self.owned.len();
+        // `(source name, MIR local)` of a moved `return x`: a shadowing local is not the param.
+        let mut moved_param = None;
         let val = match value {
             Some(e) => {
                 let v = self.typed(e, &ret, "return")?;
+                if let (Expr::Var(name, _), MirExprKind::Local(local)) = (e, &v.kind)
+                    && self.last_use_moves(e, &v, 0)
+                {
+                    moved_param = Some((name.clone(), local.clone()));
+                }
                 Some(self.last_use(e, v, 0))
             }
             None => None,
@@ -289,8 +350,18 @@ impl FnLower<'_, '_> {
             name
         });
         let mut scope = self.params.clone();
+        // Snapshotted `take` parameters (possibly moved and zeroed by now) read their snapshot.
+        scope.extend(self.ens_params.clone());
         if let Some(name) = &binding {
             scope.insert("result".to_string(), (name.clone(), ret.clone()));
+            // `return x` moved the `take` parameter `x` itself (not a local shadowing it):
+            // `ensures` reads it through `result`.
+            if let Some((param, local)) = moved_param
+                && !self.ens_params.contains_key(&param)
+                && self.params.get(&param).is_some_and(|(param_local, _)| *param_local == local)
+            {
+                scope.insert(param, (name.clone(), ret.clone()));
+            }
         }
         let saved = std::mem::replace(&mut self.scopes, vec![scope]);
         let decl = self.decl;
@@ -300,7 +371,7 @@ impl FnLower<'_, '_> {
                 match self.lower_expr(e, Some(&MirType::Bool)) {
                     Ok(cond) => {
                         self.flush(out);
-                        out.push(MirStmt::TrapIf { cond: not(cond), code: TRAP_CONTRACT });
+                        out.push(self.ensures_check(cond, binding.as_deref()));
                     }
                     Err(err) => res = Err(err),
                 }

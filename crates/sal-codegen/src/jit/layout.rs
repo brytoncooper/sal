@@ -1,13 +1,49 @@
-//! Cycle-safe recursive 8-byte-aligned layouts for nested `Record` and `Choice` aggregates.
+//! Cycle-safe recursive 8-byte-aligned AST layouts for nested `Record` and `Choice`
+//! aggregates, used by `SAL-MIR` lowering to number choice variants (tags) and to reject
+//! cyclic or oversized value aggregates before `SAL-MIR` recomputes array-aware offsets.
 
-use super::choice::{ChoiceLayout, VariantFieldLayout, VariantLayout};
-use super::lower::{RecordFieldLayout, RecordLayout};
-use super::{JitError, JitType, scalar_of_type_expr, unwrap_unit_type};
+use super::{JitError, unwrap_unit_type};
 use sal_core::ast::{ChoiceDecl, RecordDecl, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Byte offset of one record field.
+#[derive(Debug, Clone)]
+pub struct RecordFieldLayout {
+    pub offset: i32,
+}
+
+/// Field offsets and total size of a record.
+#[derive(Debug, Clone)]
+pub struct RecordLayout {
+    pub field_offsets: BTreeMap<String, RecordFieldLayout>,
+    pub size_bytes: u32,
+}
+
+/// Byte offset of one variant payload field (after the `i64` tag).
+#[derive(Debug, Clone)]
+pub struct VariantFieldLayout {
+    pub name: String,
+    pub offset: i32,
+}
+
+/// One choice variant with its tag.
+#[derive(Debug, Clone)]
+pub struct VariantLayout {
+    pub name: String,
+    pub tag: i64,
+    pub fields: Vec<VariantFieldLayout>,
+}
+
+/// Variants and total size of a choice.
+#[derive(Debug, Clone)]
+pub struct ChoiceLayout {
+    pub variants: Vec<VariantLayout>,
+    pub size_bytes: u32,
+}
+
 const MAX_AGG_BYTES: u32 = 16 * 1024 * 1024;
 
+/// `(records, choices, variant -> (choice, tag))`, as built by [`build_aggregate_layouts`].
 pub type AggregateLayouts = (
     BTreeMap<String, RecordLayout>,
     BTreeMap<String, ChoiceLayout>,
@@ -47,6 +83,7 @@ fn offset_i32(cursor: u32, owner: &str) -> Result<i32, JitError> {
     })
 }
 
+/// Memoizing, cycle-detecting builder state for [`build_aggregate_layouts`].
 struct LayoutBuilder<'a> {
     units: &'a BTreeMap<String, TypeExpr>,
     record_decls: &'a BTreeMap<String, RecordDecl>,
@@ -56,36 +93,31 @@ struct LayoutBuilder<'a> {
     visiting: BTreeSet<(bool, String)>,
 }
 
-fn field_kind_and_size(
-    st: &mut LayoutBuilder<'_>,
-    ty: &TypeExpr,
-) -> Result<(JitType, u32), JitError> {
+// @sace-calls unwrap_unit_type
+// @sace-calls resolve_record
+// @sace-calls resolve_choice
+/// Inline byte size of a value of `ty` (8 for scalars, arrays inline).
+fn field_size(st: &mut LayoutBuilder<'_>, ty: &TypeExpr) -> Result<u32, JitError> {
     match unwrap_unit_type(ty, st.units) {
         TypeExpr::Array { elem, size } => {
-            let (kind, elem_size) = field_kind_and_size(st, elem)?;
-            let stride = align8(elem_size, "Array")?;
-            let len = u32::try_from(*size).ok();
-            let total = len
+            let stride = align8(field_size(st, elem)?, "Array")?;
+            u32::try_from(*size)
+                .ok()
                 .and_then(|n| stride.checked_mul(n))
                 .filter(|total| *total <= MAX_AGG_BYTES)
+                .map(|total| total.max(8))
                 .ok_or_else(|| JitError::Lower {
                     function: "<module>".to_string(),
                     message: format!("array type `{ty}` exceeds maximum layout size ({MAX_AGG_BYTES} bytes)"),
-                })?;
-            Ok((JitType::Array(Box::new(kind), len.unwrap_or(0)), total.max(8)))
+                })
         }
-        TypeExpr::Named(n) if st.record_decls.contains_key(n) => {
-            let size = resolve_record(st, n)?;
-            Ok((JitType::Record(n.clone()), size))
-        }
-        TypeExpr::Named(n) if st.choice_decls.contains_key(n) => {
-            let size = resolve_choice(st, n)?;
-            Ok((JitType::Choice(n.clone()), size))
-        }
-        other => Ok((JitType::Scalar(scalar_of_type_expr(other, st.units)), 8)),
+        TypeExpr::Named(n) if st.record_decls.contains_key(n) => resolve_record(st, n),
+        TypeExpr::Named(n) if st.choice_decls.contains_key(n) => resolve_choice(st, n),
+        _ => Ok(8),
     }
 }
 
+// @sace-calls field_size
 fn resolve_record(st: &mut LayoutBuilder<'_>, name: &str) -> Result<u32, JitError> {
     if let Some(existing) = st.records.get(name) {
         return Ok(existing.size_bytes);
@@ -107,10 +139,10 @@ fn resolve_record(st: &mut LayoutBuilder<'_>, name: &str) -> Result<u32, JitErro
     let mut cursor = 0u32;
     let mut field_offsets = BTreeMap::new();
     for field in &decl.fields {
-        let (kind, field_size) = field_kind_and_size(st, &field.ty)?;
+        let size = field_size(st, &field.ty)?;
         let offset = offset_i32(cursor, name)?;
-        field_offsets.insert(field.name.clone(), RecordFieldLayout { offset, kind });
-        cursor = checked_advance(cursor, field_size, name)?;
+        field_offsets.insert(field.name.clone(), RecordFieldLayout { offset });
+        cursor = checked_advance(cursor, size, name)?;
     }
     let size_bytes = cursor.max(8);
     st.visiting.remove(&key);
@@ -124,6 +156,7 @@ fn resolve_record(st: &mut LayoutBuilder<'_>, name: &str) -> Result<u32, JitErro
     Ok(size_bytes)
 }
 
+// @sace-calls field_size
 fn resolve_choice(st: &mut LayoutBuilder<'_>, name: &str) -> Result<u32, JitError> {
     if let Some(existing) = st.choices.get(name) {
         return Ok(existing.size_bytes);
@@ -148,14 +181,10 @@ fn resolve_choice(st: &mut LayoutBuilder<'_>, name: &str) -> Result<u32, JitErro
         let mut cursor = 8u32;
         let mut fields = Vec::with_capacity(variant.fields.len());
         for field in &variant.fields {
-            let (kind, field_size) = field_kind_and_size(st, &field.ty)?;
+            let size = field_size(st, &field.ty)?;
             let offset = offset_i32(cursor, name)?;
-            fields.push(VariantFieldLayout {
-                name: field.name.clone(),
-                offset,
-                kind,
-            });
-            cursor = checked_advance(cursor, field_size, name)?;
+            fields.push(VariantFieldLayout { name: field.name.clone(), offset });
+            cursor = checked_advance(cursor, size, name)?;
         }
         max_size = max_size.max(cursor);
         variants.push(VariantLayout {
@@ -176,7 +205,9 @@ fn resolve_choice(st: &mut LayoutBuilder<'_>, name: &str) -> Result<u32, JitErro
     Ok(size_bytes)
 }
 
-// @sace-calls slice_layout
+// @sace-calls resolve_record
+// @sace-calls resolve_choice
+/// Lay out every record and choice; returns `(records, choices, variant -> (choice, index))`.
 pub fn build_aggregate_layouts(
     units: &BTreeMap<String, TypeExpr>,
     record_decls: &BTreeMap<String, RecordDecl>,
@@ -196,7 +227,6 @@ pub fn build_aggregate_layouts(
     for name in choice_decls.keys() {
         let _ = resolve_choice(&mut builder, name)?;
     }
-    builder.records.insert(super::slices::SLICE_RECORD.to_string(), super::slices::slice_layout());
     let mut variants = BTreeMap::new();
     for (choice_name, layout) in &builder.choices {
         for (idx, v) in layout.variants.iter().enumerate() {
@@ -206,17 +236,38 @@ pub fn build_aggregate_layouts(
     Ok((builder.records, builder.choices, variants))
 }
 
-/// Byte size of a value of `ty` inside an aggregate slot: 8 for scalars, the laid-out size
-/// for records and choices, and `len * size(elem)` for fixed-size arrays (all multiples of 8).
-pub(crate) fn jit_type_size(
-    ty: &JitType,
-    records: &BTreeMap<String, RecordLayout>,
-    choices: &BTreeMap<String, ChoiceLayout>,
-) -> u32 {
-    match ty {
-        JitType::Scalar(_) => 8,
-        JitType::Record(name) => records.get(name).map_or(8, |l| l.size_bytes),
-        JitType::Choice(name) => choices.get(name).map_or(8, |l| l.size_bytes),
-        JitType::Array(elem, len) => jit_type_size(elem, records, choices).saturating_mul(*len).max(8),
+#[cfg(test)]
+mod tests {
+    use super::build_aggregate_layouts;
+    use sal_core::ast::Item;
+    use sal_core::parse_module;
+    use std::collections::BTreeMap;
+
+    // @sace-calls build_aggregate_layouts
+    #[test]
+    fn layouts_number_variants_inline_arrays_and_reject_cycles() -> Result<(), String> {
+        let src = "record P\n  x: Int\n  xs: Array<Int, 3>\n  y: Int\nend\nchoice S\n  Dot\n  Box(p: P, k: Int)\nend\nfunction f() returns Int do return 0 end\n";
+        let module = parse_module(src).map_err(|e| e.to_string())?;
+        let (mut records, mut choices) = (BTreeMap::new(), BTreeMap::new());
+        for item in &module.items {
+            match item {
+                Item::Record(r) => drop(records.insert(r.name.clone(), r.clone())),
+                Item::Choice(c) => drop(choices.insert(c.name.clone(), c.clone())),
+                _ => {}
+            }
+        }
+        let (rl, cl, variants) = build_aggregate_layouts(&BTreeMap::new(), &records, &choices).map_err(|e| e.to_string())?;
+        let p = rl.get("P").ok_or("missing P")?;
+        assert_eq!(p.size_bytes, 40);
+        assert_eq!(p.field_offsets.get("y").map(|f| f.offset), Some(32));
+        let s = cl.get("S").ok_or("missing S")?;
+        assert_eq!(s.size_bytes, 56);
+        assert_eq!(s.variants.iter().map(|v| (v.name.as_str(), v.tag)).collect::<Vec<_>>(), [("Dot", 0), ("Box", 1)]);
+        assert_eq!(variants.get("Box"), Some(&("S".to_string(), 1)));
+        let cyclic = parse_module("record R\n  next: R\nend\n").map_err(|e| e.to_string())?;
+        let Some(Item::Record(r)) = cyclic.items.first() else { return Err("expected a record".to_string()) };
+        let decls = BTreeMap::from([(r.name.clone(), r.clone())]);
+        assert!(build_aggregate_layouts(&BTreeMap::new(), &decls, &BTreeMap::new()).is_err());
+        Ok(())
     }
 }

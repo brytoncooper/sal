@@ -192,3 +192,80 @@ end
         );
     }
 }
+
+/// Two 4 KiB `Big` frames: 25 leaked frames (100 KiB) would exhaust the 64 KiB shadow stack.
+fn big_frame_sal() -> String {
+    let zeros = vec!["0"; 512].join(", ");
+    format!(
+        "record Big\n  a: Array<Int, 512>\nend\n\
+         function inner(i: Int) returns Int\n  let b = Big(a: [{zeros}])\n  return arrayGet(b.a, i) + 7\nend\n\
+         function outer(i: Int) returns Int\n  let b = Big(a: [{zeros}])\n  return inner(i) + arrayGet(b.a, 0)\nend\n"
+    )
+}
+
+/// P0-3: bounds traps restore `$sp` in the trapping frame, and the loader restores it across
+/// nested frames, so repeated caught traps never wedge the instance.
+#[test]
+fn repeated_wasm_traps_never_leak_the_shadow_stack() {
+    let module = check_sal(&big_frame_sal());
+    let artifact = compile_module_wasm(&module).expect("compile big-frame module to wasm");
+    if node_available() {
+        run_node_wasm_with_loader(
+            &artifact.bytes,
+            &artifact.js_loader,
+            true,
+            "for (let k = 0; k < 25; k++) mustTrap('raw inner ' + k, () => e.inner(600n));\n\
+             if (e.inner(0n) !== 7n) throw new Error('raw inner(0) after 25 traps');\n\
+             for (let k = 0; k < 25; k++) mustTrap('inner ' + k, () => loaded.inner(600));\n\
+             if (loaded.inner(0) !== 7n) throw new Error('inner(0) after 25 traps');\n\
+             for (let k = 0; k < 25; k++) mustTrap('outer ' + k, () => loaded.outer(600));\n\
+             if (loaded.outer(0) !== 7n) throw new Error('outer(0) after 25 nested traps');",
+        );
+    }
+}
+
+/// P2-8: parameters named `sret` or after JS reserved words still yield a valid loader.
+#[test]
+fn es_loader_names_parameters_positionally() {
+    let src = "record Pair\n  a: Int\n  b: Int\nend\n\
+               function mk(sret: Int, class: Int) returns Pair\n  return Pair(a: sret, b: class)\nend\n\
+               function pick(default: Int) returns Int\n  return default + 1\nend\n";
+    let artifact = compile_module_wasm(&check_sal(src)).expect("compile reserved-name module to wasm");
+    if node_available() {
+        run_node_wasm_with_loader(
+            &artifact.bytes,
+            &artifact.js_loader,
+            false,
+            "loaded.mk(3, 4, 64);\n\
+             const m = new BigInt64Array(loaded.memory.buffer);\n\
+             if (m[8] !== 3n || m[9] !== 4n) throw new Error('mk wrote ' + m[8] + ',' + m[9]);\n\
+             if (loaded.pick(1) !== 2n) throw new Error('pick(1)');",
+        );
+    }
+}
+
+/// P2-9: a narrow integer returned by a host import is re-canonicalized to its width.
+#[test]
+fn extern_narrow_int_results_are_masked_in_wasm() {
+    let src = "extern function hostByte(k: Int) returns UInt8\n\
+               function viaHost(k: Int) returns Int\n  effects [ffi]\ndo\n  let b = hostByte(k)\n  return b as Int\nend\n";
+    let artifact = compile_module_wasm(&check_sal(src)).expect("compile extern narrow wasm");
+    if !node_available() {
+        return;
+    }
+    let tmp = common::TempDir::new("wasm_extern_narrow");
+    let (wasm_path, loader_path, runner_path) = (tmp.path().join("m.wasm"), tmp.path().join("l.mjs"), tmp.path().join("r.mjs"));
+    std::fs::write(&wasm_path, &artifact.bytes).expect("write wasm");
+    std::fs::write(&loader_path, &artifact.js_loader).expect("write loader");
+    let runner = format!(
+        "import fs from 'node:fs';\nimport {{ instantiateSal }} from 'file://{}';\n\
+         const loaded = await instantiateSal(fs.readFileSync('{}'), {{ env: {{ hostByte: (k) => Number(k) + 290 }} }});\n\
+         const got = loaded.viaHost(10);\n\
+         if (got !== 44n) throw new Error('expected UInt8 300 & 0xFF = 44, got ' + got);\n",
+        loader_path.display(),
+        wasm_path.display()
+    );
+    std::fs::write(&runner_path, runner).expect("write runner");
+    let out = std::process::Command::new("node").arg(&runner_path).output().expect("run node");
+    assert!(out.status.success(), "node extern narrow test failed: {}", String::from_utf8_lossy(&out.stderr));
+}

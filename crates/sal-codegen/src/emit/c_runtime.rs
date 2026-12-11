@@ -119,7 +119,8 @@ fn emit_c_arith_width(out: &mut String, w: IntWidth, fault_flag: bool) {
                  static inline {t} sal_mul_{s}({t} a, {t} b) {{ uint64_t r = (uint64_t)a * (uint64_t)b; if (r > {hi}) {ov} return ({t})r; }}\n\
                  #endif\n\
                  static inline {t} sal_div_{s}({t} a, {t} b) {{ if (b == 0) {dz} return ({t})(a / b); }}\n\
-                 static inline {t} sal_rem_{s}({t} a, {t} b) {{ if (b == 0) {dz} return ({t})(a % b); }}"
+                 static inline {t} sal_rem_{s}({t} a, {t} b) {{ if (b == 0) {dz} return ({t})(a % b); }}\n\
+                 static inline {t} sal_neg_{s}({t} a) {{ if (a != 0) {ov} return 0; }}"
             );
         }
         IntWidth::UInt64 => {
@@ -130,7 +131,8 @@ fn emit_c_arith_width(out: &mut String, w: IntWidth, fault_flag: bool) {
                  static inline uint64_t sal_mul_u64(uint64_t a, uint64_t b) {{ if (b != 0 && a > UINT64_MAX / b) {ov} return a * b; }}\n\
                  #endif\n\
                  static inline uint64_t sal_div_u64(uint64_t a, uint64_t b) {{ if (b == 0) {dz} return a / b; }}\n\
-                 static inline uint64_t sal_rem_u64(uint64_t a, uint64_t b) {{ if (b == 0) {dz} return a % b; }}"
+                 static inline uint64_t sal_rem_u64(uint64_t a, uint64_t b) {{ if (b == 0) {dz} return a % b; }}\n\
+                 static inline uint64_t sal_neg_u64(uint64_t a) {{ if (a != 0) {ov} return 0; }}"
             );
         }
     }
