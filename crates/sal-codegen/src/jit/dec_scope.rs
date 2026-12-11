@@ -134,6 +134,10 @@ pub fn module_uses_decimal(sal_mod: &Module) -> bool {
             f.sig.params.iter().any(|p| type_expr_mentions_decimal(&p.ty))
                 || type_expr_mentions_decimal(&f.sig.ret)
                 || stmts_mention_decimal(&f.body)
+                || f.contracts.iter().any(|c| match c {
+                    sal_core::ast::ContractClause::Requires(e, _)
+                    | sal_core::ast::ContractClause::Ensures(e, _) => expr_mentions_decimal(e),
+                })
         }
         Item::ExternFn(sig) => {
             sig.name.starts_with("sal_rt_dec_")

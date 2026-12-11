@@ -87,13 +87,17 @@ impl<'a> Interpreter<'a> {
                 _ => Err(runtime("field access requires a record")),
             },
             Expr::Call { callee, args, .. } => return self.call(frame, callee, args),
-            Expr::Old { expr, .. } => {
+            Expr::Old { expr: inner, .. } => {
+                let key = std::ptr::from_ref(expr).addr();
+                if let Some(val) = frame.old_snapshots.get(&key) {
+                    return Ok(val.clone());
+                }
                 return self.expr(
                     &mut Frame {
                         scopes: vec![frame.old.clone()],
                         ..Frame::default()
                     },
-                    expr,
+                    inner,
                     hint,
                 );
             }

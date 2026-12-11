@@ -7,6 +7,20 @@ use super::super::{
 use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr};
 use sal_core::numeric::{Decimal128, IntWidth};
 
+pub fn c_ident(name: &str) -> String {
+    match name {
+        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double"
+        | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int"
+        | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
+        | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
+        | "volatile" | "while" | "_Alignas" | "_Alignof" | "_Atomic" | "_Bool" | "_Complex"
+        | "_Generic" | "_Imaginary" | "_Noreturn" | "_Static_assert" | "_Thread_local"
+        | "bool" | "true" | "false" | "alignas" | "alignof" | "constexpr" | "nullptr"
+        | "static_assert" | "thread_local" | "typeof" | "typeof_unqual" => format!("sal_{name}"),
+        _ => name.to_string(),
+    }
+}
+
 pub fn c_int_lit_typed(n: i128, width: Option<IntWidth>) -> Result<String, EmitError> {
     if let Some(w) = width {
         if !w.in_range(n) {
@@ -105,7 +119,7 @@ fn emit_c_ctor_fields(
         let field = resolve_ctor_field(a, idx, fields);
         let v = emit_c_expr(&a.expr, field.map(|f| &f.ty), ctx, st, uses)?;
         inits.push(match field {
-            Some(f) => format!(".{} = {v}", f.name),
+            Some(f) => format!(".{} = {v}", c_ident(&f.name)),
             None => v,
         });
     }
@@ -146,21 +160,23 @@ pub fn emit_c_call(
     }
     if let Some(rec) = ctx.records.get(callee) {
         let body = emit_c_ctor_fields(args, &rec.fields, ctx, st, uses)?;
-        return Ok(format!("({callee}){{ {body} }}"));
+        return Ok(format!("({}){{ {body} }}", c_ident(callee)));
     }
     if let Some(choice_name) = ctx.variants.get(callee)
         && let Some(ch) = ctx.choices.get(choice_name)
         && let Some(variant) = ch.variants.iter().find(|v| v.name == callee)
     {
+        let c_ch = c_ident(choice_name);
+        let c_v = c_ident(callee);
         if !choice_has_payload(ch) {
-            return Ok(format!("{choice_name}_{callee}"));
+            return Ok(format!("{c_ch}_{c_v}"));
         }
         if variant.fields.is_empty() {
-            return Ok(format!("({choice_name}){{ .tag = {choice_name}_TAG_{callee} }}"));
+            return Ok(format!("({c_ch}){{ .tag = {c_ch}_TAG_{c_v} }}"));
         }
         let body = emit_c_ctor_fields(args, &variant.fields, ctx, st, uses)?;
         return Ok(format!(
-            "({choice_name}){{ .tag = {choice_name}_TAG_{callee}, .data = {{ .{callee} = {{ {body} }} }} }}"
+            "({c_ch}){{ .tag = {c_ch}_TAG_{c_v}, .data = {{ .{c_v} = {{ {body} }} }} }}"
         ));
     }
     let Some(sig) = ctx.functions.get(callee) else {
@@ -181,7 +197,7 @@ pub fn emit_c_call(
             && is_existing_ptr
             && let Expr::Var(n, _) = &a.expr
         {
-            rendered.push(n.clone());
+            rendered.push(c_ident(n));
             continue;
         }
         let v = emit_c_expr(&a.expr, param.map(|p| &p.ty), ctx, st, uses)?;
@@ -200,7 +216,7 @@ pub fn emit_c_call(
             rendered.push(v);
         }
     }
-    Ok(format!("{callee}({})", rendered.join(", ")))
+    Ok(format!("{}({})", c_ident(callee), rendered.join(", ")))
 }
 
 pub fn emit_c_cast(
@@ -279,5 +295,66 @@ pub fn emit_c_cast(
             }
         }
         _ => Err(unsupported(TARGET, format!("cast to `{ty}`"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::c_ident;
+    use crate::{EmitTarget, emit_module};
+    use sal_core::{check_module, parse_module};
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn c11_keywords_escape_and_compile_under_cc() {
+        assert_eq!(c_ident("add"), "add");
+        assert_eq!(c_ident("sal_res"), "sal_res");
+        let kws = [
+            "default", "switch", "register", "restrict", "auto", "signed", "unsigned", "volatile",
+            "goto", "sizeof", "static", "const", "void", "char", "double", "float", "int", "long",
+            "short", "struct", "typedef", "union", "inline", "_Bool", "_Atomic", "bool",
+        ];
+        for kw in kws {
+            assert_eq!(c_ident(kw), format!("sal_{kw}"));
+            let src = format!(
+                "record KwBox\n  {kw}: Int32\nend\n\
+                 choice KwChoice\n  Empty\n  Wrap({kw}: Int32)\nend\n\
+                 function {kw}(edit boxIn: KwBox, x: Int32) returns Int32\n  effects none\ndo\n\
+                   boxIn.{kw} = boxIn.{kw} + x\n  return boxIn.{kw}\nend\n\
+                 function readParam({kw}: Int32, boxIn: KwBox) returns Int32\n  effects none\ndo\n\
+                   let mut v: Int32 = {kw} + boxIn.{kw}\n  return v\nend\n\
+                 function probe(x: Int32) returns Int32\n  effects none\ndo\n\
+                   let mut b: KwBox = KwBox({kw}: x)\n  let c: KwChoice = Wrap({kw}: x)\n\
+                   match c\n    case Wrap(v)\n      return {kw}(edit b, v) + readParam(v, b)\n    case Empty\n      return 0\n  end\nend\n\
+                 function matchBind(c: KwChoice) returns Int32\n  effects none\ndo\n\
+                   match c\n    case Wrap({kw})\n      return {kw}\n    case Empty\n      return 0\n  end\nend\n"
+            );
+            let parsed = parse_module(&src);
+            assert!(parsed.is_ok(), "parse failed for `{kw}`");
+            let Ok(module) = parsed else { continue };
+            assert!(check_module(&module).is_ok(), "check failed for `{kw}`");
+            let emitted = emit_module(&module, EmitTarget::C);
+            assert!(emitted.is_ok(), "emit C failed for `{kw}`");
+            let Ok(emitted) = emitted else { continue };
+            if let Ok(mut child) = Command::new("cc")
+                .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-c", "-o", "/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    assert!(stdin.write_all(emitted.as_bytes()).is_ok());
+                }
+                if let Ok(out) = child.wait_with_output() {
+                    assert!(
+                        out.status.success(),
+                        "cc failed for `{kw}`:\n{}\n--- emitted ---\n{emitted}",
+                        String::from_utf8_lossy(&out.stderr),
+                    );
+                }
+            }
+        }
     }
 }

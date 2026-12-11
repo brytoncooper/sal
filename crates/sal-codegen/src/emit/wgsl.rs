@@ -9,20 +9,20 @@ mod wgsl_wrappers;
 
 use super::common::const_int_literal;
 use super::order::{functions_in_dependency_order, types_in_dependency_order};
-use super::{EmitContext, EmitError, check_call_aliasing, check_not_must, unsupported};
+use super::{EmitContext, EmitError, check_call_aliasing, unsupported};
 use sal_core::ast::{
     BinOp, CallArg, Expr, FnDecl, Item, ParamMode, Stmt, TypeExpr, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use wgsl_edit::{edit_place, edit_wrapper};
+use wgsl_edit::{edit_place, edit_wrapper, wgsl_ident};
 use wgsl_rt::{
     WgslHelper, WgslScalar, emit_wgsl_helpers, wgsl_bin_helper, wgsl_cast_expr, wgsl_helper_name,
     wgsl_scalar_name, wgsl_scalar_of, wgsl_scalar_of_name, wgsl_scalar_sal_type,
 };
 
-use wgsl_wrappers::{Wrappers, emit_record_ctor};
+use wgsl_wrappers::{WgslContracts, Wrappers, body_always_returns, emit_ensures_checks, emit_record_ctor, emit_wgsl_return};
 
 const TARGET: &str = "wgsl";
 
@@ -31,6 +31,7 @@ struct WgslFnState<'a> {
     locals: BTreeMap<String, TypeExpr>,
     ret_ty: &'a TypeExpr,
     wrappers: &'a RefCell<Wrappers>,
+    contracts: WgslContracts,
 }
 
 #[derive(Default)]
@@ -80,7 +81,7 @@ impl WgslSetup {
 fn wgsl_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
     if let TypeExpr::Named(n) = ty && ctx.units.contains_key(n) {
         return match ctx.resolve_base(ty) {
-            TypeExpr::Named(base) if wgsl_scalar_of_name(base).is_some() => Ok(n.clone()),
+            TypeExpr::Named(base) if wgsl_scalar_of_name(base).is_some() => Ok(wgsl_ident(n)),
             other => Err(unsupported(TARGET, format!("unit `{n}` over `{other}`"))),
         };
     }
@@ -91,7 +92,7 @@ fn wgsl_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
                 "Bool" => Ok("bool".to_string()),
                 "Unit" => Err(unsupported(TARGET, "Unit value type")),
                 other => match ctx.records.get(other) {
-                    Some(rec) => { check_not_must(rec, TARGET)?; Ok(other.to_string()) }
+                    Some(_) => Ok(wgsl_ident(other)),
                     None if ctx.choices.contains_key(other) => Err(unsupported(TARGET, format!("choice `{other}`"))),
                     None => Err(unsupported(TARGET, format!("type `{other}`"))),
                 },
@@ -112,7 +113,8 @@ fn emit_wgsl_cast(expr: &Expr, ty: &TypeExpr, ctx: &EmitContext, st: &WgslFnStat
             WgslScalar::F32 => true,
         };
         if !ok { return Err(unsupported(TARGET, format!("cast literal `{n}` to `{ty}`"))); }
-        return Ok(format!("{}({n})", wgsl_scalar_name(dst)));
+        let suffix = if dst == WgslScalar::U32 { "u" } else { "" };
+        return Ok(format!("{}({n}{suffix})", wgsl_scalar_name(dst)));
     }
     if matches!(expr, Expr::Call { callee, .. } if callee == "arrayLength") {
         return Ok(format!("{}({})", wgsl_scalar_name(dst), emit_wgsl_expr(expr, None, ctx, st, helpers, setup)?));
@@ -172,7 +174,7 @@ fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFn
         rendered.push(if a.mode == ParamMode::Edit {
             let (root, path) = edit_place(&a.expr)?;
             if !path.is_empty() { fields.push((idx, root, path)); }
-            if st.ptr_params.contains(root) { root.to_string() } else { format!("&{root}") }
+            if st.ptr_params.contains(root) { wgsl_ident(root) } else { format!("&{}", wgsl_ident(root)) }
         } else {
             let value = emit_wgsl_expr(&a.expr, p_ty, ctx, st, helpers, setup)?;
             reads.push((idx, p_ty, setup.statements.len()));
@@ -185,15 +187,20 @@ fn emit_wgsl_call(callee: &str, args: &[CallArg], ctx: &EmitContext, st: &WgslFn
             setup.capture_operand(&mut rendered[index], ty, position, ctx, st)?;
         }
     }
-    let target = if fields.is_empty() { callee.to_string() } else { edit_wrapper(sig, &fields, ctx, st)? };
+    let target = if fields.is_empty() { wgsl_ident(callee) } else { edit_wrapper(sig, &fields, ctx, st)? };
     Ok(setup.call(format!("{target}({})", rendered.join(", "))))
 }
 
 // @sace-calls capture_operand
 fn emit_wgsl_expr(expr: &Expr, expected: Option<&TypeExpr>, ctx: &EmitContext, st: &WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>, setup: &mut WgslSetup) -> Result<String, EmitError> {
     match expr {
-        Expr::IntLit(n, _) if (i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(n) => Ok(n.to_string()),
-        Expr::IntLit(n, _) => Err(unsupported(TARGET, format!("integer literal `{n}` out of 32-bit range"))),
+        Expr::IntLit(n, _) => match wgsl_scalar_of(expected, ctx) {
+            Some(WgslScalar::U32) if (0..=i128::from(u32::MAX)).contains(n) => Ok(format!("{n}u")),
+            Some(WgslScalar::I32) if (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(n) => Ok(n.to_string()),
+            None if (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(n) => Ok(n.to_string()),
+            None if (0..=i128::from(u32::MAX)).contains(n) => Ok(format!("{n}u")),
+            _ => Err(unsupported(TARGET, format!("integer literal `{n}` out of 32-bit range"))),
+        },
         Expr::FloatLit(v, raw, _) if v.is_finite() => Ok(raw.clone()),
         Expr::FloatLit(_, _, _) => Err(unsupported(TARGET, "non-finite float literal")),
         Expr::BoolLit(b, _) => Ok(b.to_string()),
@@ -202,7 +209,7 @@ fn emit_wgsl_expr(expr: &Expr, expected: Option<&TypeExpr>, ctx: &EmitContext, s
             if !st.locals.contains_key(v) && ctx.variants.contains_key(v) {
                 return Err(unsupported(TARGET, format!("choice variant `{v}`")));
             }
-            Ok(if st.ptr_params.contains(v.as_str()) { format!("(*{v})") } else { v.clone() })
+            Ok(if st.ptr_params.contains(v.as_str()) { format!("(*{})", wgsl_ident(v)) } else { wgsl_ident(v) })
         }
         Expr::UnitWrap { expr, unit, .. } => {
             let base = ctx.units.get(unit).ok_or_else(|| unsupported(TARGET, format!("unknown unit `{unit}`")))?;
@@ -275,19 +282,25 @@ fn emit_wgsl_expr(expr: &Expr, expected: Option<&TypeExpr>, ctx: &EmitContext, s
                         return Ok(setup.call(format!("{}({l}, {r})", wgsl_helper_name(h))));
                     },
                     None if matches!(l_inf, Some(TypeExpr::Named(ref n)) if n == "Float")
-                        || matches!(r_inf, Some(TypeExpr::Named(ref n)) if n == "Float") => {}
+                        || matches!(r_inf, Some(TypeExpr::Named(ref n)) if n == "Float") => {
+                        if *op == BinOp::Div {
+                            helpers.insert(WgslHelper::DivF32);
+                            return Ok(setup.call(format!("{}({l}, {r})", wgsl_helper_name(WgslHelper::DivF32))));
+                        }
+                    }
                     None => return Err(unsupported(TARGET, format!("untyped integer `{op}`"))),
                 }
             }
             Ok(format!("({l} {op} {r})"))
         }
-        Expr::FieldAccess { base, field, .. } => Ok(format!("{}.{field}", emit_wgsl_expr(base, None, ctx, st, helpers, setup)?)),
+        Expr::FieldAccess { base, field, .. } => Ok(format!("{}.{}", emit_wgsl_expr(base, None, ctx, st, helpers, setup)?, wgsl_ident(field))),
         Expr::Call { callee, args, .. } => emit_wgsl_call(callee, args, ctx, st, helpers, setup),
         Expr::MethodCall { method, .. } => Err(unsupported(TARGET, format!("method call `.{method}(...)`"))),
     }
 }
 
 // @sace-calls flush_statements
+// @sace-calls emit_wgsl_return
 fn emit_wgsl_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &EmitContext, st: &mut WgslFnState<'_>, helpers: &mut BTreeSet<WgslHelper>, setup: &mut WgslSetup) -> Result<(), EmitError> {
     let pad = " ".repeat(indent);
     match stmt {
@@ -300,7 +313,7 @@ fn emit_wgsl_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &EmitContex
             };
             let kw = if *mutable { "var" } else { "let" };
             setup.flush_statements(out, &pad);
-            let _ = writeln!(out, "{pad}{kw} {name}: {} = {rhs};", wgsl_type(&var_ty, ctx)?);
+            let _ = writeln!(out, "{pad}{kw} {}: {} = {rhs};", wgsl_ident(name), wgsl_type(&var_ty, ctx)?);
             st.locals.insert(name.clone(), var_ty);
         }
         Stmt::Assign { target, value, .. } => {
@@ -338,12 +351,9 @@ fn emit_wgsl_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &EmitContex
             st.locals = saved;
             let _ = writeln!(out, "{pad}}}");
         }
-        Stmt::Return { value: Some(e), .. } => {
-            let value = emit_wgsl_expr(e, Some(st.ret_ty), ctx, st, helpers, setup)?;
-            setup.flush_statements(out, &pad);
-            let _ = writeln!(out, "{pad}return {value};");
+        Stmt::Return { value, .. } => {
+            emit_wgsl_return(out, value.as_ref(), &pad, ctx, st, helpers, setup)?;
         }
-        Stmt::Return { value: None, .. } => { let _ = writeln!(out, "{pad}return;"); }
         Stmt::Expr { expr, .. } => {
             let value = emit_wgsl_expr(expr, None, ctx, st, helpers, setup)?;
             setup.flush_statements(out, &pad);
@@ -359,26 +369,33 @@ fn emit_wgsl_stmt(out: &mut String, stmt: &Stmt, indent: usize, ctx: &EmitContex
 }
 
 // @sace-calls emit_pending_wrappers
+// @sace-calls emit_entry
+// @sace-calls body_always_returns
+// @sace-calls emit_ensures_checks
 fn emit_wgsl_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext, helpers: &mut BTreeSet<WgslHelper>, wrappers: &RefCell<Wrappers>) -> Result<(), EmitError> {
     if !f.sig.effects.is_pure() {
         return Err(unsupported(TARGET, format!("effectful function `{}` (effects {})", f.sig.name, f.sig.effects)));
     }
     let ret = if ctx.resolve_base(&f.sig.ret) == &TypeExpr::named("Unit") { String::new() } else { format!(" -> {}", wgsl_type(&f.sig.ret, ctx)?) };
-    let mut state = WgslFnState { ptr_params: BTreeSet::new(), locals: BTreeMap::new(), ret_ty: &f.sig.ret, wrappers };
+    let mut state = WgslFnState { ptr_params: BTreeSet::new(), locals: BTreeMap::new(), ret_ty: &f.sig.ret, wrappers, contracts: WgslContracts::default() };
     let mut params = Vec::with_capacity(f.sig.params.len());
     for p in &f.sig.params {
         let pt = wgsl_type(&p.ty, ctx)?;
         state.locals.insert(p.name.clone(), p.ty.clone());
         if p.mode == ParamMode::Edit {
             state.ptr_params.insert(p.name.as_str());
-            params.push(format!("{}: ptr<function, {pt}>", p.name));
+            params.push(format!("{}: ptr<function, {pt}>", wgsl_ident(&p.name)));
         } else {
-            params.push(format!("{}: {pt}", p.name));
+            params.push(format!("{}: {pt}", wgsl_ident(&p.name)));
         }
     }
-    let mut code = format!("fn {}({}){ret} {{\n", f.sig.name, params.join(", "));
+    let mut code = format!("fn {}({}){ret} {{\n", wgsl_ident(&f.sig.name), params.join(", "));
     let mut setup = WgslSetup::default();
+    state.contracts = WgslContracts::emit_entry(&mut code, &f.contracts, ctx, &state, helpers, &mut setup)?;
     for s in &f.body { emit_wgsl_stmt(&mut code, s, 4, ctx, &mut state, helpers, &mut setup)?; }
+    if ret.is_empty() && !body_always_returns(&f.body) {
+        emit_ensures_checks(&mut code, None, "    ", ctx, &state, helpers, &mut setup)?;
+    }
     code.push_str("}\n\n");
     // Emit wrappers after dependencies and before their first user.
     wrappers.borrow_mut().emit_pending_wrappers(out);
@@ -407,25 +424,26 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
             Item::Unit(u) => {
                 let b = wgsl_scalar_of(Some(&u.base), ctx)
                     .ok_or_else(|| unsupported(TARGET, format!("unit `{}` over `{}`", u.name, u.base)))?;
-                let _ = writeln!(body, "alias {} = {};\n", u.name, wgsl_scalar_name(b));
+                let _ = writeln!(body, "alias {} = {};\n", wgsl_ident(&u.name), wgsl_scalar_name(b));
             }
             Item::Record(r) => {
-                check_not_must(r, TARGET)?;
                 if r.fields.is_empty() { return Err(unsupported(TARGET, format!("empty record `{}`", r.name))); }
-                let _ = writeln!(body, "struct {} {{", r.name);
-                for f in &r.fields { let _ = writeln!(body, "    {}: {},", f.name, wgsl_type(&f.ty, ctx)?); }
+                let _ = writeln!(body, "struct {} {{", wgsl_ident(&r.name));
+                for f in &r.fields { let _ = writeln!(body, "    {}: {},", wgsl_ident(&f.name), wgsl_type(&f.ty, ctx)?); }
                 body.push_str("}\n\n");
             }
             _ => {}
         }
     }
+    let mut needs_fault = false;
     for item in functions {
         if let Item::Fn(f) = item {
+            needs_fault |= !f.contracts.is_empty();
             emit_wgsl_fn(&mut body, f, ctx, &mut helpers, &wrappers)?;
         }
     }
     let mut out = String::from("// Generated by SAL Stage 0 — WebGPU Shading Language (WGSL) GPU compute subset\n\n");
-    emit_wgsl_helpers(&mut out, &helpers);
+    emit_wgsl_helpers(&mut out, &helpers, needs_fault);
     out.push_str(&body);
     Ok(out)
 }

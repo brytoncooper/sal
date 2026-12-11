@@ -225,18 +225,36 @@ do
   let doubleFree = poolFree(p, id0)
   let staleLive = poolIsLive(p, id0)
   let staleSet = poolSet(p, id0, 999)
-  let staleGet = poolGet(p, id0)
-  if not freed or doubleFree or staleLive or staleSet or staleGet != 0
+  if not freed or doubleFree or staleLive or staleSet
     return -2
   end
   let newId = poolAlloc(p, 777)
   if newId == id0 or not poolIsLive(p, newId) or poolGet(p, newId) != 777
     return -3
   end
-  if poolIsLive(p, id0) or poolGet(p, id0) != 0 or poolSet(p, id0, 555)
+  if poolIsLive(p, id0) or poolSet(p, id0, 555)
     return -4
   end
   return poolGet(p, newId) + poolGet(p, id1) + poolCapacity(p)
+end
+
+function poolStaleGetTraps() returns Int
+  effects [alloc]
+do
+  let p = poolNewBounded(2)
+  let id0 = poolAlloc(p, 100)
+  let _ = poolFree(p, id0)
+  return poolGet(p, id0)
+end
+
+function poolAbaGetTraps() returns Int
+  effects [alloc]
+do
+  let p = poolNewBounded(2)
+  let id0 = poolAlloc(p, 100)
+  let _ = poolFree(p, id0)
+  let _ = poolAlloc(p, 777)
+  return poolGet(p, id0)
 end
 "#;
     let module = common::check_sal(src);
@@ -244,6 +262,14 @@ end
 
     assert_eq!(compiled.call_i64("poolZeroCap", &[]).unwrap(), 1);
     assert_eq!(compiled.call_i64("poolAbaAndOom", &[]).unwrap(), 777 + 200 + 2);
+    assert!(matches!(
+        compiled.call_i64("poolStaleGetTraps", &[]),
+        Err(sal_codegen::JitError::RuntimeTrap { .. })
+    ));
+    assert!(matches!(
+        compiled.call_i64("poolAbaGetTraps", &[]),
+        Err(sal_codegen::JitError::RuntimeTrap { .. })
+    ));
 }
 
 #[test]

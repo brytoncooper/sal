@@ -18,6 +18,7 @@ impl<'a> WasmEmitter<'a> {
                 {
                     self.emit_expr_stmt(expr)?;
                 }
+                self.emit_wasm_ensures(None)?;
                 emit_dec_frame_release(self, None)?;
                 self.restore_stack();
                 self.code.ret();
@@ -32,9 +33,10 @@ impl<'a> WasmEmitter<'a> {
                     }
                     None => emit_zero_val(&mut self.code, wasm_val_type(expected)),
                 }
-                if self.dec_mark.is_some() {
+                if self.has_wasm_ensures() || self.dec_mark.is_some() {
                     let ret_tmp = self.fresh_local(wasm_val_type(expected));
                     self.code.local_set(ret_tmp);
+                    self.emit_wasm_ensures(Some(Binding::Scalar { idx: ret_tmp, scalar: expected }))?;
                     emit_dec_frame_release(self, Some(ret_tmp))?;
                     self.restore_stack();
                     self.code.local_get(ret_tmp);
@@ -52,6 +54,7 @@ impl<'a> WasmEmitter<'a> {
                 };
                 let dst = MemLoc::PtrLocal { idx: sret_idx, offset: 0 };
                 self.emit_agg_into_safe(expr, &kind, &dst)?;
+                self.emit_wasm_ensures(Some(Binding::Aggregate { kind, loc: dst }))?;
                 emit_dec_frame_release(self, None)?;
                 self.restore_stack();
                 self.code.ret();
@@ -307,7 +310,12 @@ impl<'a> WasmEmitter<'a> {
     }
 
     pub fn emit_body(mut self, body: &[Stmt]) -> Result<(RawFuncBody, BTreeSet<String>), WasmError> {
+        self.emit_wasm_requires()?;
+        self.capture_wasm_old_snapshots()?;
         self.emit_block(body)?;
+        if matches!(self.ret_shape, RetShape::Void) {
+            self.emit_wasm_ensures(None)?;
+        }
         emit_dec_frame_release(&mut self, None)?;
         self.restore_stack();
         if let RetShape::Scalar(scalar) = self.ret_shape {

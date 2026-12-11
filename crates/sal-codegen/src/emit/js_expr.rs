@@ -5,6 +5,7 @@ use super::js_runtime::{
     JsNumKind, TARGET, classify_js_num, emit_decimal_int, emit_decimal_lit, int_bounds_args,
     is_composite_ty, is_fresh_ctor, resolve_expr_type, validate_js_type,
 };
+use super::js_runtime::js_ident;
 use sal_core::ast::{BinOp, CallArg, Expr, Field, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
@@ -27,7 +28,7 @@ fn emit_ctor_fields(
         if is_composite_ty(&field.ty, ctx) && !is_fresh_ctor(&a.expr, ctx) {
             val = format!("salClone({val})");
         }
-        parts.push(format!("{}: {val}", field.name));
+        parts.push(format!("{}: {val}", js_ident(&field.name)));
     }
     Ok(format!("{{ {} }}", parts.join(", ")))
 }
@@ -56,7 +57,7 @@ fn emit_js_call(
         let expected = sig.params.get(idx).map(|p| &p.ty);
         rendered.push(emit_js_expr(&a.expr, expected, ctx, locals)?);
     }
-    Ok(format!("{callee}({})", rendered.join(", ")))
+    Ok(format!("{}({})", js_ident(callee), rendered.join(", ")))
 }
 
 fn emit_js_cast(
@@ -290,9 +291,9 @@ pub fn emit_js_expr(
             if !locals.contains_key(v)
                 && let Some(choice) = ctx.variants.get(v)
             {
-                return Ok(format!("{choice}.{v}"));
+                return Ok(format!("{}.{}", js_ident(choice), js_ident(v)));
             }
-            Ok(v.clone())
+            Ok(js_ident(v))
         }
         Expr::UnitWrap { expr, unit, .. } => {
             let base = ctx
@@ -312,7 +313,7 @@ pub fn emit_js_expr(
         }
         Expr::Binary { op, lhs, rhs, .. } => emit_js_binary(*op, lhs, rhs, expected, ctx, locals),
         Expr::FieldAccess { base, field, .. } => {
-            Ok(format!("{}.{field}", emit_js_expr(base, None, ctx, locals)?))
+            Ok(format!("{}.{}", emit_js_expr(base, None, ctx, locals)?, js_ident(field)))
         }
         Expr::Call { callee, args, .. } => emit_js_call(callee, args, ctx, locals),
         Expr::MethodCall { method, .. } => Err(unsupported(TARGET, format!("method call `.{method}(...)`"))),

@@ -18,7 +18,7 @@ fn format_call_args(args: &[CallArg]) -> String {
                 .as_ref()
                 .map(|n| format!("{n}: "))
                 .unwrap_or_default();
-            format!("{mode}{label}{}", render_expr(&a.expr))
+            format!("{label}{mode}{}", render_expr(&a.expr))
         })
         .collect::<Vec<_>>()
         .join(", ")

@@ -1,5 +1,23 @@
-use crate::emit::EmitContext;
-use sal_core::ast::{Expr, Stmt};
+use super::swift_expr::emit_swift_expr;
+use super::{SwiftFnCtx, swift_type};
+use crate::emit::contracts::LoweredContracts;
+use crate::emit::{EmitContext, EmitError};
+use sal_core::ast::{ContractClause, Expr, FnDecl, Stmt, TypeExpr};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+pub fn swift_ident(name: &str) -> String {
+    match name {
+        "as" | "associatedtype" | "break" | "case" | "catch" | "class" | "continue"
+        | "default" | "defer" | "deinit" | "do" | "else" | "enum" | "extension" | "fallthrough"
+        | "false" | "fileprivate" | "for" | "func" | "guard" | "if" | "import" | "in" | "init"
+        | "inout" | "internal" | "is" | "let" | "nil" | "open" | "operator" | "precedencegroup"
+        | "private" | "protocol" | "public" | "repeat" | "rethrows" | "return" | "self"
+        | "Self" | "static" | "struct" | "subscript" | "super" | "switch" | "throw" | "throws"
+        | "true" | "try" | "typealias" | "var" | "where" | "while" => format!("`{name}`"),
+        _ => name.to_string(),
+    }
+}
 
 pub fn swift_expr_uses_dec(expr: &Expr, ctx: &EmitContext) -> bool {
     match expr {
@@ -10,9 +28,9 @@ pub fn swift_expr_uses_dec(expr: &Expr, ctx: &EmitContext) -> bool {
         Expr::Cast { expr, ty, .. } => {
             ctx.is_decimal(ty) || swift_expr_uses_dec(expr, ctx)
         }
-        Expr::Unary { expr, .. } | Expr::FieldAccess { base: expr, .. } => {
-            swift_expr_uses_dec(expr, ctx)
-        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { base: expr, .. }
+        | Expr::Old { expr, .. } => swift_expr_uses_dec(expr, ctx),
         Expr::Binary { lhs, rhs, .. } => {
             swift_expr_uses_dec(lhs, ctx) || swift_expr_uses_dec(rhs, ctx)
         }
@@ -52,6 +70,97 @@ pub fn swift_stmts_use_dec(stmts: &[Stmt], ctx: &EmitContext) -> bool {
         Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| swift_expr_uses_dec(e, ctx)),
         Stmt::Expr { expr, .. } => swift_expr_uses_dec(expr, ctx),
     })
+}
+
+pub fn swift_fn_uses_dec(f: &FnDecl, ctx: &EmitContext) -> bool {
+    swift_stmts_use_dec(&f.body, ctx)
+        || f.contracts.iter().any(|c| match c {
+            ContractClause::Requires(e, _) | ContractClause::Ensures(e, _) => {
+                swift_expr_uses_dec(e, ctx)
+            }
+        })
+}
+
+pub fn emit_swift_ensures_checks(
+    out: &mut String,
+    ensures: &[Expr],
+    indent: usize,
+    ctx: &EmitContext,
+    locals: &BTreeMap<String, TypeExpr>,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    let bool_ty = TypeExpr::named("Bool");
+    for ens in ensures {
+        let cond = emit_swift_expr(ens, Some(&bool_ty), ctx, locals)?;
+        let _ = writeln!(out, "{pad}if !({cond}) {{ fatalError(\"SAL contract violation\") }}");
+    }
+    Ok(())
+}
+
+pub fn emit_swift_entry_contracts(
+    out: &mut String,
+    lc: &LoweredContracts,
+    fc: &mut SwiftFnCtx<'_>,
+) -> Result<(), EmitError> {
+    let bool_ty = TypeExpr::named("Bool");
+    for req in &lc.requires {
+        let cond = emit_swift_expr(req, Some(&bool_ty), fc.ctx, &fc.locals)?;
+        let _ = writeln!(out, "    if !({cond}) {{ fatalError(\"SAL contract violation\") }}");
+    }
+    for (old_name, old_expr) in &lc.old_bindings {
+        let old_ty = fc.ctx.infer_expr_type(old_expr, &fc.locals);
+        let val = emit_swift_expr(old_expr, old_ty.as_ref(), fc.ctx, &fc.locals)?;
+        if let Some(ty) = old_ty {
+            let sw_ty = swift_type(&ty, fc.ctx)?;
+            let _ = writeln!(out, "    let {old_name}: {sw_ty} = {val}");
+            fc.locals.insert(old_name.clone(), ty);
+        } else {
+            let _ = writeln!(out, "    let {old_name} = {val}");
+        }
+    }
+    Ok(())
+}
+
+pub fn emit_swift_return(
+    out: &mut String,
+    value: Option<&Expr>,
+    indent: usize,
+    fc: &SwiftFnCtx<'_>,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    let is_unit = matches!(fc.ctx.resolve_base(fc.fn_ret), TypeExpr::Named(n) if n == "Unit");
+    match value {
+        Some(e) => {
+            let v = emit_swift_expr(e, Some(fc.fn_ret), fc.ctx, &fc.locals)?;
+            if is_unit {
+                if v != "()" {
+                    let _ = writeln!(out, "{pad}{v}");
+                }
+                if !fc.ensures.is_empty() {
+                    emit_swift_ensures_checks(out, fc.ensures, indent, fc.ctx, &fc.locals)?;
+                }
+                let _ = writeln!(out, "{pad}return");
+            } else if fc.ensures.is_empty() {
+                let _ = writeln!(out, "{pad}return {v}");
+            } else {
+                let sw_ty = swift_type(fc.fn_ret, fc.ctx)?;
+                let mut ens_locals = fc.locals.clone();
+                ens_locals.insert("sal_res".to_string(), fc.fn_ret.clone());
+                let _ = writeln!(out, "{pad}do {{");
+                let _ = writeln!(out, "{pad}    let sal_res: {sw_ty} = {v}");
+                emit_swift_ensures_checks(out, fc.ensures, indent + 4, fc.ctx, &ens_locals)?;
+                let _ = writeln!(out, "{pad}    return sal_res");
+                let _ = writeln!(out, "{pad}}}");
+            }
+        }
+        None => {
+            if !fc.ensures.is_empty() {
+                emit_swift_ensures_checks(out, fc.ensures, indent, fc.ctx, &fc.locals)?;
+            }
+            let _ = writeln!(out, "{pad}return");
+        }
+    }
+    Ok(())
 }
 
 pub fn emit_swift_int_rt(out: &mut String) {

@@ -155,6 +155,7 @@ impl<'a> WasmEmitter<'a> {
         callee: &str,
         params: &[Param],
         args: &[CallArg],
+        bool_as_i32: bool,
     ) -> Result<Vec<(u32, u32, WasmScalar)>, WasmError> {
         if args.len() != params.len() {
             return self.fail(format!("arity mismatch calling `{callee}`"));
@@ -182,6 +183,10 @@ impl<'a> WasmEmitter<'a> {
                 {
                     return self.fail(format!("argument type mismatch calling `{callee}`"));
                 }
+                if bool_as_i32 && p_hint == Some(WasmScalar::Bool) {
+                    self.code.i64_const(0);
+                    self.code.op(0x52);
+                }
             }
         }
         Ok(writebacks)
@@ -194,7 +199,7 @@ impl<'a> WasmEmitter<'a> {
         sret: Option<&MemLoc>,
     ) -> Result<Option<WasmScalar>, WasmError> {
         if let Some(target) = self.env.fns.get(callee).cloned() {
-            let writebacks = self.emit_call_args(callee, &target.decl.sig.params, args)?;
+            let writebacks = self.emit_call_args(callee, &target.decl.sig.params, args, false)?;
             if let Some(dst) = sret {
                 self.push_mem_addr(dst)?;
             }
@@ -222,11 +227,16 @@ impl<'a> WasmEmitter<'a> {
             return Ok(Some(spec.ret));
         }
         if let Some(ext) = self.env.extern_fns.get(callee).cloned() {
-            let writebacks = self.emit_call_args(callee, &ext.sig.params, args)?;
+            let writebacks = self.emit_call_args(callee, &ext.sig.params, args, true)?;
             if let Some(dst) = sret {
                 self.push_mem_addr(dst)?;
             }
             self.call_rt(callee);
+            if ext.ret == RetShape::Scalar(WasmScalar::Bool) {
+                self.code.i32_const(0);
+                self.code.op(0x47);
+                self.code.op(0xAD);
+            }
             self.emit_scalar_writebacks(&writebacks)?;
             return Ok(match ext.ret {
                 RetShape::Scalar(scalar) => Some(scalar),
@@ -335,6 +345,23 @@ impl<'a> WasmEmitter<'a> {
                     function: self.fn_name.to_string(),
                     message: format!("call to `{callee}` does not yield a scalar value"),
                 }),
+            Expr::Old { expr: inner, .. } => {
+                if let Some(binding) =
+                    self.old_bindings.get(&crate::jit::contracts::old_expr_key(expr)).cloned()
+                {
+                    match binding {
+                        super::lower::Binding::Scalar { idx, scalar } => {
+                            self.code.local_get(idx);
+                            Ok(scalar)
+                        }
+                        _ => self.fail("`old(...)` snapshot is an aggregate, not a scalar"),
+                    }
+                } else if self.in_old_capture {
+                    self.emit_expr_hint(inner, hint)
+                } else {
+                    self.fail("`old(...)` is only valid inside `ensures` contracts")
+                }
+            }
             _ => self.fail("unsupported expression in WebAssembly 1.0 backend"),
         }
     }

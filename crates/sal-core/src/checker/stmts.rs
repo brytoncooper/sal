@@ -220,7 +220,7 @@ impl<'a> FnChecker<'a> {
         let expected_ret = self.sig.ret.clone();
         let actual = match value {
             Some(Expr::Var(vname, vspan)) => {
-                let checked = self.check_var(vname, *vspan, true);
+                let checked = self.check_var(vname, *vspan, true, Some(&expected_ret));
                 if let Some(b) = self.locals.get(vname)
                     && b.is_must
                 {

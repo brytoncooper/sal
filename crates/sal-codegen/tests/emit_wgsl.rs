@@ -87,9 +87,9 @@ end\n";
     assert!(wgsl.contains("var p: Vec3 = Vec3(1.0, 2.0, 3.0);"), "{wgsl}");
     assert!(wgsl.contains("let active: bool = (flag && !((offset < 0)));"), "{wgsl}");
     assert!(wgsl.contains("while ((i < n)) {"), "{wgsl}");
-    assert!(wgsl.contains("if ((active || (i == 0))) {"), "{wgsl}");
+    assert!(wgsl.contains("if ((active || (i == 0u))) {"), "{wgsl}");
     assert!(wgsl.contains("doubleScale(&p, 2.0);"), "{wgsl}");
-    assert!(wgsl.contains("i = sal_add_u32(i, 1);"), "{wgsl}");
+    assert!(wgsl.contains("i = sal_add_u32(i, 1u);"), "{wgsl}");
     assert!(wgsl.contains("sal_u32_to_i32(i)"), "{wgsl}");
     assert!(wgsl.contains("f32(idx)"), "{wgsl}");
 }
@@ -199,7 +199,6 @@ fn rejects_gpu_illegal_types_and_items() {
         ("function f(s: Secret<UInt32>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "Secret"),
         ("function f(o: Option<Float32>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "Option"),
         ("function f(r: Result<Float32, UInt32>) returns UInt32\n  effects none\ndo\n  return 0\nend\n", "Result"),
-        ("must record Handle\n  id: UInt32\nend\n", "must record"),
         ("choice Mode\n  Fast\n  Safe\nend\n", "choice"),
         ("interface Kernel\n  function run(x: Float32) returns Float32\n    effects none\nend\n", "interface"),
         ("extern function hostSin(x: Float32) returns Float32\n  effects none\n", "extern function"),

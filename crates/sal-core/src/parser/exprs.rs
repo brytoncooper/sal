@@ -18,6 +18,7 @@ pub(super) fn binary_precedence(op: BinOp) -> u8 {
 impl Parser {
     fn parse_args(&mut self) -> Result<Vec<CallArg>, ParseError> {
         self.consume(&TokenKind::LParen, "`(`")?;
+        self.paren_depth += 1;
         let mut args = Vec::new();
         let mut max_h = 0_usize;
         self.skip_newlines();
@@ -25,9 +26,13 @@ impl Parser {
             loop {
                 self.skip_newlines();
                 let sp = self.peek().span;
-                let mode = self.take_mode();
+                let has_prefix_mode = matches!(
+                    self.peek_kind(),
+                    TokenKind::Read | TokenKind::Edit | TokenKind::Take
+                );
+                let mut mode = self.take_mode();
 
-                // Named arg: `field: expr`
+                // Named arg: `field: expr` or `field: take expr`
                 let name = if matches!(self.peek_kind(), TokenKind::Ident(_))
                     && self
                         .tokens
@@ -36,6 +41,16 @@ impl Parser {
                 {
                     let (n, _) = self.expect_ident("argument name")?;
                     self.advance(); // `:`
+                    self.skip_newlines();
+                    if matches!(
+                        self.peek_kind(),
+                        TokenKind::Read | TokenKind::Edit | TokenKind::Take
+                    ) {
+                        if has_prefix_mode {
+                            return self.err("duplicate parameter mode qualifier in named argument");
+                        }
+                        mode = self.take_mode();
+                    }
                     Some(n)
                 } else {
                     None
@@ -61,6 +76,7 @@ impl Parser {
                 }
             }
         }
+        self.paren_depth = self.paren_depth.saturating_sub(1);
         self.consume(&TokenKind::RParen, "`)`")?;
         self.last_expr_height = max_h;
         Ok(args)
@@ -96,8 +112,12 @@ impl Parser {
             TokenKind::Old => {
                 let sp = self.advance().span;
                 self.consume(&TokenKind::LParen, "`(`")?;
+                self.paren_depth += 1;
+                self.skip_newlines();
                 let inner = self.parse_expr()?;
                 let next_h = self.last_expr_height.saturating_add(1);
+                self.skip_newlines();
+                self.paren_depth = self.paren_depth.saturating_sub(1);
                 self.consume(&TokenKind::RParen, "`)`")?;
                 self.check_depth(self.depth.saturating_add(next_h))?;
                 self.last_expr_height = next_h;
@@ -125,7 +145,11 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
+                self.paren_depth += 1;
+                self.skip_newlines();
                 let inner = self.parse_expr()?;
+                self.skip_newlines();
+                self.paren_depth = self.paren_depth.saturating_sub(1);
                 self.consume(&TokenKind::RParen, "`)`")?;
                 Ok(inner)
             }
@@ -259,25 +283,39 @@ impl Parser {
 
     fn parse_or(&mut self) -> Result<Expr, ParseError> {
         // @sace-calls binary_precedence
+        fn map_binop(kind: &TokenKind) -> Option<BinOp> {
+            match kind {
+                TokenKind::Or => Some(BinOp::Or),
+                TokenKind::And => Some(BinOp::And),
+                TokenKind::EqEq => Some(BinOp::Eq),
+                TokenKind::NotEq => Some(BinOp::Ne),
+                TokenKind::Lt => Some(BinOp::Lt),
+                TokenKind::LtEq => Some(BinOp::Le),
+                TokenKind::Gt => Some(BinOp::Gt),
+                TokenKind::GtEq => Some(BinOp::Ge),
+                TokenKind::Plus => Some(BinOp::Add),
+                TokenKind::Minus => Some(BinOp::Sub),
+                TokenKind::Star => Some(BinOp::Mul),
+                TokenKind::Slash => Some(BinOp::Div),
+                TokenKind::Percent => Some(BinOp::Rem),
+                _ => None,
+            }
+        }
         let first = self.parse_unary()?;
         let mut operands = vec![(first, self.last_expr_height)];
         let mut ops: Vec<(BinOp, u8, Span)> = Vec::new();
-        while let Some(op) = match self.peek_kind() {
-            TokenKind::Or => Some(BinOp::Or),
-            TokenKind::And => Some(BinOp::And),
-            TokenKind::EqEq => Some(BinOp::Eq),
-            TokenKind::NotEq => Some(BinOp::Ne),
-            TokenKind::Lt => Some(BinOp::Lt),
-            TokenKind::LtEq => Some(BinOp::Le),
-            TokenKind::Gt => Some(BinOp::Gt),
-            TokenKind::GtEq => Some(BinOp::Ge),
-            TokenKind::Plus => Some(BinOp::Add),
-            TokenKind::Minus => Some(BinOp::Sub),
-            TokenKind::Star => Some(BinOp::Mul),
-            TokenKind::Slash => Some(BinOp::Div),
-            TokenKind::Percent => Some(BinOp::Rem),
-            _ => None,
-        } {
+        loop {
+            let op = if let Some(op) = map_binop(self.peek_kind()) {
+                op
+            } else if *self.peek_kind() == TokenKind::Newline
+                && let Some(op) = map_binop(self.peek_non_newline_kind())
+                && (op != BinOp::Sub || self.paren_depth > 0)
+            {
+                self.skip_newlines();
+                op
+            } else {
+                break;
+            };
             let prec = binary_precedence(op);
             let sp = self.advance().span;
             while ops.last().is_some_and(|&(_, top_prec, _)| top_prec >= prec) {
@@ -286,11 +324,20 @@ impl Parser {
                 {
                     let next_h = lh.max(rh).saturating_add(1);
                     self.check_depth(self.depth.saturating_add(next_h))?;
-                    operands.push((Expr::Binary { op: prev_op, lhs: Box::new(lhs), rhs: Box::new(rhs), span: prev_sp }, next_h));
+                    operands.push((
+                        Expr::Binary {
+                            op: prev_op,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                            span: prev_sp,
+                        },
+                        next_h,
+                    ));
                 }
             }
             self.check_depth(self.depth.saturating_add(ops.len()).saturating_add(1))?;
             ops.push((op, prec, sp));
+            self.skip_newlines();
             let rhs = self.parse_unary()?;
             operands.push((rhs, self.last_expr_height));
         }
@@ -298,7 +345,15 @@ impl Parser {
             if let (Some((rhs, rh)), Some((lhs, lh))) = (operands.pop(), operands.pop()) {
                 let next_h = lh.max(rh).saturating_add(1);
                 self.check_depth(self.depth.saturating_add(next_h))?;
-                operands.push((Expr::Binary { op: prev_op, lhs: Box::new(lhs), rhs: Box::new(rhs), span: prev_sp }, next_h));
+                operands.push((
+                    Expr::Binary {
+                        op: prev_op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                        span: prev_sp,
+                    },
+                    next_h,
+                ));
             }
         }
         match operands.pop() {

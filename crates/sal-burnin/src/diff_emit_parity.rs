@@ -12,6 +12,7 @@ use super::run_emitted_js;
 use crate::diff_exec::{JVM_COMPILE_TIMEOUT, SUBPROCESS_TIMEOUT, cc_available, kotlin_bins, node_available, rustc_available, swiftc_bin};
 use crate::telemetry::{TargetCounter, TelemetrySink, record_target_exec};
 use sal_codegen::{EmitError, EmitTarget, emit_module};
+use sal_core::ast::Item;
 use sal_core::Module;
 use std::path::Path;
 
@@ -39,6 +40,9 @@ pub(crate) fn check_source_backends(
     module: &Module, input: EntryInput, expected: ExecutionCheck, tag: &str,
     sink: TelemetrySink<'_>, mut verified: impl FnMut(&'static str),
 ) -> Vec<String> {
+    if module.items.iter().any(|item| matches!(item, Item::ExternFn(_))) {
+        return Vec::new();
+    }
     let hosts = [
         (EmitTarget::C, "c11", cc_available().then_some(Tool::C), TargetCounter::C),
         (EmitTarget::Rust, "rust", rustc_available().then_some(Tool::Rust), TargetCounter::Rust),

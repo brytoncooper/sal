@@ -8,6 +8,7 @@ pub struct RsUses {
     pub uses_narrow: bool,
     pub float_to_int: BTreeSet<(bool, IntWidth)>,
     pub uses_decimal: bool,
+    pub uses_trap: bool,
 }
 
 pub fn rs_int_info(w: IntWidth) -> (&'static str, bool) {
@@ -28,6 +29,7 @@ fn rs_needs_trap(uses: &RsUses) -> bool {
         || uses.uses_narrow
         || !uses.float_to_int.is_empty()
         || uses.uses_decimal
+        || uses.uses_trap
 }
 
 fn emit_rs_arith_width(out: &mut String, w: IntWidth) {

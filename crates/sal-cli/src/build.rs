@@ -1,8 +1,10 @@
 //! `sal build` subcommand — standalone native `.o` (AOT) and WebAssembly 1.0 `.wasm` + `.mjs` builds.
 
 use crate::load_and_check;
+use sal_codegen::aot::ensure_runtime_staticlib_for_object;
 use sal_codegen::{compile_module_object, compile_module_wasm};
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +90,13 @@ fn emit_native_object(module: &sal_core::Module, out: &str, check_us: u128) -> E
         eprintln!("error writing `{out}`: {e}");
         return ExitCode::FAILURE;
     }
+    let rt_info = match ensure_runtime_staticlib_for_object(Path::new(out)) {
+        Ok(info) => info,
+        Err(e) => {
+            eprintln!("native runtime staticlib error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let exports = artifact.exports.join(", ");
     println!(
         "Built `{out}` ({} bytes)\n  [target: {} | check: {check_us} µs | AOT compile: {} µs]\n  exports (C-ABI): {exports}",
@@ -95,6 +104,13 @@ fn emit_native_object(module: &sal_core::Module, out: &str, check_us: u128) -> E
         artifact.target_triple,
         artifact.compile_micros
     );
+    if let Some(rt) = rt_info {
+        println!(
+            "  runtime archive: `{}` (link flags: {})",
+            rt.archive_path.display(),
+            rt.native_flags.join(" ")
+        );
+    }
     ExitCode::SUCCESS
 }
 

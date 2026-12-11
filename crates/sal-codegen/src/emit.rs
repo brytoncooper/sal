@@ -1,5 +1,6 @@
 mod c;
 mod common;
+pub(crate) mod contracts;
 mod js;
 mod kotlin;
 mod order;
@@ -8,8 +9,10 @@ mod st;
 mod swift;
 mod wgsl;
 
+pub use c::CEmitOptions;
+
 use common::{
-    CastKind, EmitContext, check_call_aliasing, check_choice_no_payload, check_not_must,
+    CastKind, EmitContext, check_call_aliasing, check_choice_no_payload,
     choice_has_payload, classify_cast, const_int_literal, escape_quoted_str, format_f32_lit, module_uses_decimal,
     parse_decimal_lit, resolve_ctor_field, try_parse_decimal_expr, unsupported,
 };
@@ -60,6 +63,13 @@ impl fmt::Display for EmitError {
 }
 
 impl std::error::Error for EmitError {}
+
+pub fn emit_c_with_options(module: &Module, opts: CEmitOptions) -> Result<String, EmitError> {
+    // @sace-calls canonical_items
+    let items = crate::canonical_items(module);
+    let ctx = EmitContext::from_module(&items);
+    c::emit_with_options(&items, &ctx, opts)
+}
 
 pub fn emit_module(module: &Module, target: EmitTarget) -> Result<String, EmitError> {
     // @sace-calls canonical_items

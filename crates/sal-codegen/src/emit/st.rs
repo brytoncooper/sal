@@ -4,14 +4,16 @@ mod st_checked;
 #[path = "st_expr.rs"]
 mod st_expr;
 
+use super::contracts::{lower_fn_contracts, stmts_always_returns};
 use super::order::{functions_in_dependency_order, types_in_dependency_order};
 use super::{
-    EmitContext, EmitError, check_call_aliasing, check_choice_no_payload, check_not_must,
+    EmitContext, EmitError, check_call_aliasing, check_choice_no_payload,
     unsupported,
 };
 use sal_core::ast::{CallArg, Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr};
 use st_checked::{
-    ST_FAULT_GUARD, StModuleTracker, TARGET, emit_st_checked_helpers, emit_st_record_ctors,
+    ST_FAULT_GUARD, StModuleTracker, TARGET, collect_st_locals, emit_st_checked_helpers,
+    emit_st_record_ctors, prepare_st_contract_locals, st_ident, st_register_unique,
 };
 use st_expr::{StExprCtx, st_infer_ty, st_int_of, st_resolve_ctor_field, st_return_type, st_type};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +25,7 @@ pub struct StFnCtx<'a> {
     locals: &'a BTreeMap<String, TypeExpr>,
     trk: &'a mut StModuleTracker,
     temps: Vec<String>,
+    ensures: &'a [Expr],
 }
 
 impl StFnCtx<'_> {
@@ -46,60 +49,20 @@ impl StFnCtx<'_> {
     }
 }
 
-pub fn collect_st_locals(
-    stmts: &[Stmt],
-    ctx: &EmitContext,
-    locals: &mut BTreeMap<String, TypeExpr>,
-    seen: &mut BTreeSet<String>,
-    decls: &mut Vec<(String, String)>,
+fn emit_st_contract_checks(
+    out: &mut String,
+    clauses: &[Expr],
+    indent: usize,
+    st: &mut StFnCtx<'_>,
 ) -> Result<(), EmitError> {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let {
-                name, ty, value, ..
-            } => {
-                if !seen.insert(name.clone()) {
-                    return Err(unsupported(
-                        TARGET,
-                        format!("shadowed local `{name}` in PLC VAR block"),
-                    ));
-                }
-                if let Some(t) = ty {
-                    let _ = st_type(t, ctx)?;
-                }
-                let var_ty = match ty {
-                    Some(t) => t.clone(),
-                    None => st_infer_ty(value, None, ctx, locals)
-                        .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?,
-                };
-                let st_ty = st_type(&var_ty, ctx)?;
-                decls.push((name.clone(), st_ty));
-                locals.insert(name.clone(), var_ty);
-            }
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_st_locals(then_body, ctx, locals, seen, decls)?;
-                collect_st_locals(else_body, ctx, locals, seen, decls)?;
-            }
-            Stmt::While { body, .. } => collect_st_locals(body, ctx, locals, seen, decls)?,
-            Stmt::Match { arms, .. } => {
-                for arm in arms {
-                    if let Pattern::Variant { name, bindings } = &arm.pattern
-                        && !bindings.is_empty()
-                    {
-                        return Err(unsupported(
-                            TARGET,
-                            format!("choice variant `{name}` with payload bindings"),
-                        ));
-                    }
-                    collect_st_locals(&arm.body, ctx, locals, seen, decls)?;
-                }
-            }
-            Stmt::Assign { .. } | Stmt::Return { .. } | Stmt::Expr { .. } => {}
-        }
+    let bool_ty = TypeExpr::named("Bool");
+    let pad = " ".repeat(indent);
+    for clause in clauses {
+        let cond = st.expr(out, indent, clause, Some(&bool_ty))?;
+        let _ = writeln!(
+            out,
+            "{pad}IF NOT ({cond}) THEN\n{pad}    SAL_FAULT := TRUE;\n{pad}    SAL_FAULT_CODE := 4;\n{pad}    RETURN;\n{pad}END_IF;"
+        );
     }
     Ok(())
 }
@@ -121,7 +84,7 @@ pub fn emit_st_record_assign(
     let pad = " ".repeat(indent);
     for (idx, a) in args.iter().enumerate() {
         let field = st_resolve_ctor_field(&rec.fields, a, idx)?;
-        let field_lhs = format!("{lhs_path}.{}", field.name);
+        let field_lhs = format!("{lhs_path}.{}", st_ident(&field.name));
         if let Expr::Call {
             callee: inner_callee,
             args: inner_args,
@@ -182,7 +145,7 @@ pub fn emit_st_match(
                         format!("choice variant `{name}` with payload bindings"),
                     ));
                 }
-                let _ = writeln!(out, "{arm_pad}{name}:");
+                let _ = writeln!(out, "{arm_pad}{}:", st_ident(name));
                 for s in &arm.body {
                     emit_st_stmt(out, s, indent + 8, st)?;
                 }
@@ -199,6 +162,7 @@ pub fn emit_st_match(
     Ok(())
 }
 
+// @sace-calls emit_st_contract_checks
 fn emit_st_stmt(
     out: &mut String,
     stmt: &Stmt,
@@ -208,13 +172,14 @@ fn emit_st_stmt(
     let pad = " ".repeat(indent);
     match stmt {
         Stmt::Let { name, value, .. } => {
+            let lhs = st_ident(name);
             if let Expr::Call { callee, args, .. } = value
                 && st.ctx.records.contains_key(callee)
             {
-                emit_st_record_assign(out, name, callee, args, indent, st)?;
+                emit_st_record_assign(out, &lhs, callee, args, indent, st)?;
             } else {
                 let rhs = st.expr(out, indent, value, st.locals.get(name))?;
-                let _ = writeln!(out, "{pad}{name} := {rhs};");
+                let _ = writeln!(out, "{pad}{lhs} := {rhs};");
             }
         }
         Stmt::Assign { target, value, .. } => {
@@ -270,16 +235,36 @@ fn emit_st_stmt(
         } => emit_st_match(out, scrutinee, arms, indent, st)?,
         Stmt::Return { value, .. } => {
             let fn_name = st.fn_name;
+            let ret_var = st_ident(fn_name);
+            let ensures = st.ensures;
             if let Some(Expr::Call { callee, args, .. }) = value
                 && st.ctx.records.contains_key(callee)
             {
-                emit_st_record_assign(out, fn_name, callee, args, indent, st)?;
+                let dst = if ensures.is_empty() {
+                    ret_var.as_str()
+                } else {
+                    "SAL_RES"
+                };
+                emit_st_record_assign(out, dst, callee, args, indent, st)?;
+                if !ensures.is_empty() {
+                    emit_st_contract_checks(out, ensures, indent, st)?;
+                    let _ = writeln!(out, "{pad}{ret_var} := SAL_RES;");
+                }
                 let _ = writeln!(out, "{pad}RETURN;");
             } else if let Some(e) = value {
                 let exp = st.ctx.functions.get(fn_name).map(|s| &s.ret);
                 let v = st.expr(out, indent, e, exp)?;
-                let _ = writeln!(out, "{pad}{fn_name} := {v};\n{pad}RETURN;");
+                if ensures.is_empty() {
+                    let _ = writeln!(out, "{pad}{ret_var} := {v};\n{pad}RETURN;");
+                } else {
+                    let _ = writeln!(out, "{pad}SAL_RES := {v};");
+                    emit_st_contract_checks(out, ensures, indent, st)?;
+                    let _ = writeln!(out, "{pad}{ret_var} := SAL_RES;\n{pad}RETURN;");
+                }
             } else {
+                if !ensures.is_empty() {
+                    emit_st_contract_checks(out, ensures, indent, st)?;
+                }
                 let _ = writeln!(out, "{pad}RETURN;");
             }
         }
@@ -290,6 +275,7 @@ fn emit_st_stmt(
     Ok(())
 }
 
+// @sace-calls collect_st_locals prepare_st_contract_locals emit_st_contract_checks lower_fn_contracts stmts_always_returns
 pub fn emit_st_fn(
     out: &mut String,
     f: &FnDecl,
@@ -297,34 +283,29 @@ pub fn emit_st_fn(
     trk: &mut StModuleTracker,
 ) -> Result<(), EmitError> {
     let ret = st_return_type(&f.sig.ret, ctx)?;
+    let emitted_fn = st_ident(&f.sig.name);
     let mut locals = BTreeMap::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeSet::from([emitted_fn.to_ascii_uppercase()]);
     let mut input_decls = Vec::new();
     let mut inout_decls = Vec::new();
     for p in &f.sig.params {
         let pt = st_type(&p.ty, ctx)?;
+        let pname = st_register_unique(&mut seen, &p.name, "parameter")?;
         locals.insert(p.name.clone(), p.ty.clone());
-        seen.insert(p.name.clone());
         if p.mode == ParamMode::Edit {
-            inout_decls.push((p.name.as_str(), pt));
+            inout_decls.push((pname, pt));
         } else {
-            input_decls.push((p.name.as_str(), pt));
+            input_decls.push((pname, pt));
         }
     }
     let mut local_decls = Vec::new();
     collect_st_locals(&f.body, ctx, &mut locals, &mut seen, &mut local_decls)?;
+    let lc = lower_fn_contracts(&f.contracts, "SAL_OLD_", "SAL_RES");
+    prepare_st_contract_locals(f, &ret, &lc, ctx, &mut locals, &mut local_decls)?;
 
-    for name in std::iter::once(&f.sig.name).chain(locals.keys()) {
-        let upper = name.to_ascii_uppercase();
-        if matches!(upper.as_str(), "SAL_FAULT" | "SAL_FAULT_CODE")
-            || upper.starts_with("SAL_TEMP_")
-        {
-            return Err(unsupported(TARGET, format!("reserved ST name `{name}`")));
-        }
-    }
     inout_decls.extend([
-        ("SAL_FAULT", "BOOL".to_string()),
-        ("SAL_FAULT_CODE", "DINT".to_string()),
+        ("SAL_FAULT".to_string(), "BOOL".to_string()),
+        ("SAL_FAULT_CODE".to_string(), "DINT".to_string()),
     ]);
     let mut fn_ctx = StFnCtx {
         fn_name: &f.sig.name,
@@ -332,13 +313,25 @@ pub fn emit_st_fn(
         locals: &locals,
         trk,
         temps: Vec::new(),
+        ensures: &lc.ensures,
     };
     let mut body = format!("    {ST_FAULT_GUARD}\n");
+    emit_st_contract_checks(&mut body, &lc.requires, 4, &mut fn_ctx)?;
+    for (old_name, old_expr) in &lc.old_bindings {
+        let val = fn_ctx.expr(&mut body, 4, old_expr, locals.get(old_name))?;
+        let _ = writeln!(body, "    {old_name} := {val};");
+    }
     for stmt in &f.body {
         emit_st_stmt(&mut body, stmt, 4, &mut fn_ctx)?;
     }
+    if ctx.resolve_base(&f.sig.ret) == &TypeExpr::named("Unit")
+        && !lc.ensures.is_empty()
+        && !stmts_always_returns(&f.body)
+    {
+        emit_st_contract_checks(&mut body, &lc.ensures, 4, &mut fn_ctx)?;
+    }
 
-    let _ = writeln!(out, "FUNCTION {} : {ret}", f.sig.name);
+    let _ = writeln!(out, "FUNCTION {emitted_fn} : {ret}");
     for (kw, decls) in [
         ("VAR_INPUT", &input_decls[..]),
         ("VAR_IN_OUT", &inout_decls[..]),
@@ -385,6 +378,7 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
         }
     }
 
+    let mut seen_types = BTreeSet::new();
     // @sace-calls types_in_dependency_order
     for item in types_in_dependency_order(items, TARGET)? {
         match item {
@@ -393,15 +387,22 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
             }
             Item::Choice(c) => {
                 check_choice_no_payload(c, TARGET)?;
-                let names: Vec<&str> = c.variants.iter().map(|v| v.name.as_str()).collect();
-                let _ = writeln!(out, "TYPE {} : ({});\nEND_TYPE\n", c.name, names.join(", "));
+                let cname = st_register_unique(&mut seen_types, &c.name, "choice")?;
+                let mut seen_variants = BTreeSet::new();
+                let mut names = Vec::with_capacity(c.variants.len());
+                for v in &c.variants {
+                    names.push(st_register_unique(&mut seen_variants, &v.name, "variant")?);
+                }
+                let _ = writeln!(out, "TYPE {cname} : ({});\nEND_TYPE\n", names.join(", "));
             }
             Item::Record(r) => {
-                check_not_must(r, TARGET)?;
-                let _ = writeln!(out, "TYPE {} :\nSTRUCT", r.name);
+                let rname = st_register_unique(&mut seen_types, &r.name, "record")?;
+                let mut seen_fields = BTreeSet::new();
+                let _ = writeln!(out, "TYPE {rname} :\nSTRUCT");
                 for f in &r.fields {
                     let ft = st_type(&f.ty, ctx)?;
-                    let _ = writeln!(out, "    {} : {ft};", f.name);
+                    let fname = st_register_unique(&mut seen_fields, &f.name, "field")?;
+                    let _ = writeln!(out, "    {fname} : {ft};");
                 }
                 out.push_str("END_STRUCT;\nEND_TYPE\n\n");
             }
@@ -414,9 +415,11 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
         ctors: BTreeSet::new(),
     };
     let mut fn_buf = String::new();
+    let mut seen_fns = BTreeSet::new();
     // @sace-calls functions_in_dependency_order
     for item in functions_in_dependency_order(items, TARGET)? {
         if let Item::Fn(f) = item {
+            let _ = st_register_unique(&mut seen_fns, &f.sig.name, "function")?;
             emit_st_fn(&mut fn_buf, f, ctx, &mut trk)?;
         }
     }

@@ -215,6 +215,17 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             Expr::UnitWrap { expr: inner, .. } if allow_temp => {
                 self.resolve_record_addr(inner, true)
             }
+            Expr::Old { expr: inner, .. } if allow_temp => {
+                if let Some(LocalSlot::Record { rec_name, addr }) =
+                    self.old_slots.get(&super::contracts::old_expr_key(expr)).cloned()
+                {
+                    Ok(Some((rec_name, self.record_addr_val(&addr), 0)))
+                } else if self.in_old_capture {
+                    self.resolve_record_addr(inner, true)
+                } else {
+                    Ok(None)
+                }
+            }
             _ if allow_temp => {
                 if let Some(JitType::Record(rec_name)) = self.expr_aggregate_kind(expr) {
                     let size = self.env.records.get(&rec_name).map_or(8, |l| l.size_bytes);
@@ -297,6 +308,23 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 }
             }
             Expr::UnitWrap { expr: inner, .. } => self.lower_record_into(inner, expected, dst),
+            Expr::Old { expr: inner, .. } => {
+                if let Some(LocalSlot::Record { rec_name, addr }) =
+                    self.old_slots.get(&super::contracts::old_expr_key(expr)).cloned()
+                {
+                    if rec_name != expected {
+                        return self.err(format!("expected record `{expected}`, got `{rec_name}`"));
+                    }
+                    let src = self.record_addr_val(&addr);
+                    let size = self.env.records.get(&rec_name).map_or(8, |l| l.size_bytes);
+                    copy_slot_bytes(self.builder, src, dst, size);
+                    Ok(())
+                } else if self.in_old_capture {
+                    self.lower_record_into(inner, expected, dst)
+                } else {
+                    self.err("`old(...)` is only valid inside `ensures` contracts")
+                }
+            }
             _ => self.err(format!("unsupported `{expected}` record expression")),
         }
     }
@@ -361,7 +389,17 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 self.builder,
                 self.jit_module,
             )?;
-            if callee.starts_with("decimal") {
+            if callee.starts_with("decimal")
+                || matches!(
+                    callee,
+                    "bytesGet"
+                        | "listGet"
+                        | "mapGet"
+                        | "poolGet"
+                        | "stringByteAt"
+                        | "stringSlice"
+                )
+            {
                 self.bail_if_arith_error()?;
             }
             let ret_scalar = bsig.map_or(ClifScalar::Int(IntWidth::Int64), |s| {

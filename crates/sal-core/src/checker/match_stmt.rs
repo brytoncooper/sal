@@ -287,7 +287,7 @@ pub fn check_match_stmt(
     let scr_ty = match scrutinee {
         Expr::Var(vname, vspan) => {
             let is_linear = checker.locals.get(vname).is_some_and(|b| b.is_must);
-            let ty = checker.check_var(vname, *vspan, is_linear);
+            let ty = checker.check_var(vname, *vspan, is_linear, None);
             if is_linear && let Some(b) = checker.locals.get(vname) {
                 checker.moved_ids.insert(b.id);
             }

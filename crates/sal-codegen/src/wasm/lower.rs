@@ -47,6 +47,10 @@ pub(super) struct WasmEmitter<'a> {
     pub(super) used_imports: BTreeSet<String>,
     pub(super) scratch_i32: Option<(u32, u32)>,
     pub(super) scratch_i64: Option<(u32, u32, u32)>,
+    pub(super) contracts: &'a [sal_core::ast::ContractClause],
+    pub(super) param_bindings: BTreeMap<String, Binding>,
+    pub(super) old_bindings: BTreeMap<usize, Binding>,
+    pub(super) in_old_capture: bool,
 }
 
 impl<'a> WasmEmitter<'a> {
@@ -255,9 +259,10 @@ fn expr_uses_agg(env: &WasmEnv<'_>, expr: &Expr) -> bool {
                     .iter()
                     .any(|a| a.mode == ParamMode::Edit || expr_uses_agg(env, &a.expr))
         }
-        Expr::Unary { expr, .. } | Expr::UnitWrap { expr, .. } | Expr::Cast { expr, .. } => {
-            expr_uses_agg(env, expr)
-        }
+        Expr::Unary { expr, .. }
+        | Expr::UnitWrap { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Old { expr, .. } => expr_uses_agg(env, expr),
         Expr::Binary { lhs, rhs, .. } => expr_uses_agg(env, lhs) || expr_uses_agg(env, rhs),
         _ => false,
     }
@@ -331,7 +336,13 @@ pub fn lower_wasm_function(
 
     let has_sret = matches!(desc.ret, RetShape::Sret(_));
     let param_count = desc.decl.sig.params.len() as u32;
-    let may_need_frame = has_sret || has_agg_param || stmts_use_agg(env, &desc.decl.body);
+    let contracts_agg = desc.decl.contracts.iter().any(|c| match c {
+        sal_core::ast::ContractClause::Requires(e, _)
+        | sal_core::ast::ContractClause::Ensures(e, _) => expr_uses_agg(env, e),
+    });
+    let may_need_frame =
+        has_sret || has_agg_param || stmts_use_agg(env, &desc.decl.body) || contracts_agg;
+    let param_bindings = bindings.clone();
 
     let mut emitter = WasmEmitter {
         env,
@@ -351,6 +362,10 @@ pub fn lower_wasm_function(
         used_imports: BTreeSet::new(),
         scratch_i32: None,
         scratch_i64: None,
+        contracts: &desc.decl.contracts,
+        param_bindings,
+        old_bindings: BTreeMap::new(),
+        in_old_capture: false,
     };
     if may_need_frame {
         emitter.saved_sp = Some(emitter.fresh_local(ValType::I32));

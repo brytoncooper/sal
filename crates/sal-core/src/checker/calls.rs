@@ -1,3 +1,4 @@
+use super::builtins::check_builtin_variant_call;
 use super::{FnChecker, table};
 use crate::ast::{CallArg, Expr, Field, FnSig, Param, ParamMode, Span, TypeExpr};
 use std::collections::BTreeSet;
@@ -50,7 +51,9 @@ impl<'a> FnChecker<'a> {
             );
         }
         let arg_ty = match (&arg.mode, &arg.expr) {
-            (ParamMode::Take, Expr::Var(vname, vspan)) => self.check_var(vname, *vspan, true),
+            (ParamMode::Take, Expr::Var(vname, vspan)) => {
+                self.check_var(vname, *vspan, true, Some(&param.ty))
+            }
             _ => self.check_expr_expected(&arg.expr, Some(&param.ty)),
         };
         if let Some(actual) = &arg_ty {
@@ -216,7 +219,7 @@ impl<'a> FnChecker<'a> {
         Some(sig.ret.clone())
     }
 
-        fn check_record_ctor(
+    fn check_record_ctor(
         &mut self,
         kind: &str,
         callee: &str,
@@ -225,9 +228,18 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) {
         if args.len() != fields.len() {
-            self.push(span, format!("{kind} `{callee}` expects {} field(s), got {}", fields.len(), args.len()), None);
+            self.push(
+                span,
+                format!(
+                    "{kind} `{callee}` expects {} field(s), got {}",
+                    fields.len(),
+                    args.len()
+                ),
+                None,
+            );
         }
         let mut seen_fields = BTreeSet::new();
+        let mut seen_roots = BTreeSet::new();
         for (i, arg) in args.iter().enumerate() {
             let expected_field = match &arg.name {
                 Some(n) => fields.iter().find(|f| f.name == *n),
@@ -235,41 +247,105 @@ impl<'a> FnChecker<'a> {
             };
             let Some(ef) = expected_field else {
                 if let Some(n) = &arg.name {
-                    self.push(arg.span, format!("{kind} `{callee}` has no field `{n}`"), None);
+                    self.push(
+                        arg.span,
+                        format!("{kind} `{callee}` has no field `{n}`"),
+                        None,
+                    );
                 }
                 let _ = self.check_expr(&arg.expr);
                 continue;
             };
             if !seen_fields.insert(ef.name.clone()) {
-                self.push(arg.span, format!("duplicate field `{}` in {kind} `{callee}` constructor", ef.name), None);
+                self.push(
+                    arg.span,
+                    format!(
+                        "duplicate field `{}` in {kind} `{callee}` constructor",
+                        ef.name
+                    ),
+                    None,
+                );
+            }
+            if arg.mode == ParamMode::Edit {
+                self.push(
+                    arg.span,
+                    format!("cannot pass `edit` argument in {kind} `{callee}` constructor"),
+                    None,
+                );
             }
             if self.in_contract && arg.mode == ParamMode::Take {
-                self.push(arg.span, "cannot move (`take`) a value inside a `requires`/`ensures` contract clause", None);
+                self.push(
+                    arg.span,
+                    "cannot move (`take`) a value inside a `requires`/`ensures` contract clause",
+                    None,
+                );
             }
+            let before_arg_moved = self.moved_ids.clone();
             let arg_ty = match (&arg.mode, &arg.expr) {
                 (ParamMode::Take, Expr::Var(vname, vspan)) => {
-                    let ty = self.check_var(vname, *vspan, true);
-                    if !self.in_contract && let Some(b) = self.locals.get(vname) {
+                    let ty = self.check_var(vname, *vspan, true, Some(&ef.ty));
+                    if !self.in_contract
+                        && let Some(b) = self.locals.get(vname)
+                    {
                         self.moved_ids.insert(b.id);
                     }
                     ty
                 }
                 _ => self.check_expr_expected(&arg.expr, Some(&ef.ty)),
             };
-            if let Some(actual) = arg_ty && !self.table.types_equal(&actual, &ef.ty) {
-                self.push(arg.span, format!("field `{}` of `{callee}` expects `{}`, got `{actual}`", ef.name, ef.ty), None);
+            for prev_root in &seen_roots {
+                if let Some(b) = self.locals.get(prev_root)
+                    && !before_arg_moved.contains(&b.id)
+                    && self.moved_ids.contains(&b.id)
+                {
+                    self.push(
+                        arg.span,
+                        format!(
+                            "MVS aliasing violation: `{prev_root}` cannot be moved via `take` while also accessed in the same {kind} `{callee}` constructor"
+                        ),
+                        None,
+                    );
+                }
+            }
+            if let Some(root) = arg.expr.root_var() {
+                seen_roots.insert(root.to_string());
+            }
+            if let Some(actual) = arg_ty
+                && !self.table.types_equal(&actual, &ef.ty)
+            {
+                self.push(
+                    arg.span,
+                    format!(
+                        "field `{}` of `{callee}` expects `{}`, got `{actual}`",
+                        ef.name, ef.ty
+                    ),
+                    None,
+                );
             }
         }
         if args.len() == fields.len() {
             for f in fields {
                 if !seen_fields.contains(&f.name) {
-                    self.push(span, format!("missing field `{}` in {kind} `{callee}` constructor", f.name), None);
+                    self.push(
+                        span,
+                        format!(
+                            "missing field `{}` in {kind} `{callee}` constructor",
+                            f.name
+                        ),
+                        None,
+                    );
                 }
             }
         }
     }
 
-    pub fn check_call(&mut self, callee: &str, args: &[CallArg], span: Span) -> Option<TypeExpr> {
+    pub fn check_call(
+        &mut self,
+        callee: &str,
+        args: &[CallArg],
+        span: Span,
+        expected: Option<&TypeExpr>,
+    ) -> Option<TypeExpr> {
         if let Some(rec) = self.table.records.get(callee).cloned() {
             self.check_record_ctor("record", callee, &rec.fields, args, span);
             return Some(TypeExpr::named(callee));
@@ -283,6 +359,12 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(sig) = self.table.functions.get(callee).cloned() {
             return self.check_call_against_sig(&sig, args, span);
+        }
+        // @sace-calls check_builtin_variant_call
+        if let Some(res) =
+            check_builtin_variant_call(self, callee, args, span, expected)
+        {
+            return res;
         }
         if matches!(callee, "arrayLength" | "arrayGet") {
             let expected_arity = if callee == "arrayLength" { 1 } else { 2 };

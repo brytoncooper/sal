@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 #[path = "kotlin_call.rs"]
 mod kotlin_call;
 
@@ -7,21 +9,31 @@ mod kotlin_expr;
 #[path = "kotlin_rt.rs"]
 mod kotlin_rt;
 
-use super::{EmitContext, EmitError, check_not_must, unsupported};
+use super::contracts::{lower_fn_contracts, stmts_always_returns};
+use super::{EmitContext, EmitError, unsupported};
 use sal_core::ast::{
-    ChoiceDecl, Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, RecordDecl, Stmt,
-    TypeExpr,
+    ChoiceDecl, Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, RecordDecl, Stmt, TypeExpr,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 pub const TARGET: &str = "kotlin";
+
+pub fn kt_ident(name: &str) -> String {
+    match name {
+        "as" | "break" | "class" | "continue" | "do" | "else" | "false" | "for" | "fun"
+        | "if" | "in" | "interface" | "is" | "null" | "object" | "package" | "return" | "super"
+        | "this" | "throw" | "true" | "try" | "typealias" | "typeof" | "val" | "var" | "when"
+        | "while" => format!("`{name}`"),
+        _ => name.to_string(),
+    }
+}
 
 pub struct KtFnCtx<'a> {
     pub ctx: &'a EmitContext,
     pub fn_ret: &'a TypeExpr,
     pub locals: BTreeMap<String, TypeExpr>,
     pub edit_records: BTreeSet<String>,
+    pub ensures: &'a [Expr],
     pub match_seq: usize,
 }
 
@@ -44,7 +56,7 @@ pub fn kt_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
             "Unit" => Ok("Unit".to_string()),
             "String" => Ok("String".to_string()),
             other if ctx.records.contains_key(other) || ctx.choices.contains_key(other) => {
-                Ok(other.to_string())
+                Ok(kt_ident(other))
             }
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
@@ -133,7 +145,12 @@ pub fn emit_kt_match(
                     .as_ref()
                     .ok_or_else(|| unsupported(TARGET, format!("unknown variant `{name}`")))?;
                 let (choice, variant) = fc.ctx.resolve_variant_pattern(scr_t, name, TARGET)?;
-                let _ = writeln!(out, "{pad}    is {}.{name} -> {{", choice.name);
+                let _ = writeln!(
+                    out,
+                    "{pad}    is {}.{} -> {{",
+                    kt_ident(&choice.name),
+                    kt_ident(name)
+                );
                 if !bindings.is_empty() {
                     if bindings.len() != variant.fields.len() {
                         return Err(unsupported(
@@ -144,12 +161,13 @@ pub fn emit_kt_match(
                     for (b, f) in bindings.iter().zip(&variant.fields) {
                         if b != "_" {
                             let fty = kt_type(&f.ty, fc.ctx)?;
+                            let fname = kt_ident(&f.name);
                             let rhs = if fc.ctx.is_record_type(&f.ty) {
-                                format!("{tmp}.{}.deepCopy()", f.name)
+                                format!("{tmp}.{fname}.deepCopy()")
                             } else {
-                                format!("{tmp}.{}", f.name)
+                                format!("{tmp}.{fname}")
                             };
-                            let _ = writeln!(out, "{pad}        val {b}: {fty} = {rhs}");
+                            let _ = writeln!(out, "{pad}        val {}: {fty} = {rhs}", kt_ident(b));
                             fc.locals.insert(b.clone(), f.ty.clone());
                             fc.edit_records.remove(b.as_str());
                         }
@@ -197,7 +215,7 @@ pub fn emit_kt_stmt(
             } else {
                 let kw = if *mutable { "var" } else { "val" };
                 let kty = kt_type(&var_ty, fc.ctx)?;
-                let _ = writeln!(out, "{pad}{kw} {name}: {kty} = {rhs}");
+                let _ = writeln!(out, "{pad}{kw} {}: {kty} = {rhs}", kt_ident(name));
                 fc.locals.insert(name.clone(), var_ty);
                 fc.edit_records.remove(name.as_str());
             }
@@ -208,7 +226,7 @@ pub fn emit_kt_stmt(
             if let Expr::Var(v, _) = target
                 && fc.edit_records.contains(v.as_str())
             {
-                let _ = writeln!(out, "{pad}{v}.assignFrom({raw})");
+                let _ = writeln!(out, "{pad}{}.assignFrom({raw})", kt_ident(v));
             } else {
                 let lhs = kotlin_expr::emit_kt_expr(target, None, fc.ctx, &fc.locals)?;
                 let rhs = match tgt_ty.as_ref() {
@@ -234,23 +252,9 @@ pub fn emit_kt_stmt(
             let _ = writeln!(out, "{pad}}}");
         }
         Stmt::Match { scrutinee, arms, .. } => emit_kt_match(out, scrutinee, arms, indent, fc)?,
-        Stmt::Return { value, .. } => match value {
-            Some(e) => {
-                let raw = kotlin_expr::emit_kt_expr(e, Some(fc.fn_ret), fc.ctx, &fc.locals)?;
-                let v = kotlin_call::kt_copy_if_record(e, fc.fn_ret, raw, fc.ctx);
-                if matches!(fc.ctx.resolve_base(fc.fn_ret), TypeExpr::Named(n) if n == "Unit") {
-                    if v != "Unit" {
-                        let _ = writeln!(out, "{pad}{v}");
-                    }
-                    let _ = writeln!(out, "{pad}return");
-                } else {
-                    let _ = writeln!(out, "{pad}return {v}");
-                }
-            }
-            None => {
-                let _ = writeln!(out, "{pad}return");
-            }
-        },
+        Stmt::Return { value, .. } => {
+            kotlin_rt::emit_kt_return(out, value.as_ref(), indent, fc)?;
+        }
         Stmt::Expr { expr, .. } => {
             let v = kotlin_expr::emit_kt_expr(expr, None, fc.ctx, &fc.locals)?;
             let _ = writeln!(out, "{pad}{v}");
@@ -260,11 +264,15 @@ pub fn emit_kt_stmt(
 }
 
 pub fn emit_kt_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(), EmitError> {
+    // @sace-calls lower_fn_contracts
+    // @sace-calls stmts_always_returns
+    let lc = lower_fn_contracts(&f.contracts, "sal_old_", "sal_res");
     let mut fc = KtFnCtx {
         ctx,
         fn_ret: &f.sig.ret,
         locals: BTreeMap::new(),
         edit_records: BTreeSet::new(),
+        ensures: &lc.ensures,
         match_seq: 0,
     };
     let mut params = Vec::with_capacity(f.sig.params.len());
@@ -274,47 +282,58 @@ pub fn emit_kt_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(),
         }
         let pt = kt_type(&p.ty, ctx)?;
         fc.locals.insert(p.name.clone(), p.ty.clone());
-        params.push(format!("{}: {pt}", p.name));
+        params.push(format!("{}: {pt}", kt_ident(&p.name)));
     }
     let ret = kt_type(&f.sig.ret, ctx)?;
-    let _ = writeln!(out, "fun {}({}): {ret} {{", f.sig.name, params.join(", "));
+    let _ = writeln!(
+        out,
+        "fun {}({}): {ret} {{",
+        kt_ident(&f.sig.name),
+        params.join(", ")
+    );
+    if !lc.requires.is_empty() || !lc.old_bindings.is_empty() {
+        kotlin_rt::emit_kt_entry_contracts(out, &lc, &mut fc)?;
+    }
     for s in &f.body {
         emit_kt_stmt(out, s, 4, &mut fc)?;
+    }
+    if matches!(ctx.resolve_base(&f.sig.ret), TypeExpr::Named(n) if n == "Unit")
+        && !lc.ensures.is_empty()
+        && !stmts_always_returns(&f.body)
+    {
+        kotlin_rt::emit_kt_ensures_checks(out, &lc.ensures, 4, ctx, &fc.locals)?;
     }
     out.push_str("}\n\n");
     Ok(())
 }
 
 pub fn emit_kt_record(out: &mut String, r: &RecordDecl, ctx: &EmitContext) -> Result<(), EmitError> {
-    check_not_must(r, TARGET)?;
+    let rname = kt_ident(&r.name);
     let mut fields = Vec::with_capacity(r.fields.len());
     let mut nested = Vec::new();
     let mut assigns = Vec::with_capacity(r.fields.len());
     for f in &r.fields {
         let ft = kt_type(&f.ty, ctx)?;
-        fields.push(format!("    var {}: {ft}", f.name));
+        let fname = kt_ident(&f.name);
+        fields.push(format!("    var {fname}: {ft}"));
         if ctx.is_record_type(&f.ty) {
-            nested.push(format!("{} = {}.deepCopy()", f.name, f.name));
-            assigns.push(format!("        this.{} = src.{}.deepCopy()", f.name, f.name));
+            nested.push(format!("{fname} = {fname}.deepCopy()"));
+            assigns.push(format!("        this.{fname} = src.{fname}.deepCopy()"));
         } else {
-            assigns.push(format!("        this.{} = src.{}", f.name, f.name));
+            assigns.push(format!("        this.{fname} = src.{fname}"));
         }
     }
     if fields.is_empty() {
         let _ = writeln!(
             out,
-            "class {} {{\n    fun deepCopy(): {} = {}()\n    fun assignFrom(src: {}) {{ if (src === this) return }}\n}}\n",
-            r.name, r.name, r.name, r.name
+            "class {rname} {{\n    fun deepCopy(): {rname} = {rname}()\n    fun assignFrom(src: {rname}) {{ if (src === this) return }}\n}}\n",
         );
     } else {
         let _ = writeln!(
             out,
-            "data class {}(\n{}\n) {{\n    fun deepCopy(): {} = copy({})\n    fun assignFrom(src: {}) {{\n        if (src === this) return\n{}\n    }}\n}}\n",
-            r.name,
+            "data class {rname}(\n{}\n) {{\n    fun deepCopy(): {rname} = copy({})\n    fun assignFrom(src: {rname}) {{\n        if (src === this) return\n{}\n    }}\n}}\n",
             fields.join(",\n"),
-            r.name,
             nested.join(", "),
-            r.name,
             assigns.join("\n")
         );
     }
@@ -322,16 +341,18 @@ pub fn emit_kt_record(out: &mut String, r: &RecordDecl, ctx: &EmitContext) -> Re
 }
 
 pub fn emit_kt_choice(out: &mut String, c: &ChoiceDecl, ctx: &EmitContext) -> Result<(), EmitError> {
-    let _ = writeln!(out, "sealed class {} {{", c.name);
+    let cname = kt_ident(&c.name);
+    let _ = writeln!(out, "sealed class {cname} {{");
     for v in &c.variants {
+        let vname = kt_ident(&v.name);
         if v.fields.is_empty() {
-            let _ = writeln!(out, "    data object {} : {}()", v.name, c.name);
+            let _ = writeln!(out, "    data object {vname} : {cname}()");
         } else {
             let mut fs = Vec::with_capacity(v.fields.len());
             for f in &v.fields {
-                fs.push(format!("val {}: {}", f.name, kt_type(&f.ty, ctx)?));
+                fs.push(format!("val {}: {}", kt_ident(&f.name), kt_type(&f.ty, ctx)?));
             }
-            let _ = writeln!(out, "    data class {}({}) : {}()", v.name, fs.join(", "), c.name);
+            let _ = writeln!(out, "    data class {vname}({}) : {cname}()", fs.join(", "));
         }
     }
     out.push_str("}\n\n");
@@ -364,7 +385,7 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     for &item in items {
         match item {
             Item::Unit(u) => {
-                let _ = writeln!(out, "typealias {} = {}\n", u.name, kt_type(&u.base, ctx)?);
+                let _ = writeln!(out, "typealias {} = {}\n", kt_ident(&u.name), kt_type(&u.base, ctx)?);
             }
             Item::Record(r) => emit_kt_record(&mut out, r, ctx)?,
             Item::Choice(c) => emit_kt_choice(&mut out, c, ctx)?,
@@ -372,10 +393,15 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
             Item::ExternFn(sig) => {
                 let mut params = Vec::with_capacity(sig.params.len());
                 for p in &sig.params {
-                    params.push(format!("{}: {}", p.name, kt_type(&p.ty, ctx)?));
+                    params.push(format!("{}: {}", kt_ident(&p.name), kt_type(&p.ty, ctx)?));
                 }
                 let ret = kt_type(&sig.ret, ctx)?;
-                let _ = writeln!(out, "external fun {}({}): {ret}\n", sig.name, params.join(", "));
+                let _ = writeln!(
+                    out,
+                    "external fun {}({}): {ret}\n",
+                    kt_ident(&sig.name),
+                    params.join(", ")
+                );
             }
             Item::Interface(i) => {
                 return Err(unsupported(TARGET, format!("interface `{}`", i.name)));

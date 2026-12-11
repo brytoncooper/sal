@@ -162,3 +162,99 @@ fn python_decimal128_cross_checks_exact_sal_operations() {
         parity(&format!("{expr}function entry() returns Int\ndo\n {body}\nend"), "entry", scalar);
     }
 }
+
+#[test]
+fn runtime_contracts_match_jit_and_wasm() {
+    let _guard = RUNTIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base = r#"
+record Account
+  id: Int
+  balance: Int
+end
+
+record DecAccount
+  id: Int
+  balance: Decimal
+end
+
+function reqPos(v: Int) returns Int
+  requires v > 0
+do
+  return v * 2
+end
+
+function ensNonNeg(v: Int) returns Int
+  ensures result >= 0
+do
+  return v - 10
+end
+
+function bump(edit x: Int, d: Int, bad: Int) returns Int
+  requires d >= 0
+  ensures x == old(x) + d
+do
+  x = x + d + bad
+  return x
+end
+
+function moveFunds(edit a: Account, edit b: Account, amt: Int, bad: Int) returns Int
+  requires a.id != b.id
+  ensures a.balance + b.balance == old(a.balance) + old(b.balance)
+do
+  a.balance = a.balance - amt
+  b.balance = b.balance + amt + bad
+  return b.balance
+end
+
+function moveDec(edit a: DecAccount, edit b: DecAccount, bad: Int) returns Int
+  ensures a.balance + b.balance == old(a.balance) + old(b.balance)
+do
+  let amt: Decimal = 2.5
+  a.balance = a.balance - amt
+  if bad != 0
+    b.balance = b.balance + amt + 0.1
+  else
+    b.balance = b.balance + amt
+  end
+  return 1
+end
+"#;
+    let cases = [
+        ("return reqPos(5)", Some(10)),
+        ("return reqPos(0)", None),
+        ("return reqPos(-1)", None),
+        ("return ensNonNeg(12)", Some(2)),
+        ("return ensNonNeg(5)", None),
+        ("let mut x = 10\n return bump(edit x, 4, 0)", Some(14)),
+        ("let mut x = 10\n return bump(edit x, 4, 1)", None),
+        ("let mut a = Account(id: 1, balance: 50)\n let mut b = Account(id: 2, balance: 20)\n return moveFunds(edit a, edit b, 15, 0)", Some(35)),
+        ("let mut a = Account(id: 1, balance: 50)\n let mut b = Account(id: 2, balance: 20)\n return moveFunds(edit a, edit b, 15, 1)", None),
+        ("let mut a = DecAccount(id: 1, balance: 10.5)\n let mut b = DecAccount(id: 2, balance: 4.5)\n return moveDec(edit a, edit b, 0)", Some(1)),
+        ("let mut a = DecAccount(id: 1, balance: 10.5)\n let mut b = DecAccount(id: 2, balance: 4.5)\n return moveDec(edit a, edit b, 1)", None),
+    ];
+    for (body, want) in cases {
+        let src = format!("{base}\nfunction entry() returns Int\ndo\n {body}\nend\n");
+        let expected_outcome = match want {
+            Some(v) => EvalOutcome::Value(EvalValue::Int(v)),
+            None => EvalOutcome::Fault(SalFault::Contract),
+        };
+        assert_eq!(eval_sal_int_entry(&src).expect("interp"), expected_outcome, "{body}");
+        parity(&src, "entry", want);
+    }
+    let bytes_old_src = r#"
+function grow(b: Bytes) returns Int
+  effects [alloc]
+  ensures bytesLength(b) == old(bytesLength(b)) + 1
+do
+  let _ = bytesPush(b, 7)
+  return bytesLength(b)
+end
+function entry() returns Int
+  effects [alloc]
+do
+  let b = bytesNew()
+  return grow(b)
+end
+"#;
+    assert_eq!(eval_sal_int_entry(bytes_old_src).expect("bytes old"), EvalOutcome::Value(EvalValue::Int(1)));
+}

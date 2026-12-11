@@ -1,5 +1,105 @@
-use crate::emit::{EmitContext, module_uses_decimal};
-use sal_core::ast::{Expr, Item, Stmt, TypeExpr};
+use super::kotlin_call::kt_copy_if_record;
+use super::kotlin_expr::emit_kt_expr;
+use super::{KtFnCtx, kt_type};
+use crate::emit::contracts::LoweredContracts;
+use crate::emit::{EmitContext, EmitError, module_uses_decimal};
+use sal_core::ast::{ContractClause, Expr, Item, Stmt, TypeExpr};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+pub fn emit_kt_ensures_checks(
+    out: &mut String,
+    ensures: &[Expr],
+    indent: usize,
+    ctx: &EmitContext,
+    locals: &BTreeMap<String, TypeExpr>,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    let bool_ty = TypeExpr::named("Bool");
+    for ens in ensures {
+        let cond = emit_kt_expr(ens, Some(&bool_ty), ctx, locals)?;
+        let _ = writeln!(
+            out,
+            "{pad}if (!({cond})) throw IllegalStateException(\"SAL contract violation\")"
+        );
+    }
+    Ok(())
+}
+
+pub fn emit_kt_entry_contracts(
+    out: &mut String,
+    lc: &LoweredContracts,
+    fc: &mut KtFnCtx<'_>,
+) -> Result<(), EmitError> {
+    let bool_ty = TypeExpr::named("Bool");
+    for req in &lc.requires {
+        let cond = emit_kt_expr(req, Some(&bool_ty), fc.ctx, &fc.locals)?;
+        let _ = writeln!(
+            out,
+            "    if (!({cond})) throw IllegalStateException(\"SAL contract violation\")"
+        );
+    }
+    for (old_name, old_expr) in &lc.old_bindings {
+        let old_ty = fc.ctx.infer_expr_type(old_expr, &fc.locals);
+        let raw = emit_kt_expr(old_expr, old_ty.as_ref(), fc.ctx, &fc.locals)?;
+        if let Some(ty) = old_ty {
+            let kty = kt_type(&ty, fc.ctx)?;
+            let val = if fc.ctx.is_record_type(&ty) {
+                format!("({raw}).deepCopy()")
+            } else {
+                raw
+            };
+            let _ = writeln!(out, "    val {old_name}: {kty} = {val}");
+            fc.locals.insert(old_name.clone(), ty);
+        } else {
+            let _ = writeln!(out, "    val {old_name} = {raw}");
+        }
+    }
+    Ok(())
+}
+
+pub fn emit_kt_return(
+    out: &mut String,
+    value: Option<&Expr>,
+    indent: usize,
+    fc: &KtFnCtx<'_>,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    let is_unit = matches!(fc.ctx.resolve_base(fc.fn_ret), TypeExpr::Named(n) if n == "Unit");
+    match value {
+        Some(e) => {
+            let raw = emit_kt_expr(e, Some(fc.fn_ret), fc.ctx, &fc.locals)?;
+            let v = kt_copy_if_record(e, fc.fn_ret, raw, fc.ctx);
+            if is_unit {
+                if v != "Unit" {
+                    let _ = writeln!(out, "{pad}{v}");
+                }
+                if !fc.ensures.is_empty() {
+                    emit_kt_ensures_checks(out, fc.ensures, indent, fc.ctx, &fc.locals)?;
+                }
+                let _ = writeln!(out, "{pad}return");
+            } else if fc.ensures.is_empty() {
+                let _ = writeln!(out, "{pad}return {v}");
+            } else {
+                let kty = kt_type(fc.fn_ret, fc.ctx)?;
+                let mut ens_locals = fc.locals.clone();
+                ens_locals.insert("sal_res".to_string(), fc.fn_ret.clone());
+                let _ = writeln!(out, "{pad}return run {{");
+                let _ = writeln!(out, "{pad}    val sal_res: {kty} = {v}");
+                emit_kt_ensures_checks(out, fc.ensures, indent + 4, fc.ctx, &ens_locals)?;
+                let _ = writeln!(out, "{pad}    sal_res");
+                let _ = writeln!(out, "{pad}}}");
+            }
+        }
+        None => {
+            if !fc.ensures.is_empty() {
+                emit_kt_ensures_checks(out, fc.ensures, indent, fc.ctx, &fc.locals)?;
+            }
+            let _ = writeln!(out, "{pad}return");
+        }
+    }
+    Ok(())
+}
 
 pub fn kt_module_needs_dec(items: &[&Item], ctx: &EmitContext) -> bool {
     if module_uses_decimal(items, ctx) {
@@ -10,6 +110,13 @@ pub fn kt_module_needs_dec(items: &[&Item], ctx: &EmitContext) -> bool {
     for &item in items {
         if let Item::Fn(f) = item {
             stmt_stack.extend(f.body.iter());
+            for clause in &f.contracts {
+                match clause {
+                    ContractClause::Requires(e, _) | ContractClause::Ensures(e, _) => {
+                        expr_stack.push(e);
+                    }
+                }
+            }
         }
     }
     while let Some(stmt) = stmt_stack.pop() {
@@ -61,7 +168,9 @@ pub fn kt_module_needs_dec(items: &[&Item], ctx: &EmitContext) -> bool {
                 }
                 expr_stack.push(expr);
             }
-            Expr::Unary { expr, .. } | Expr::FieldAccess { base: expr, .. } => {
+            Expr::Unary { expr, .. }
+            | Expr::FieldAccess { base: expr, .. }
+            | Expr::Old { expr, .. } => {
                 expr_stack.push(expr);
             }
             Expr::Binary { lhs, rhs, .. } => {

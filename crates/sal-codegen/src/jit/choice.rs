@@ -160,6 +160,23 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 }
             }
             Expr::UnitWrap { expr: inner, .. } => self.lower_choice_into(inner, expected, dst),
+            Expr::Old { expr: inner, .. } => {
+                if let Some(LocalSlot::Choice { choice_name, addr }) =
+                    self.old_slots.get(&super::contracts::old_expr_key(expr)).cloned()
+                {
+                    if choice_name != expected {
+                        return self.err(format!("expected `{expected}`, got `{choice_name}`"));
+                    }
+                    let src = self.record_addr_val(&addr);
+                    let size = self.env.choices.get(&choice_name).map_or(8, |l| l.size_bytes);
+                    copy_slot_bytes(self.builder, src, dst, size);
+                    Ok(())
+                } else if self.in_old_capture {
+                    self.lower_choice_into(inner, expected, dst)
+                } else {
+                    self.err("`old(...)` is only valid inside `ensures` contracts")
+                }
+            }
             _ => self.err(format!("unsupported `{expected}` choice expression")),
         }
     }

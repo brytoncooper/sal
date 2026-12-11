@@ -70,3 +70,92 @@ fn cli_builds_native_object_and_wasm_bundle() {
     let mjs_src = fs::read_to_string(&mjs_path).expect("read bank.wasm.mjs");
     assert!(mjs_src.contains("export async function instantiateSal"));
 }
+
+#[test]
+fn cli_emit_c_header_and_fault_modes_and_hooks() {
+    let sal_bin = env!("CARGO_BIN_EXE_sal");
+    let bank_sal = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/bank.sal");
+
+    let hdr = Command::new(sal_bin)
+        .args(["emit", "c", "--header", "--fault=flag"])
+        .arg(&bank_sal)
+        .output()
+        .expect("run sal emit c --header --fault=flag");
+    assert!(hdr.status.success(), "stderr: {}", String::from_utf8_lossy(&hdr.stderr));
+    let hdr_out = String::from_utf8_lossy(&hdr.stdout);
+    assert!(hdr_out.contains("#pragma once"), "{hdr_out}");
+    assert!(hdr_out.contains("extern int sal_fault;"), "{hdr_out}");
+    assert!(hdr_out.contains("int64_t applyTransfer("), "{hdr_out}");
+    assert!(!hdr_out.contains("sal_add_i64"), "{hdr_out}");
+
+    let flag_c = Command::new(sal_bin)
+        .args(["emit", "c", "--fault=flag"])
+        .arg(&bank_sal)
+        .output()
+        .expect("run sal emit c --fault=flag");
+    assert!(flag_c.status.success(), "stderr: {}", String::from_utf8_lossy(&flag_c.stderr));
+    let flag_out = String::from_utf8_lossy(&flag_c.stdout);
+    assert!(flag_out.contains("int sal_fault = 0;"), "{flag_out}");
+    assert!(!flag_out.contains("abort()"), "{flag_out}");
+
+    let abort_c = Command::new(sal_bin)
+        .args(["emit", "c", "--fault=abort"])
+        .arg(&bank_sal)
+        .output()
+        .expect("run sal emit c --fault=abort");
+    assert!(abort_c.status.success(), "stderr: {}", String::from_utf8_lossy(&abort_c.stderr));
+    assert!(String::from_utf8_lossy(&abort_c.stdout).contains("abort()"));
+
+    let bad_target = Command::new(sal_bin)
+        .args(["emit", "rust", "--header"])
+        .arg(&bank_sal)
+        .output()
+        .expect("run sal emit rust --header");
+    assert!(!bad_target.status.success(), "--header must fail on non-c target");
+
+    let tmp = new_cli_temp_dir("hooks");
+    let reach_sal = tmp.0.join("reach.sal");
+    fs::write(
+        &reach_sal,
+        "extern function missingHost(x: Int) returns Int\n\
+         function deadHelper(x: Int) returns Int\n  effects none\ndo\n  return missingHost(x)\nend\n\
+         function liveMain(x: Int) returns Int\n  effects none\ndo\n  return x + 1\nend\n",
+    )
+    .expect("write reach.sal");
+    let run_ok = Command::new(sal_bin)
+        .args(["run"])
+        .arg(&reach_sal)
+        .args(["liveMain", "41"])
+        .output()
+        .expect("run sal run liveMain");
+    assert!(
+        run_ok.status.success(),
+        "sal run should compile reachable entry only: {}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_ok.stdout).contains("liveMain([41]) = 42"));
+
+    let alloc_sal = tmp.0.join("alloc.sal");
+    fs::write(
+        &alloc_sal,
+        "function listDemo() returns Int\n  effects [alloc]\ndo\n  let xs = listNew()\n  let ys = listPush(xs, 10)\n  return listLength(ys)\nend\n",
+    )
+    .expect("write alloc.sal");
+    let alloc_obj = tmp.0.join("alloc.o");
+    let build_alloc = Command::new(sal_bin)
+        .args(["build", "--target", "native"])
+        .arg(&alloc_sal)
+        .arg("-o")
+        .arg(&alloc_obj)
+        .output()
+        .expect("run sal build alloc");
+    assert!(
+        build_alloc.status.success(),
+        "sal build alloc failed: {}",
+        String::from_utf8_lossy(&build_alloc.stderr)
+    );
+    assert!(
+        tmp.0.join("libsal_rt.a").exists(),
+        "sal build --target native for [alloc] must emit libsal_rt.a beside .o"
+    );
+}

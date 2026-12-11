@@ -62,17 +62,19 @@ pub extern "C" fn sal_rt_list_len(handle: i64) -> i64 {
     })
 }
 
-/// Read element at `idx` in a `List<I64>`, returning `0` on invalid handle or out-of-bounds index.
+/// Read element at `idx` in a `List<I64>`, trapping (sticky error + `0`) on invalid handle or out-of-bounds index.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_list_get(handle: i64, idx: i64) -> i64 {
     let Ok(i) = usize::try_from(idx) else {
+        super::decimal::set_arith_error_flag();
         return 0;
     };
     with_state(|st| {
-        cow_get(&st.lists, handle)
-            .and_then(|items| items.get(i))
-            .copied()
-            .unwrap_or(0)
+        let Some(&val) = cow_get(&st.lists, handle).and_then(|items| items.get(i)) else {
+            super::decimal::set_arith_error_flag();
+            return 0;
+        };
+        val
     })
 }
 
@@ -143,14 +145,15 @@ pub extern "C" fn sal_rt_map_set(handle: i64, key: i64, val: i64) -> i64 {
     })
 }
 
-/// Look up `key` in `Map<I64, I64>`, returning its value or `0` if absent or invalid.
+/// Look up `key` in `Map<I64, I64>`, trapping (sticky error + `0`) if absent or invalid.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_map_get(handle: i64, key: i64) -> i64 {
     with_state(|st| {
-        cow_get(&st.maps, handle)
-            .and_then(|map| map.get(&key))
-            .copied()
-            .unwrap_or(0)
+        let Some(&val) = cow_get(&st.maps, handle).and_then(|map| map.get(&key)) else {
+            super::decimal::set_arith_error_flag();
+            return 0;
+        };
+        val
     })
 }
 

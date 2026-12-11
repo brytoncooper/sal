@@ -200,3 +200,127 @@ fn rejects_secret_leak_to_ffi_and_hw_sinks() {
         );
     }
 }
+
+#[test]
+fn nested_must_record_and_choice_ctor_accept_named_take_and_roundtrip() {
+    let ok_src = r#"
+must record Lease
+  leaseId: Int
+end
+
+must record VaultSession
+  sessionId: Int
+  lease: Lease
+end
+
+choice MaybeLease
+  HasLease(lease: Lease)
+  NoLease
+end
+
+extern function closeSession(take s: VaultSession) returns Int
+extern function closeMaybe(take m: MaybeLease) returns Int
+
+function openAndClose(id: Int, take lease: Lease) returns Int
+do
+  let s = VaultSession(sessionId: id, lease: take lease)
+  return closeSession(take s)
+end
+
+function openAndReturn(id: Int) returns VaultSession
+do
+  let lease = Lease(leaseId: id)
+  return VaultSession(sessionId: id, lease: take lease)
+end
+
+function wrapInChoice(take lease: Lease) returns Int
+do
+  let m = HasLease(lease: take lease)
+  return closeMaybe(take m)
+end
+"#;
+    let module = parse_module(ok_src).expect("parse nested must record with `field: take var`");
+    check_module(&module).expect("nested must record construction via `take` must type-check");
+
+    let formatted = sal_core::pretty_print_module(&module);
+    assert!(
+        formatted.contains("VaultSession(sessionId: id, lease: take lease)"),
+        "expected canonical `lease: take lease`, got:\n{formatted}"
+    );
+    let reparsed = parse_module(&formatted).expect("reparse pretty-printed module");
+    check_module(&reparsed).expect("reparsed module must still type-check");
+    assert_eq!(sal_core::pretty_print_module(&reparsed), formatted);
+}
+
+#[test]
+fn nested_must_record_ctor_preserves_linear_soundness() {
+    let base = r#"
+must record Lease
+  leaseId: Int
+end
+
+must record VaultSession
+  sessionId: Int
+  lease: Lease
+end
+
+must record LeasePair
+  first: Lease
+  second: Lease
+end
+
+extern function closeLease(take l: Lease) returns Int
+extern function closeSession(take s: VaultSession) returns Int
+"#;
+    for (label, fn_src, expected_msg) in [
+        (
+            "missing_take_in_ctor",
+            "function bad(id: Int, take lease: Lease) returns VaultSession do\n  return VaultSession(sessionId: id, lease: lease)\nend",
+            "cannot copy or read linear `must` value",
+        ),
+        (
+            "double_take_after_ctor",
+            "function bad(id: Int, take lease: Lease) returns Int do\n  let s = VaultSession(sessionId: id, lease: take lease)\n  let a = closeLease(take lease)\n  return a + closeSession(take s)\nend",
+            "use of moved value `lease`",
+        ),
+        (
+            "double_take_in_same_ctor",
+            "function bad(take lease: Lease) returns LeasePair do\n  return LeasePair(first: take lease, second: take lease)\nend",
+            "use of moved value `lease`",
+        ),
+        (
+            "read_after_move_into_ctor",
+            "function bad(id: Int, take lease: Lease) returns Int do\n  let s = VaultSession(sessionId: id, lease: take lease)\n  let leaked = lease.leaseId\n  return leaked + closeSession(take s)\nend",
+            "use of moved value `lease`",
+        ),
+        (
+            "unconsumed_outer_must_record",
+            "function bad(id: Int, take lease: Lease) returns Int do\n  let s = VaultSession(sessionId: id, lease: take lease)\n  return id\nend",
+            "was not consumed before scope exit",
+        ),
+        (
+            "edit_mode_in_record_ctor",
+            "function bad(id: Int, edit lease: Lease) returns Int do\n  let s = VaultSession(sessionId: id, lease: edit lease)\n  return closeSession(take s)\nend",
+            "cannot pass `edit` argument in record `VaultSession` constructor",
+        ),
+    ] {
+        let src = format!("{base}\n{fn_src}\n");
+        let m = parse_module(&src).expect(label);
+        let err = check_module(&m).expect_err(label);
+        assert!(
+            err.diagnostics.iter().any(|d| d.message.contains(expected_msg)),
+            "{label}: expected `{expected_msg}`, got {:?}",
+            err.diagnostics
+        );
+    }
+
+    let dup_mode = format!(
+        "{base}\nfunction bad(id: Int, take lease: Lease) returns VaultSession do\n  return VaultSession(sessionId: id, take lease: take lease)\nend\n"
+    );
+    let perr = parse_module(&dup_mode).expect_err("duplicate mode qualifier must fail parsing");
+    assert!(
+        perr.message.contains("duplicate parameter mode qualifier"),
+        "got: {}",
+        perr.message
+    );
+}

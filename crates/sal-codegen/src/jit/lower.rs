@@ -55,6 +55,10 @@ pub struct FnLowerer<'a, 'b, 'c, M: ClifModule> {
     pub dec_mode: DecFrameMode,
     pub dec_mark: Option<Value>,
     pub edit_dec_params: Vec<(Variable, JitType)>,
+    pub contracts: &'a [sal_core::ast::ContractClause],
+    pub param_locals: BTreeMap<String, LocalSlot>,
+    pub old_slots: BTreeMap<usize, LocalSlot>,
+    pub in_old_capture: bool,
     pub terminated: bool,
 }
 
@@ -118,6 +122,17 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 _ => None,
             },
             Expr::UnitWrap { expr: inner, .. } => self.expr_aggregate_kind(inner),
+            Expr::Old { expr: inner, .. } => {
+                if let Some(slot) = self.old_slots.get(&super::contracts::old_expr_key(expr)) {
+                    match slot {
+                        LocalSlot::Record { rec_name, .. } => Some(JitType::Record(rec_name.clone())),
+                        LocalSlot::Choice { choice_name, .. } => Some(JitType::Choice(choice_name.clone())),
+                        LocalSlot::Scalar { .. } | LocalSlot::EditScalar { .. } => None,
+                    }
+                } else {
+                    self.expr_aggregate_kind(inner)
+                }
+            }
             _ => None,
         }
     }
@@ -229,6 +244,7 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 None => lower_zero_scalar(self.builder, expected_scalar),
             }
         };
+        self.emit_ensures(ret_val)?;
         emit_dec_release(self, Some(ret_val))?;
         self.builder.ins().return_(&[ret_val]);
         self.terminated = true;
@@ -338,12 +354,16 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
             };
             self.locals.insert(p.name.clone(), slot);
         }
+        self.param_locals = self.locals.clone();
+        self.emit_requires()?;
+        self.capture_old_snapshots()?;
         self.lower_stmts(&f.body)?;
         if !self.terminated {
             let zero = match self.ret_ty {
                 JitType::Scalar(s) => lower_zero_scalar(self.builder, s),
                 _ => self.builder.ins().iconst(types::I64, 0),
             };
+            self.emit_ensures(zero)?;
             emit_dec_release(self, None)?;
             self.builder.ins().return_(&[zero]);
         }
@@ -372,7 +392,9 @@ pub fn lower_function<M: ClifModule>(
     let mut lowerer = FnLowerer {
         fn_name: &f.sig.name, builder: &mut builder, jit_module, env, builtins,
         locals: BTreeMap::new(), ret_ty, dec_mode, dec_mark, edit_dec_params: Vec::new(),
-        terminated: false, sret_ptr: returns_agg.then(|| block_params[f.sig.params.len()]),
+        contracts: &f.contracts, param_locals: BTreeMap::new(), old_slots: BTreeMap::new(),
+        in_old_capture: false, terminated: false,
+        sret_ptr: returns_agg.then(|| block_params[f.sig.params.len()]),
     };
     lowerer.lower_body(f, &block_params)?;
     builder.finalize(env.frontend_config);

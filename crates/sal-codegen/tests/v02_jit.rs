@@ -257,3 +257,127 @@ end
 
     assert_eq!(compiled.call_i64("externDemo", &[]).unwrap(), 43);
 }
+
+const OOB_GETTER_TRAP_SAL: &str = r#"
+function oobBytesGet() returns Int
+  effects [alloc]
+do
+  let b: Bytes = bytesNew()
+  let _ = bytesPush(b, 42)
+  return bytesGet(b, 5) as Int
+end
+
+function negBytesGet() returns Int
+  effects [alloc]
+do
+  let b: Bytes = bytesNew()
+  let _ = bytesPush(b, 42)
+  return bytesGet(b, -1) as Int
+end
+
+function oobListGet() returns Int
+  effects [alloc]
+do
+  let xs = listNew()
+  let _ = listPush(xs, 11)
+  return listGet(xs, 5)
+end
+
+function missingMapGet() returns Int
+  effects [alloc]
+do
+  let m = mapNew()
+  let _ = mapSet(m, 1, 10)
+  return mapGet(m, 42)
+end
+
+function oobPoolGet() returns Int
+  effects [alloc]
+do
+  let p = poolNewBounded(2)
+  let _ = poolAlloc(p, 7)
+  return poolGet(p, 99)
+end
+
+function oobStringByteAt() returns Int
+  effects [alloc]
+do
+  return stringByteAt("abc", 99)
+end
+
+function reversedStringSlice() returns Int
+  effects [alloc]
+do
+  let sub = stringSlice("abc", 5, 2)
+  return stringLength(sub)
+end
+
+function midUtf8StringSlice() returns Int
+  effects [alloc]
+do
+  let sub = stringSlice("café", 0, 4)
+  return stringLength(sub)
+end
+
+function validAllocGetters() returns Int
+  effects [alloc]
+do
+  let b: Bytes = bytesNew()
+  let _ = bytesPush(b, 42)
+  let xs = listNew()
+  let _ = listPush(xs, 11)
+  let m = mapNew()
+  let _ = mapSet(m, 1, 10)
+  let p = poolNewBounded(2)
+  let id = poolAlloc(p, 7)
+  let sub = stringSlice("abc", 1, 3)
+  let out = (bytesGet(b, 0) as Int) + listGet(xs, 0) + mapGet(m, 1) + poolGet(p, id) + stringByteAt(sub, 0)
+  let _ = listDrop(xs)
+  let _ = mapDrop(m)
+  return out
+end
+"#;
+
+#[test]
+fn alloc_getters_trap_deterministically_on_oob_missing_and_stale() {
+    let _guard = lock_and_reset();
+    let module = check_sal(OOB_GETTER_TRAP_SAL);
+    let compiled = compile_module_native(&module).expect("compile OOB getter trap module");
+
+    for trap_fn in [
+        "oobBytesGet",
+        "negBytesGet",
+        "oobListGet",
+        "missingMapGet",
+        "oobPoolGet",
+        "oobStringByteAt",
+        "reversedStringSlice",
+        "midUtf8StringSlice",
+    ] {
+        let res = compiled.call_i64(trap_fn, &[]);
+        assert!(
+            matches!(res, Err(JitError::RuntimeTrap { .. })),
+            "expected RuntimeTrap for `{trap_fn}`, got {res:?}"
+        );
+    }
+
+    assert_eq!(
+        compiled.call_i64("validAllocGetters", &[]).expect("valid getters"),
+        42 + 11 + 10 + 7 + i64::from(b'b')
+    );
+
+    let artifact = sal_codegen::compile_module_object(&module).expect("compile AOT trap module");
+    let tmp = common::TempDir::new("aot_oob_trap");
+    let obj_path = tmp.path().join("oob.o");
+    let exe_path = tmp.path().join("oob_trap_bin");
+    std::fs::write(&obj_path, &artifact.object_bytes).expect("write oob.o");
+    let c_main = "extern long long oobBytesGet(void);\nint main(void) { return (int)oobBytesGet(); }\n";
+    sal_codegen::aot::link_c_harness(&obj_path, c_main, &exe_path).expect("link AOT trap exe");
+    let status = std::process::Command::new(&exe_path)
+        .status()
+        .expect("execute AOT trap exe");
+    assert!(
+        !status.success(),
+        "AOT binary must trap (non-zero/signal exit) on OOB bytesGet"
+    );
+}

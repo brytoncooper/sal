@@ -7,6 +7,21 @@ use super::super::{
 use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr};
 use sal_core::numeric::IntWidth;
 
+pub fn rs_ident(name: &str) -> String {
+    match name {
+        "Self" => "SalSelf".to_string(),
+        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
+        | "enum" | "extern" | "false" | "fn" | "for" | "gen" | "if" | "impl" | "in" | "let"
+        | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self"
+        | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe" | "use"
+        | "where" | "while" | "abstract" | "become" | "box" | "do" | "final" | "macro"
+        | "override" | "priv" | "try" | "typeof" | "unsized" | "virtual" | "yield" => {
+            format!("sal_{name}")
+        }
+        _ => name.to_string(),
+    }
+}
+
 pub fn rs_int_lit_typed(n: i128, width: Option<IntWidth>) -> Result<String, EmitError> {
     if let Some(w) = width {
         if !w.in_range(n) {
@@ -98,7 +113,7 @@ fn emit_rs_ctor_fields(
         let field = resolve_ctor_field(a, idx, fields);
         let v = emit_rs_expr(&a.expr, field.map(|f| &f.ty), ctx, st, uses)?;
         rendered.push(match field {
-            Some(f) => format!("{}: {v}", f.name),
+            Some(f) => format!("{}: {v}", rs_ident(&f.name)),
             None => v,
         });
     }
@@ -138,17 +153,19 @@ pub fn emit_rs_call(
     }
     if let Some(rec) = ctx.records.get(callee) {
         let body = emit_rs_ctor_fields(args, &rec.fields, ctx, st, uses)?;
-        return Ok(format!("{callee} {{ {body} }}"));
+        return Ok(format!("{} {{ {body} }}", rs_ident(callee)));
     }
     if let Some(choice) = ctx.variants.get(callee)
         && let Some(ch) = ctx.choices.get(choice)
         && let Some(variant) = ch.variants.iter().find(|v| v.name == callee)
     {
+        let rc = rs_ident(choice);
+        let rv = rs_ident(callee);
         if variant.fields.is_empty() {
-            return Ok(format!("{choice}::{callee}"));
+            return Ok(format!("{rc}::{rv}"));
         }
         let body = emit_rs_ctor_fields(args, &variant.fields, ctx, st, uses)?;
-        return Ok(format!("{choice}::{callee} {{ {body} }}"));
+        return Ok(format!("{rc}::{rv} {{ {body} }}"));
     }
     let Some(sig) = ctx.functions.get(callee) else {
         return Err(unsupported(TARGET, format!("call to `{callee}`")));
@@ -166,7 +183,7 @@ pub fn emit_rs_call(
             && already_ref
             && let Expr::Var(n, _) = &a.expr
         {
-            rendered.push(n.clone());
+            rendered.push(rs_ident(n));
             continue;
         }
         if a.mode == ParamMode::Edit {
@@ -183,7 +200,7 @@ pub fn emit_rs_call(
             rendered.push(emit_rs_expr(&a.expr, param.map(|p| &p.ty), ctx, st, uses)?);
         }
     }
-    Ok(format!("{callee}({})", rendered.join(", ")))
+    Ok(format!("{}({})", rs_ident(callee), rendered.join(", ")))
 }
 
 pub fn emit_rs_cast(
@@ -277,5 +294,78 @@ pub fn emit_rs_cast(
             }
         }
         _ => Err(unsupported(TARGET, format!("cast to `{ty}`"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rs_ident;
+    use crate::{EmitTarget, emit_module};
+    use sal_core::{check_module, parse_module};
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn rust_2024_keywords_escape_and_compile_under_rustc() {
+        assert_eq!(rs_ident("add"), "add");
+        assert_eq!(rs_ident("sal_res"), "sal_res");
+        assert_eq!(rs_ident("Self"), "SalSelf");
+        for kw in ["as", "break", "continue", "do", "else", "extern", "false", "for", "if", "let", "match", "mut", "return", "true", "try", "type", "while"] {
+            assert_eq!(rs_ident(kw), format!("sal_{kw}"));
+        }
+        let kws = [
+            "static", "const", "self", "impl", "trait", "pub", "ref", "move", "loop", "yield",
+            "typeof", "in", "super", "crate", "async", "await", "dyn", "enum", "fn", "gen",
+            "mod", "struct", "unsafe", "use", "where", "abstract", "become", "box", "final",
+            "macro", "override", "priv", "unsized", "virtual",
+        ];
+        let mut combined = String::from("record Self\n  self: Int32\n  super: Int32\n  crate: Int32\nend\n");
+        for (i, kw) in kws.iter().enumerate() {
+            assert_eq!(rs_ident(kw), format!("sal_{kw}"));
+            let src = format!(
+                "record KwBox{i}\n  {kw}: Int32\nend\n\
+                 choice KwChoice{i}\n  Empty{i}\n  Wrap{i}({kw}: Int32)\nend\n\
+                 function fn_{i}(edit {kw}: KwBox{i}, x: Int32) returns Int32\n  effects none\ndo\n\
+                   {kw}.{kw} = {kw}.{kw} + x\n  return {kw}.{kw}\nend\n\
+                 function probe_{i}({kw}: Int32) returns Int32\n  effects none\ndo\n\
+                   let mut b: KwBox{i} = KwBox{i}({kw}: {kw})\n\
+                   let c: KwChoice{i} = Wrap{i}({kw}: {kw})\n\
+                   match c\n    case Wrap{i}({kw})\n      return fn_{i}(edit b, {kw})\n    case Empty{i}\n      return 0\n  end\nend\n"
+            );
+            combined.push_str(&src);
+        }
+        combined.push_str(
+            "function static(x: Self) returns Int32\n  effects none\ndo\n  return x.self + x.super + x.crate\nend\n\
+             function callSelf(x: Int32) returns Int32\n  effects none\ndo\n  return static(Self(self: x, super: x, crate: x))\nend\n"
+        );
+        let parsed = parse_module(&combined);
+        assert!(parsed.is_ok(), "parse failed: {parsed:?}");
+        let Ok(module) = parsed else { return };
+        assert!(check_module(&module).is_ok(), "check failed");
+        let emitted = emit_module(&module, EmitTarget::Rust);
+        assert!(emitted.is_ok(), "emit Rust failed");
+        let Ok(emitted) = emitted else { return };
+        let rmeta = std::env::temp_dir().join(format!("sal_rs_kw_{}.rmeta", std::process::id()));
+        if let Ok(mut child) = Command::new("rustc")
+            .args(["--crate-type", "lib", "--edition", "2024", "-D", "warnings", "--crate-name", "sal_kw_test", "--emit=metadata", "-"])
+            .arg("-o")
+            .arg(&rmeta)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                assert!(stdin.write_all(emitted.as_bytes()).is_ok());
+            }
+            if let Ok(out) = child.wait_with_output() {
+                let _ = std::fs::remove_file(&rmeta);
+                assert!(
+                    out.status.success(),
+                    "rustc failed:\n{}\n--- emitted ---\n{emitted}",
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+        }
     }
 }

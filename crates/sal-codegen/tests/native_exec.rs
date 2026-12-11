@@ -68,3 +68,60 @@ fn emits_all_six_targets() {
     assert!(st_out.contains("FUNCTION pressScan : PressOutputs"));
     assert!(st_out.contains("END_FUNCTION"));
 }
+
+#[test]
+fn jit_entry_compilation_skips_unreachable_helpers() {
+    let src = r#"
+extern function hostOnlyHook(v: Int) returns Int
+
+function deadArrayHelper(buf: Array<UInt8, 4>) returns UInt8
+  effects none
+do
+  return arrayGet(buf, 0)
+end
+
+function deadExternHelper(x: Int) returns Int
+  effects [ffi]
+do
+  return hostOnlyHook(x)
+end
+
+function contractHelper(x: Int) returns Bool
+  effects none
+do
+  return x >= 0
+end
+
+function liveHelper(x: Int) returns Int
+  effects none
+  requires contractHelper(x)
+do
+  return x * 3 + 1
+end
+
+function packetSelfTest() returns Int
+  effects none
+do
+  return liveHelper(14)
+end
+"#;
+    let module = check_sal(src);
+
+    // Full-module lowering still checks every item (including dead extern/array helpers).
+    assert!(compile_module_native(&module).is_err());
+
+    // Entrypoint-scoped JIT lowers only functions/externs reachable from `packetSelfTest`.
+    let compiled = sal_codegen::jit::compile_module_native_for_entry(&module, "packetSelfTest")
+        .expect("compile reachable entry");
+    assert_eq!(compiled.call_i64("packetSelfTest", &[]).unwrap(), 43);
+    assert!(!compiled.function_names().contains(&"deadArrayHelper"));
+    assert!(!compiled.function_names().contains(&"deadExternHelper"));
+    assert!(compiled.function_names().contains(&"liveHelper"));
+    assert!(compiled.function_names().contains(&"contractHelper"));
+
+    // Missing entrypoint returns FunctionNotFound cleanly.
+    let err = sal_codegen::jit::compile_module_native_for_entry(&module, "noSuchEntry")
+        .err()
+        .expect("missing entry must fail");
+    assert!(matches!(err, sal_codegen::JitError::FunctionNotFound(ref n) if n == "noSuchEntry"));
+}

@@ -252,7 +252,7 @@ impl<'a> WasmEnv<'a> {
         self.choices = layouts.choices;
         self.variants = layouts.variants;
         for sig in extern_decls {
-            if let Ok((func_type, ret)) = self.sig_func_type(&sig.name, sig) {
+            if let Ok((func_type, ret)) = self.extern_sig_func_type(&sig.name, sig) {
                 self.extern_fns
                     .insert(sig.name.clone(), ExternDescriptor { sig, func_type, ret });
             }
@@ -333,6 +333,35 @@ impl<'a> WasmEnv<'a> {
         let js_loader = es_bridge::render_es_bridge(self, &ordered_fns, !imports.is_empty())?;
         Ok(WasmArtifact { bytes, js_loader, compile_micros: start.elapsed().as_micros(), exports })
     }
+    pub fn extern_sig_func_type(
+        &self,
+        fn_name: &str,
+        sig: &FnSig,
+    ) -> Result<(FuncType, RetShape), WasmError> {
+        let ret = self.classify_ret(fn_name, &sig.ret)?;
+        let mut params = Vec::with_capacity(sig.params.len() + 1);
+        for p in &sig.params {
+            let vty = if p.mode != ParamMode::Edit
+                && self.lookup_agg(&p.ty).is_none()
+                && self.scalar_kind(&p.ty) == Some(WasmScalar::Bool)
+            {
+                ValType::I32
+            } else {
+                self.classify_arg(fn_name, &p.ty, p.mode)?
+            };
+            params.push(vty);
+        }
+        let results = match &ret {
+            RetShape::Void => Vec::new(),
+            RetShape::Scalar(WasmScalar::Bool) => vec![ValType::I32],
+            RetShape::Scalar(s) => vec![wasm_val_type(*s)],
+            RetShape::Sret(_) => {
+                params.push(ValType::I32);
+                Vec::new()
+            }
+        };
+        Ok((FuncType { params, results }, ret))
+    }
 }
 
 /// Compile a type-checked SAL [`Module`] directly to a WebAssembly 1.0 binary.
@@ -367,3 +396,5 @@ pub fn compile_module_wasm(module: &Module) -> Result<WasmArtifact, WasmError> {
     };
     env.emit_artifact(&record_decls, &choice_decls, &extern_decls, &fn_decls, start)
 }
+
+mod contracts;

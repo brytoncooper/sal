@@ -350,6 +350,18 @@ impl<'a, 'b, 'c, M: ClifModule> FnLowerer<'a, 'b, 'c, M> {
                 None => self.err(format!("unsupported field access `.{field}`")),
             },
             Expr::Call { callee, args, .. } => self.lower_fn_call(callee, args, None),
+            Expr::Old { expr: inner, .. } => {
+                if let Some(slot) = self.old_slots.get(&super::contracts::old_expr_key(expr)).cloned() {
+                    match slot {
+                        LocalSlot::Scalar { var, ty } => Ok((self.builder.use_var(var), ty)),
+                        _ => self.err("`old(...)` snapshot is an aggregate, not a scalar"),
+                    }
+                } else if self.in_old_capture {
+                    self.lower_scalar_expr_hint(inner, hint)
+                } else {
+                    self.err("`old(...)` is only valid inside `ensures` contracts")
+                }
+            }
             _ => self.err("unsupported expression in JIT scalar lowering"),
         }
     }

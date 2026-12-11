@@ -69,6 +69,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    paren_depth: usize,
     last_expr_height: usize,
 }
 
@@ -78,6 +79,7 @@ impl Parser {
             tokens,
             pos: 0,
             depth: 0,
+            paren_depth: 0,
             last_expr_height: 0,
         }
     }

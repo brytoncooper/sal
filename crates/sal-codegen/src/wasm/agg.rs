@@ -65,6 +65,20 @@ impl<'a> WasmEmitter<'a> {
                 .get(unit)
                 .and_then(|b| self.env.classify_type(b).ok()),
             Expr::Unary { op: UnaryOp::Neg, expr, .. } => self.infer_expr_type(expr),
+            Expr::Old { expr: inner, .. } => {
+                if let Some(binding) =
+                    self.old_bindings.get(&crate::jit::contracts::old_expr_key(expr))
+                {
+                    match binding {
+                        Binding::Scalar { scalar, .. } | Binding::EditScalar { scalar, .. } => {
+                            Some(WasmType::Scalar(*scalar))
+                        }
+                        Binding::Aggregate { kind, .. } => Some(WasmType::Agg(kind.clone())),
+                    }
+                } else {
+                    self.infer_expr_type(inner)
+                }
+            }
             Expr::Binary {
                 op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem,
                 lhs,
@@ -206,6 +220,17 @@ impl<'a> WasmEmitter<'a> {
             Expr::Var(vname, _) if self.bindings.contains_key(vname) => {
                 self.resolve_lvalue_place(expr)
             }
+            Expr::Old { expr: inner, .. } => {
+                if let Some(Binding::Aggregate { kind, loc }) =
+                    self.old_bindings.get(&crate::jit::contracts::old_expr_key(expr)).cloned()
+                {
+                    Ok((WasmType::Agg(kind), loc))
+                } else if self.in_old_capture {
+                    self.resolve_rvalue_or_place(inner)
+                } else {
+                    self.fail("`old(...)` snapshot is not an aggregate")
+                }
+            }
             Expr::FieldAccess { base, field, .. } => {
                 let (base_ty, base_loc) = self.resolve_rvalue_or_place(base)?;
                 let WasmType::Agg(AggKind::Record(rname)) = base_ty else {
@@ -343,7 +368,7 @@ impl<'a> WasmEmitter<'a> {
                 let _ = self.emit_invoke(callee, args, Some(dst))?;
                 Ok(())
             }
-            (_, Expr::Var(..) | Expr::FieldAccess { .. }) => {
+            (_, Expr::Var(..) | Expr::FieldAccess { .. } | Expr::Old { .. }) => {
                 let (got_ty, src_loc) = self.resolve_rvalue_or_place(expr)?;
                 if got_ty != WasmType::Agg(expected.clone()) {
                     return self.fail("aggregate type mismatch during copy");

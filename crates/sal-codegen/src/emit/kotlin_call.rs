@@ -1,7 +1,7 @@
 use super::kotlin_expr::{
     emit_kt_expr, emit_kt_float_lit, kt_to_method,
 };
-use super::{TARGET, kt_type};
+use super::{TARGET, kt_ident, kt_type};
 use crate::emit::{EmitContext, EmitError, check_call_aliasing, unsupported};
 use sal_core::ast::{CallArg, Expr, Field, ParamMode, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
@@ -142,7 +142,7 @@ pub fn emit_kt_ctor(
         };
         let raw = emit_kt_expr(&arg.expr, Some(&field.ty), ctx, locals)?;
         let val = kt_copy_if_record(&arg.expr, &field.ty, raw, ctx);
-        parts.push(format!("{} = {val}", field.name));
+        parts.push(format!("{} = {val}", kt_ident(&field.name)));
     }
     Ok(format!("{prefix}({})", parts.join(", ")))
 }
@@ -239,13 +239,13 @@ pub fn emit_kt_call(
 ) -> Result<String, EmitError> {
     check_call_aliasing(args, TARGET)?;
     if let Some(rec) = ctx.records.get(callee) {
-        return emit_kt_ctor(callee, &rec.fields, args, ctx, locals);
+        return emit_kt_ctor(&kt_ident(callee), &rec.fields, args, ctx, locals);
     }
     if let Some(ch_name) = ctx.variants.get(callee)
         && let Some(choice) = ctx.choices.get(ch_name)
         && let Some(variant) = choice.variants.iter().find(|v| v.name == callee)
     {
-        let qual = format!("{ch_name}.{callee}");
+        let qual = format!("{}.{}", kt_ident(ch_name), kt_ident(callee));
         return emit_kt_ctor(&qual, &variant.fields, args, ctx, locals);
     }
     if let Some(sig) = ctx.functions.get(callee) {
@@ -261,7 +261,7 @@ pub fn emit_kt_call(
             };
             rendered.push(val);
         }
-        return Ok(format!("{callee}({})", rendered.join(", ")));
+        return Ok(format!("{}({})", kt_ident(callee), rendered.join(", ")));
     }
     if let Some(b) = emit_kt_builtin(callee, args, ctx, locals)? {
         return Ok(b);

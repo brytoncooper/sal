@@ -225,50 +225,7 @@ struct JitBuildState<'a> {
 
 impl<'a> JitBuildState<'a> {
     pub fn prepare(sal_mod: &'a Module) -> Result<Self, JitError> {
-        let mut flag_builder = settings::builder();
-        flag_builder.set("opt_level", "speed").map_err(|e| JitError::Isa(e.to_string()))?;
-        flag_builder
-            .set("use_colocated_libcalls", "false")
-            .map_err(|e| JitError::Isa(e.to_string()))?;
-        let is_pic = if cfg!(target_arch = "x86_64") { "true" } else { "false" };
-        flag_builder.set("is_pic", is_pic).map_err(|e| JitError::Isa(e.to_string()))?;
-        let isa = cranelift_native::builder()
-            .map_err(|e| JitError::Isa(e.to_string()))?
-            .finish(settings::Flags::new(flag_builder))
-            .map_err(|e| JitError::Isa(e.to_string()))?;
-        let target_triple = isa.triple().to_string();
-        let frontend_config = isa.frontend_config();
-        let ptr_ty = isa.pointer_type();
-        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        let mut registered_symbols = BTreeSet::new();
-        for (name, ptr) in crate::runtime::runtime_symbols() {
-            builder.symbol(name, ptr);
-            registered_symbols.insert(name);
-        }
-
-        let mut units = BTreeMap::new();
-        let mut record_decls = BTreeMap::new();
-        let mut choice_decls = BTreeMap::new();
-        let mut fns: Vec<&FnDecl> = Vec::new();
-        let mut extern_fns: Vec<&FnSig> = Vec::new();
-        for item in &sal_mod.items {
-            match item {
-                Item::Unit(u) => { units.insert(u.name.clone(), u.base.clone()); }
-                Item::Record(r) => { record_decls.insert(r.name.clone(), r.clone()); }
-                Item::Choice(c) => { choice_decls.insert(c.name.clone(), c.clone()); }
-                Item::Fn(f) => fns.push(f),
-                Item::ExternFn(sig) => extern_fns.push(sig),
-                Item::Interface(_) => {}
-            }
-        }
-
-        let (records, choices, variants) =
-            build_aggregate_layouts(&units, &record_decls, &choice_decls)?;
-        Ok(Self {
-            jit_module: JITModule::new(builder), target_triple, ptr_ty, frontend_config,
-            registered_symbols, units, record_decls, choice_decls, records, choices, variants,
-            module_uses_decimal: dec_scope::module_uses_decimal(sal_mod), fns, extern_fns,
-        })
+        Self::prepare_for_entries(sal_mod, None)
     }
 
     fn make_sig(&self, sig: &FnSig, is_extern: bool) -> (Signature, Vec<JitType>, JitType) {
@@ -356,6 +313,60 @@ impl<'a> JitBuildState<'a> {
             target_triple: self.target_triple,
         })
     }
+    pub fn prepare_for_entries(
+        sal_mod: &'a Module,
+        entries: Option<&[&str]>,
+    ) -> Result<Self, JitError> {
+        let mut flag_builder = settings::builder();
+        flag_builder.set("opt_level", "speed").map_err(|e| JitError::Isa(e.to_string()))?;
+        flag_builder
+            .set("use_colocated_libcalls", "false")
+            .map_err(|e| JitError::Isa(e.to_string()))?;
+        let is_pic = if cfg!(target_arch = "x86_64") { "true" } else { "false" };
+        flag_builder.set("is_pic", is_pic).map_err(|e| JitError::Isa(e.to_string()))?;
+        let isa = cranelift_native::builder()
+            .map_err(|e| JitError::Isa(e.to_string()))?
+            .finish(settings::Flags::new(flag_builder))
+            .map_err(|e| JitError::Isa(e.to_string()))?;
+        let target_triple = isa.triple().to_string();
+        let frontend_config = isa.frontend_config();
+        let ptr_ty = isa.pointer_type();
+        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        let mut registered_symbols = BTreeSet::new();
+        for (name, ptr) in crate::runtime::runtime_symbols() {
+            builder.symbol(name, ptr);
+            registered_symbols.insert(name);
+        }
+
+        let mut units = BTreeMap::new();
+        let mut record_decls = BTreeMap::new();
+        let mut choice_decls = BTreeMap::new();
+        let mut fns: Vec<&FnDecl> = Vec::new();
+        let mut extern_fns: Vec<&FnSig> = Vec::new();
+        for item in &sal_mod.items {
+            match item {
+                Item::Unit(u) => { units.insert(u.name.clone(), u.base.clone()); }
+                Item::Record(r) => { record_decls.insert(r.name.clone(), r.clone()); }
+                Item::Choice(c) => { choice_decls.insert(c.name.clone(), c.clone()); }
+                Item::Fn(f) => fns.push(f),
+                Item::ExternFn(sig) => extern_fns.push(sig),
+                Item::Interface(_) => {}
+            }
+        }
+        if let Some(roots) = entries {
+            let (reachable_fns, reachable_callees) = reach::reachable_call_targets(&fns, roots)?;
+            fns.retain(|f| reachable_fns.contains(f.sig.name.as_str()));
+            extern_fns.retain(|sig| reachable_callees.contains(sig.name.as_str()));
+        }
+
+        let (records, choices, variants) =
+            build_aggregate_layouts(&units, &record_decls, &choice_decls)?;
+        Ok(Self {
+            jit_module: JITModule::new(builder), target_triple, ptr_ty, frontend_config,
+            registered_symbols, units, record_decls, choice_decls, records, choices, variants,
+            module_uses_decimal: dec_scope::module_uses_decimal(sal_mod), fns, extern_fns,
+        })
+    }
 }
 
 pub fn compile_module_native(sal_mod: &Module) -> Result<CompiledModule, JitError> {
@@ -417,3 +428,18 @@ mod tests {
         Ok(())
     }
 }
+
+mod reach;
+
+/// Compile only the functions and externs transitively reachable from `entries`.
+pub fn compile_module_native_entries(sal_mod: &Module, entries: &[&str]) -> Result<CompiledModule, JitError> {
+    let start = Instant::now();
+    JitBuildState::prepare_for_entries(sal_mod, Some(entries))?.finish(start)
+}
+
+/// Compile only the functions and externs transitively reachable from a single `entry` function.
+pub fn compile_module_native_for_entry(sal_mod: &Module, entry: &str) -> Result<CompiledModule, JitError> {
+    compile_module_native_entries(sal_mod, &[entry])
+}
+
+pub(crate) mod contracts;

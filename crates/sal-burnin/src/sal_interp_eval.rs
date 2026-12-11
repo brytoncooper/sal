@@ -34,6 +34,7 @@ impl Exit {
 struct Frame {
     scopes: Vec<Bindings>,
     old: Bindings,
+    old_snapshots: BTreeMap<usize, Value>,
 }
 
 impl Frame {
@@ -149,6 +150,7 @@ impl<'a> Interpreter<'a> {
         let mut frame = Frame {
             old: params.clone(),
             scopes: vec![params],
+            old_snapshots: BTreeMap::new(),
         };
         for clause in &f.contracts {
             if let ContractClause::Requires(expr, _) = clause
@@ -158,6 +160,48 @@ impl<'a> Interpreter<'a> {
                 )?
             {
                 return Err(SalFault::Contract);
+            }
+        }
+        let mut old_stack: Vec<&Expr> = Vec::new();
+        for clause in &f.contracts {
+            if let ContractClause::Ensures(root, _) = clause {
+                old_stack.push(root);
+                while let Some(node) = old_stack.pop() {
+                    match node {
+                        Expr::Old { expr: inner, .. } => {
+                            let key = std::ptr::from_ref(node).addr();
+                            let snap = self
+                                .expr(&mut frame, inner, None)
+                                .map_err(|exit| exit.contract_fault())?;
+                            frame.old_snapshots.insert(key, snap);
+                        }
+                        Expr::UnitWrap { expr: inner, .. }
+                        | Expr::Cast { expr: inner, .. }
+                        | Expr::Unary { expr: inner, .. }
+                        | Expr::FieldAccess { base: inner, .. }
+                        | Expr::Try { expr: inner, .. } => old_stack.push(inner),
+                        Expr::Binary { lhs, rhs, .. } => {
+                            old_stack.push(rhs);
+                            old_stack.push(lhs);
+                        }
+                        Expr::Call { args, .. } => {
+                            for arg in args.iter().rev() {
+                                old_stack.push(&arg.expr);
+                            }
+                        }
+                        Expr::MethodCall { receiver, args, .. } => {
+                            for arg in args.iter().rev() {
+                                old_stack.push(&arg.expr);
+                            }
+                            old_stack.push(receiver);
+                        }
+                        Expr::IntLit(..)
+                        | Expr::FloatLit(..)
+                        | Expr::BoolLit(..)
+                        | Expr::StrLit(..)
+                        | Expr::Var(..) => {}
+                    }
+                }
             }
         }
         // @sace-calls expr

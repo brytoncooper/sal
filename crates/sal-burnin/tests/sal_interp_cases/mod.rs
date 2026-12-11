@@ -86,18 +86,28 @@ fn pool_reuses_slots_without_reviving_stale_ids() {
         &[],
         42,
     );
-    for operation in [
-        "return poolGet(pool, previous)",
-        "let _ignored = poolSet(pool, previous, 9)\n return 0",
-        "let _ignored = poolFree(pool, previous)\n return 0",
+    for (operation, jit_traps) in [
+        ("return poolGet(pool, previous)", true),
+        ("let _ignored = poolSet(pool, previous, 9)\n return 0", false),
+        ("let _ignored = poolFree(pool, previous)\n return 0", false),
     ] {
         let source = format!("{setup}\n {operation}\nend");
         let module = check_sal(&source);
         let native = compile_module_native(&module).expect("compile stale pool case");
-        assert_eq!(
-            native.call_i64("entry", &[]).expect("JIT stale sentinel"),
-            0
-        );
+        if jit_traps {
+            assert!(
+                matches!(
+                    native.call_i64("entry", &[]),
+                    Err(sal_codegen::JitError::RuntimeTrap { .. })
+                ),
+                "stale poolGet must trap in JIT"
+            );
+        } else {
+            assert_eq!(
+                native.call_i64("entry", &[]).expect("JIT bool setter result"),
+                0
+            );
+        }
         assert_eq!(
             eval_sal_int_entry(&source).expect("stale pool case"),
             EvalOutcome::Fault(SalFault::StaleHandle)

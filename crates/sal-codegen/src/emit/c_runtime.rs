@@ -11,14 +11,16 @@ pub struct CUses {
     pub uses_dec_from_f64: bool,
     pub uses_abort: bool,
     pub uses_memcpy: bool,
+    pub fault_flag: bool,
 }
 
 fn c_needs_stdlib(uses: &CUses) -> bool {
-    uses.uses_abort
-        || !uses.arith_widths.is_empty()
-        || !uses.int_casts.is_empty()
-        || !uses.float_to_int.is_empty()
-        || uses.uses_decimal
+    !uses.fault_flag
+        && (uses.uses_abort
+            || !uses.arith_widths.is_empty()
+            || !uses.int_casts.is_empty()
+            || !uses.float_to_int.is_empty()
+            || uses.uses_decimal)
 }
 
 pub fn c_width_suffix(w: IntWidth) -> &'static str {
@@ -60,67 +62,94 @@ fn c_width_bounds(w: IntWidth) -> (&'static str, &'static str) {
     }
 }
 
-fn emit_c_arith_width(out: &mut String, w: IntWidth) {
+fn emit_c_arith_width(out: &mut String, w: IntWidth, fault_flag: bool) {
     let s = c_width_suffix(w);
     let t = c_width_type(w);
     let (lo, hi) = c_width_bounds(w);
+    let (ov, dz) = if fault_flag {
+        (
+            "{ sal_fault = 1; sal_fault_code = 1; return 0; }",
+            "{ sal_fault = 1; sal_fault_code = 2; return 0; }",
+        )
+    } else {
+        ("abort();", "abort();")
+    };
+    let _ = writeln!(
+        out,
+        "#if defined(__GNUC__) || defined(__clang__)\n\
+         static inline {t} sal_add_{s}({t} a, {t} b) {{ {t} r; if (__builtin_add_overflow(a, b, &r)) {ov} return r; }}\n\
+         static inline {t} sal_sub_{s}({t} a, {t} b) {{ {t} r; if (__builtin_sub_overflow(a, b, &r)) {ov} return r; }}\n\
+         static inline {t} sal_mul_{s}({t} a, {t} b) {{ {t} r; if (__builtin_mul_overflow(a, b, &r)) {ov} return r; }}\n\
+         #else"
+    );
     match w {
         IntWidth::Int8 | IntWidth::Int16 | IntWidth::Int32 => {
             let _ = writeln!(
                 out,
-                "static inline {t} sal_add_{s}({t} a, {t} b) {{ int64_t r = (int64_t)a + (int64_t)b; if (r < {lo} || r > {hi}) abort(); return ({t})r; }}\n\
-                 static inline {t} sal_sub_{s}({t} a, {t} b) {{ int64_t r = (int64_t)a - (int64_t)b; if (r < {lo} || r > {hi}) abort(); return ({t})r; }}\n\
-                 static inline {t} sal_mul_{s}({t} a, {t} b) {{ int64_t r = (int64_t)a * (int64_t)b; if (r < {lo} || r > {hi}) abort(); return ({t})r; }}\n\
-                 static inline {t} sal_div_{s}({t} a, {t} b) {{ if (b == 0 || (a == {lo} && b == -1)) abort(); return ({t})((int64_t)a / (int64_t)b); }}\n\
-                 static inline {t} sal_rem_{s}({t} a, {t} b) {{ if (b == 0 || (a == {lo} && b == -1)) abort(); return ({t})((int64_t)a % (int64_t)b); }}\n\
-                 static inline {t} sal_neg_{s}({t} a) {{ if (a == {lo}) abort(); return ({t})(-(int64_t)a); }}"
+                "static inline {t} sal_add_{s}({t} a, {t} b) {{ int64_t r = (int64_t)a + (int64_t)b; if (r < {lo} || r > {hi}) {ov} return ({t})r; }}\n\
+                 static inline {t} sal_sub_{s}({t} a, {t} b) {{ int64_t r = (int64_t)a - (int64_t)b; if (r < {lo} || r > {hi}) {ov} return ({t})r; }}\n\
+                 static inline {t} sal_mul_{s}({t} a, {t} b) {{ int64_t r = (int64_t)a * (int64_t)b; if (r < {lo} || r > {hi}) {ov} return ({t})r; }}\n\
+                 #endif\n\
+                 static inline {t} sal_div_{s}({t} a, {t} b) {{ if (b == 0) {dz} if (a == {lo} && b == -1) {ov} return ({t})((int64_t)a / (int64_t)b); }}\n\
+                 static inline {t} sal_rem_{s}({t} a, {t} b) {{ if (b == 0) {dz} if (a == {lo} && b == -1) {ov} return ({t})((int64_t)a % (int64_t)b); }}\n\
+                 static inline {t} sal_neg_{s}({t} a) {{ if (a == {lo}) {ov} return ({t})(-(int64_t)a); }}"
             );
         }
         IntWidth::Int64 => {
-            out.push_str(
-                "static inline int64_t sal_add_i64(int64_t a, int64_t b) { if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) abort(); return a + b; }\n\
-                 static inline int64_t sal_sub_i64(int64_t a, int64_t b) { if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) abort(); return a - b; }\n\
-                 static inline int64_t sal_mul_i64(int64_t a, int64_t b) { if (a > 0) { if (b > 0) { if (a > INT64_MAX / b) abort(); } else if (b < 0) { if (b < INT64_MIN / a) abort(); } } else if (a < 0) { if (b > 0) { if (a < INT64_MIN / b) abort(); } else if (b < 0) { if (a < INT64_MAX / b) abort(); } } return a * b; }\n\
-                 static inline int64_t sal_div_i64(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) abort(); return a / b; }\n\
-                 static inline int64_t sal_rem_i64(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) abort(); return a % b; }\n\
-                 static inline int64_t sal_neg_i64(int64_t a) { if (a == INT64_MIN) abort(); return -a; }\n",
+            let _ = writeln!(
+                out,
+                "static inline int64_t sal_add_i64(int64_t a, int64_t b) {{ if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {ov} return a + b; }}\n\
+                 static inline int64_t sal_sub_i64(int64_t a, int64_t b) {{ if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) {ov} return a - b; }}\n\
+                 static inline int64_t sal_mul_i64(int64_t a, int64_t b) {{ if (a > 0) {{ if (b > 0) {{ if (a > INT64_MAX / b) {ov} }} else if (b < 0) {{ if (b < INT64_MIN / a) {ov} }} }} else if (a < 0) {{ if (b > 0) {{ if (a < INT64_MIN / b) {ov} }} else if (b < 0) {{ if (a < INT64_MAX / b) {ov} }} }} return a * b; }}\n\
+                 #endif\n\
+                 static inline int64_t sal_div_i64(int64_t a, int64_t b) {{ if (b == 0) {dz} if (a == INT64_MIN && b == -1) {ov} return a / b; }}\n\
+                 static inline int64_t sal_rem_i64(int64_t a, int64_t b) {{ if (b == 0) {dz} if (a == INT64_MIN && b == -1) {ov} return a % b; }}\n\
+                 static inline int64_t sal_neg_i64(int64_t a) {{ if (a == INT64_MIN) {ov} return -a; }}"
             );
         }
         IntWidth::UInt8 | IntWidth::UInt16 | IntWidth::UInt32 => {
             let _ = writeln!(
                 out,
-                "static inline {t} sal_add_{s}({t} a, {t} b) {{ uint64_t r = (uint64_t)a + (uint64_t)b; if (r > {hi}) abort(); return ({t})r; }}\n\
-                 static inline {t} sal_sub_{s}({t} a, {t} b) {{ if (a < b) abort(); return ({t})(a - b); }}\n\
-                 static inline {t} sal_mul_{s}({t} a, {t} b) {{ uint64_t r = (uint64_t)a * (uint64_t)b; if (r > {hi}) abort(); return ({t})r; }}\n\
-                 static inline {t} sal_div_{s}({t} a, {t} b) {{ if (b == 0) abort(); return ({t})(a / b); }}\n\
-                 static inline {t} sal_rem_{s}({t} a, {t} b) {{ if (b == 0) abort(); return ({t})(a % b); }}"
+                "static inline {t} sal_add_{s}({t} a, {t} b) {{ uint64_t r = (uint64_t)a + (uint64_t)b; if (r > {hi}) {ov} return ({t})r; }}\n\
+                 static inline {t} sal_sub_{s}({t} a, {t} b) {{ if (a < b) {ov} return ({t})(a - b); }}\n\
+                 static inline {t} sal_mul_{s}({t} a, {t} b) {{ uint64_t r = (uint64_t)a * (uint64_t)b; if (r > {hi}) {ov} return ({t})r; }}\n\
+                 #endif\n\
+                 static inline {t} sal_div_{s}({t} a, {t} b) {{ if (b == 0) {dz} return ({t})(a / b); }}\n\
+                 static inline {t} sal_rem_{s}({t} a, {t} b) {{ if (b == 0) {dz} return ({t})(a % b); }}"
             );
         }
         IntWidth::UInt64 => {
-            out.push_str(
-                "static inline uint64_t sal_add_u64(uint64_t a, uint64_t b) { if (a > UINT64_MAX - b) abort(); return a + b; }\n\
-                 static inline uint64_t sal_sub_u64(uint64_t a, uint64_t b) { if (a < b) abort(); return a - b; }\n\
-                 static inline uint64_t sal_mul_u64(uint64_t a, uint64_t b) { if (b != 0 && a > UINT64_MAX / b) abort(); return a * b; }\n\
-                 static inline uint64_t sal_div_u64(uint64_t a, uint64_t b) { if (b == 0) abort(); return a / b; }\n\
-                 static inline uint64_t sal_rem_u64(uint64_t a, uint64_t b) { if (b == 0) abort(); return a % b; }\n",
+            let _ = writeln!(
+                out,
+                "static inline uint64_t sal_add_u64(uint64_t a, uint64_t b) {{ if (a > UINT64_MAX - b) {ov} return a + b; }}\n\
+                 static inline uint64_t sal_sub_u64(uint64_t a, uint64_t b) {{ if (a < b) {ov} return a - b; }}\n\
+                 static inline uint64_t sal_mul_u64(uint64_t a, uint64_t b) {{ if (b != 0 && a > UINT64_MAX / b) {ov} return a * b; }}\n\
+                 #endif\n\
+                 static inline uint64_t sal_div_u64(uint64_t a, uint64_t b) {{ if (b == 0) {dz} return a / b; }}\n\
+                 static inline uint64_t sal_rem_u64(uint64_t a, uint64_t b) {{ if (b == 0) {dz} return a % b; }}"
             );
         }
     }
 }
 
-fn emit_c_int_cast_helper(out: &mut String, src: IntWidth, dst: IntWidth) {
+fn emit_c_int_cast_helper(out: &mut String, src: IntWidth, dst: IntWidth, fault_flag: bool) {
     let ss = c_width_suffix(src);
     let ds = c_width_suffix(dst);
     let st = c_width_type(src);
     let dt = c_width_type(dst);
     let (dlo, dhi) = c_width_bounds(dst);
+    let trap = if fault_flag {
+        "{ sal_fault = 1; sal_fault_code = 3; return 0; }"
+    } else {
+        "abort();"
+    };
     let check = match (src.is_signed(), dst.is_signed()) {
-        (true, true) => format!("if (x < ({st}){dlo} || x > ({st}){dhi}) abort();"),
-        (false, _) => format!("if (x > ({st}){dhi}) abort();"),
+        (true, true) => format!("if (x < ({st}){dlo} || x > ({st}){dhi}) {trap}"),
+        (false, _) => format!("if (x > ({st}){dhi}) {trap}"),
         (true, false) if dst.max_val() < src.max_val() => {
-            format!("if (x < 0 || x > ({st}){dhi}) abort();")
+            format!("if (x < 0 || x > ({st}){dhi}) {trap}")
         }
-        (true, false) => "if (x < 0) abort();".to_string(),
+        (true, false) => format!("if (x < 0) {trap}"),
     };
     let _ = writeln!(
         out,
@@ -128,11 +157,16 @@ fn emit_c_int_cast_helper(out: &mut String, src: IntWidth, dst: IntWidth) {
     );
 }
 
-fn emit_c_float_to_int_helper(out: &mut String, is_f32: bool, dst: IntWidth) {
+fn emit_c_float_to_int_helper(out: &mut String, is_f32: bool, dst: IntWidth, fault_flag: bool) {
     let ftag = if is_f32 { "f32" } else { "f64" };
     let ft = if is_f32 { "float" } else { "double" };
     let ds = c_width_suffix(dst);
     let dt = c_width_type(dst);
+    let trap = if fault_flag {
+        "{ sal_fault = 1; sal_fault_code = 3; return 0; }"
+    } else {
+        "abort();"
+    };
     let cond = match (is_f32, dst) {
         (false, IntWidth::Int8) => "x > -129.0 && x < 128.0",
         (false, IntWidth::Int16) => "x > -32769.0 && x < 32768.0",
@@ -153,7 +187,7 @@ fn emit_c_float_to_int_helper(out: &mut String, is_f32: bool, dst: IntWidth) {
     };
     let _ = writeln!(
         out,
-        "static inline {dt} sal_{ftag}_to_{ds}({ft} x) {{ if (!({cond})) abort(); return ({dt})x; }}"
+        "static inline {dt} sal_{ftag}_to_{ds}({ft} x) {{ if (!({cond})) {trap} return ({dt})x; }}"
     );
 }
 
@@ -222,10 +256,10 @@ const C_DEC_OPS: &str = r#"static inline SalDecimal sal_dec_mk_wide(bool neg, Sa
         if (rem != 0ULL) break;
         mag = q; scale--;
     }
-    if (scale > 28U || mag.w[2] != 0ULL || mag.w[3] != 0ULL) abort();
+    if (scale > 28U || mag.w[2] != 0ULL || mag.w[3] != 0ULL) SAL_DEC_TRAP(1);
     sal_u128 m = ((sal_u128)mag.w[1] << 64) | (sal_u128)mag.w[0];
     sal_u128 max_c = ((sal_u128)542101086242752ULL << 64) | 4003012203950112767ULL;
-    if (m > max_c) abort();
+    if (m > max_c) SAL_DEC_TRAP(1);
     return (SalDecimal){ neg ? -(sal_i128)m : (sal_i128)m, (uint8_t)scale };
 }
 static inline SalDecimal sal_dec_lit(bool neg, uint64_t hi, uint64_t lo, uint8_t scale) {
@@ -235,7 +269,7 @@ static inline SalDecimal sal_dec_lit(bool neg, uint64_t hi, uint64_t lo, uint8_t
 static inline SalDecimal sal_dec_from_i64(int64_t v) { return (SalDecimal){ (sal_i128)v, 0 }; }
 static inline SalDecimal sal_dec_from_u64(uint64_t v) { return (SalDecimal){ (sal_i128)v, 0 }; }
 static inline SalDecimal sal_dec_from_scaled(int64_t m, int64_t s) {
-    if (s < 0 || s > 28) abort();
+    if (s < 0 || s > 28) SAL_DEC_TRAP(3);
     return (SalDecimal){ (sal_i128)m, (uint8_t)s };
 }
 static inline SalDecimal sal_dec_neg(SalDecimal a) { return (SalDecimal){ -a.mantissa, a.scale }; }
@@ -267,7 +301,7 @@ static inline int sal_dec_cmp(SalDecimal a, SalDecimal b) {
 }
 static inline bool sal_dec_eq(SalDecimal a, SalDecimal b) { return sal_dec_cmp(a, b) == 0; }
 static inline int64_t sal_dec_mantissa(SalDecimal d) {
-    if (d.mantissa < (sal_i128)INT64_MIN || d.mantissa > (sal_i128)INT64_MAX) abort();
+    if (d.mantissa < (sal_i128)INT64_MIN || d.mantissa > (sal_i128)INT64_MAX) SAL_INT_TRAP(3);
     return (int64_t)d.mantissa;
 }
 static inline int64_t sal_dec_scale(SalDecimal d) { return (int64_t)d.scale; }
@@ -278,12 +312,12 @@ static inline sal_i128 sal_dec_trunc(SalDecimal d) {
 }
 static inline int64_t sal_dec_to_i64(SalDecimal d) {
     sal_i128 v = sal_dec_trunc(d);
-    if (v < (sal_i128)INT64_MIN || v > (sal_i128)INT64_MAX) abort();
+    if (v < (sal_i128)INT64_MIN || v > (sal_i128)INT64_MAX) SAL_INT_TRAP(3);
     return (int64_t)v;
 }
 static inline uint64_t sal_dec_to_u64(SalDecimal d) {
     sal_i128 v = sal_dec_trunc(d);
-    if (v < 0 || v > (sal_i128)UINT64_MAX) abort();
+    if (v < 0 || v > (sal_i128)UINT64_MAX) SAL_INT_TRAP(3);
     return (uint64_t)v;
 }
 static inline double sal_dec_to_f64(SalDecimal d) {
@@ -294,10 +328,10 @@ static inline double sal_dec_to_f64(SalDecimal d) {
 "#;
 
 const C_DEC_FROM_F64: &str = r#"static inline SalDecimal sal_dec_from_f64(double v) {
-    if (!(v == v) || !((v - v) == 0.0)) abort();
+    if (!(v == v) || !((v - v) == 0.0)) SAL_DEC_TRAP(3);
     char buf[64];
     int n = snprintf(buf, sizeof(buf), "%.17g", v);
-    if (n <= 0 || n >= (int)sizeof(buf)) abort();
+    if (n <= 0 || n >= (int)sizeof(buf)) SAL_DEC_TRAP(3);
     const char *p = buf;
     bool neg = false;
     if (*p == '-') { neg = true; p++; } else if (*p == '+') { p++; }
@@ -306,7 +340,7 @@ const C_DEC_FROM_F64: &str = r#"static inline SalDecimal sal_dec_from_f64(double
     bool dot = false;
     while (*p && *p != 'e' && *p != 'E') {
         if (*p == '.') { dot = true; p++; continue; }
-        if (*p < '0' || *p > '9') abort();
+        if (*p < '0' || *p > '9') SAL_DEC_TRAP(3);
         mag = sal_u256_add(sal_u256_mul_u64(mag, 10ULL), sal_u256_from_u128((sal_u128)(*p - '0')));
         if (dot) scale++;
         p++;
@@ -320,7 +354,7 @@ const C_DEC_FROM_F64: &str = r#"static inline SalDecimal sal_dec_from_f64(double
         scale += eneg ? ev : -ev;
     }
     if (scale < 0) {
-        if (-scale > 38) abort();
+        if (-scale > 38) SAL_DEC_TRAP(1);
         mag = sal_u256_mul_pow10(mag, (uint32_t)(-scale));
         scale = 0;
     }
@@ -334,6 +368,7 @@ pub fn emit_c_preamble(out: &mut String, uses: &CUses) {
          #include <stdint.h>\n#include <stdbool.h>\n\
          #if defined(__clang__) || defined(__GNUC__)\n\
          #pragma GCC diagnostic ignored \"-Wtautological-compare\"\n\
+#pragma GCC diagnostic ignored \"-Wunused-function\"\n\
          #endif\n\
          #if defined(__clang__)\n\
          #pragma clang diagnostic ignored \"-Wself-assign\"\n\
@@ -352,23 +387,34 @@ pub fn emit_c_preamble(out: &mut String, uses: &CUses) {
         out.push_str("#include <stdio.h>\n");
     }
     out.push('\n');
+    if uses.fault_flag {
+        out.push_str("int sal_fault = 0;\nint sal_fault_code = 0;\n\n");
+    }
     for &w in &uses.arith_widths {
-        emit_c_arith_width(out, w);
+        emit_c_arith_width(out, w, uses.fault_flag);
     }
     for &(src, dst) in &uses.int_casts {
-        emit_c_int_cast_helper(out, src, dst);
+        emit_c_int_cast_helper(out, src, dst, uses.fault_flag);
     }
     for &(is_f32, dst) in &uses.float_to_int {
-        emit_c_float_to_int_helper(out, is_f32, dst);
+        emit_c_float_to_int_helper(out, is_f32, dst, uses.fault_flag);
     }
     if uses.uses_decimal {
+        if uses.fault_flag {
+            out.push_str(
+                "#define SAL_DEC_TRAP(code) do { sal_fault = 1; sal_fault_code = (code); return (SalDecimal){ 0, 0 }; } while (0)\n\
+                 #define SAL_INT_TRAP(code) do { sal_fault = 1; sal_fault_code = (code); return 0; } while (0)\n",
+            );
+        } else {
+            out.push_str("#define SAL_DEC_TRAP(code) abort()\n#define SAL_INT_TRAP(code) abort()\n");
+        }
         out.push_str(C_DEC_U256);
         out.push_str(C_DEC_OPS);
         if uses.uses_dec_from_f64 {
             out.push_str(C_DEC_FROM_F64);
         }
     }
-    if c_needs_stdlib(uses) {
+    if c_needs_stdlib(uses) || uses.fault_flag {
         out.push('\n');
     }
 }

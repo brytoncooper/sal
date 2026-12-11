@@ -1,5 +1,5 @@
-use super::TARGET;
 use super::swift_expr::emit_swift_expr;
+use super::{TARGET, swift_ident};
 use crate::emit::{EmitContext, EmitError, check_call_aliasing, unsupported};
 use sal_core::ast::{CallArg, Field, ParamMode, TypeExpr};
 use std::collections::BTreeMap;
@@ -30,7 +30,7 @@ pub fn emit_swift_named_ctor(
             &args[idx]
         };
         let val = emit_swift_expr(&arg.expr, Some(&f.ty), ctx, locals)?;
-        rendered.push(format!("{}: {val}", f.name));
+        rendered.push(format!("{}: {val}", swift_ident(&f.name)));
     }
     Ok(format!("{prefix}({})", rendered.join(", ")))
 }
@@ -126,13 +126,13 @@ pub fn emit_swift_call(
 ) -> Result<String, EmitError> {
     check_call_aliasing(args, TARGET)?;
     if let Some(rec) = ctx.records.get(callee) {
-        return emit_swift_named_ctor(callee, &rec.fields, args, ctx, locals);
+        return emit_swift_named_ctor(&swift_ident(callee), &rec.fields, args, ctx, locals);
     }
     if let Some(choice_name) = ctx.variants.get(callee)
         && let Some(choice) = ctx.choices.get(choice_name)
         && let Some(variant) = choice.variants.iter().find(|v| v.name == callee)
     {
-        let prefix = format!("{choice_name}.{callee}");
+        let prefix = format!("{}.{}", swift_ident(choice_name), swift_ident(callee));
         return emit_swift_named_ctor(&prefix, &variant.fields, args, ctx, locals);
     }
     if let Some(sig) = ctx.functions.get(callee) {
@@ -144,7 +144,7 @@ pub fn emit_swift_call(
             let val = emit_swift_expr(&a.expr, p_ty, ctx, locals)?;
             rendered.push(if is_edit { format!("&{val}") } else { val });
         }
-        return Ok(format!("{callee}({})", rendered.join(", ")));
+        return Ok(format!("{}({})", swift_ident(callee), rendered.join(", ")));
     }
     if let Some(b) = emit_swift_builtin_call(callee, args, ctx, locals)? {
         return Ok(b);

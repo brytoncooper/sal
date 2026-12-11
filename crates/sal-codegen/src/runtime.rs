@@ -123,34 +123,52 @@ pub extern "C" fn sal_rt_str_len(handle: i64) -> i64 {
     })
 }
 
-/// Return byte `0..=255` at `idx` in a string handle, or `-1` if `handle` or `idx` is invalid.
+/// Return byte `0..=255` at `idx` in a string handle, trapping (sticky error + `-1`) if `handle` or `idx` is invalid.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_str_byte_at(handle: i64, idx: i64) -> i64 {
     let Ok(i) = usize::try_from(idx) else {
+        decimal::set_arith_error_flag();
         return -1;
     };
     with_state(|st| {
-        st.strings
-            .get(&handle)
-            .and_then(|bytes| bytes.get(i))
-            .map_or(-1, |&byte| i64::from(byte))
+        let Some(&byte) = st.strings.get(&handle).and_then(|bytes| bytes.get(i)) else {
+            decimal::set_arith_error_flag();
+            return -1;
+        };
+        i64::from(byte)
     })
 }
 
-/// Slice UTF-8 bytes `[start, end)` from a string handle (clamped to `[0, len]`), returning a new handle.
+/// Slice UTF-8 bytes `[start, end)` from a string handle, returning a new handle.
 ///
-/// Returns an empty string handle when `start >= end`, when either endpoint falls inside a multi-byte
-/// UTF-8 codepoint, or when the source handle is not valid UTF-8. Returns `0` if `handle` is invalid.
+/// Traps (sets sticky runtime error) when `handle` is invalid, `start < 0`, `end < 0`,
+/// `start > end`, `end > len`, either endpoint falls inside a multi-byte UTF-8 codepoint,
+/// or the source handle is not valid UTF-8.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_str_slice(handle: i64, start: i64, end: i64) -> i64 {
     with_state(|st| {
         let Some(bytes) = st.strings.get(&handle) else {
+            decimal::set_arith_error_flag();
             return 0;
         };
         let len = bytes.len();
+        let valid = usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(end).ok())
+            .filter(|&(s, e)| s <= e && e <= len)
+            .and_then(|(s, e)| {
+                std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|text| text.get(s..e))
+                    .map(|sub| sub.as_bytes().to_vec())
+            });
+        if let Some(sliced) = valid {
+            return insert_string(st, sliced);
+        }
+        decimal::set_arith_error_flag();
         let lo = usize::try_from(start).map_or(0, |s| s.min(len));
         let hi = usize::try_from(end).map_or(0, |e| e.min(len));
-        let sliced = if lo < hi {
+        let fallback = if lo < hi {
             std::str::from_utf8(bytes)
                 .ok()
                 .and_then(|text| text.get(lo..hi))
@@ -158,7 +176,7 @@ pub extern "C" fn sal_rt_str_slice(handle: i64, start: i64, end: i64) -> i64 {
         } else {
             Vec::new()
         };
-        insert_string(st, sliced)
+        insert_string(st, fallback)
     })
 }
 

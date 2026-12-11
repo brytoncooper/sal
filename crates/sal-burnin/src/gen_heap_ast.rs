@@ -81,8 +81,9 @@ fn gen_string_bytes_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
             }
             1 => {
                 let a = rng.range(strs.len());
-                let len = i64::try_from(strs[a].len()).unwrap_or(0);
-                let (lo, hi) = (rng.range_i64(-2, len + 2), rng.range_i64(-1, len + 3));
+                let bounds: Vec<usize> = strs[a].char_indices().map(|(i, _)| i).chain(std::iter::once(strs[a].len())).collect();
+                let (p0, p1) = (bounds[rng.range(bounds.len())], bounds[rng.range(bounds.len())]);
+                let (lo, hi) = (i64::try_from(p0.min(p1)).unwrap_or(0), i64::try_from(p0.max(p1)).unwrap_or(0));
                 let sub = oracle_str_slice(&strs[a], lo, hi);
                 let id = strs.len();
                 acc += i64::try_from(sub.len()).unwrap_or(0) + if sub == strs[a] { 7 } else { 1 };
@@ -91,10 +92,11 @@ fn gen_string_bytes_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
             }
             2 => {
                 let a = rng.range(strs.len());
-                let len = i64::try_from(strs[a].len()).unwrap_or(0);
-                let idx = rng.range_i64(-1, len + 1);
-                acc += oracle_str_byte(&strs[a], idx);
-                let _ = writeln!(s, "  acc = acc + stringByteAt(s{a}, {idx})");
+                if !strs[a].is_empty() {
+                    let idx = i64::try_from(rng.range(strs[a].len())).unwrap_or(0);
+                    acc += oracle_str_byte(&strs[a], idx);
+                    let _ = writeln!(s, "  acc = acc + stringByteAt(s{a}, {idx})");
+                }
             }
             3 => {
                 let bv = u8::try_from(rng.range(256)).unwrap_or(0);
@@ -131,11 +133,12 @@ fn gen_string_bytes_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
     }
 
     let (loop_n, base, mul) = (rng.range_i64(2, 5), rng.range_i64(0, 80), rng.range_i64(1, 19));
-    let _ = writeln!(s, "  let mut i = 0\n  while i < {loop_n}\n    let bv: UInt8 = ({base} + i * {mul}) as UInt8\n    let _lp = bytesPush(b0, bv)\n    acc = acc + stringByteAt(s{last}, i) + (bytesGet(b0, bytesLength(b0) - 1) as Int)\n    i = i + 1\n  end");
+    let _ = writeln!(s, "  let mut i = 0\n  while i < {loop_n}\n    let bv: UInt8 = ({base} + i * {mul}) as UInt8\n    let _lp = bytesPush(b0, bv)\n    if i < stringLength(s{last})\n      acc = acc + stringByteAt(s{last}, i)\n    end\n    acc = acc + (bytesGet(b0, bytesLength(b0) - 1) as Int)\n    i = i + 1\n  end");
     for i in 0..loop_n {
         let bv = u8::try_from(base + i * mul).unwrap_or(0);
         buf.push(bv);
-        acc += oracle_str_byte(&strs[last], i) + i64::from(bv);
+        if usize::try_from(i).is_ok_and(|k| k < strs[last].len()) { acc += oracle_str_byte(&strs[last], i); }
+        acc += i64::from(bv);
     }
     s.push_str("  let bd0 = sal_rt_bytes_drop(b0)\n  if bd0 == 1\n    return acc\n  end\n  return -999999\nend\n");
     HeapAstCase { seed, family: HeapAstFamily::StringBytes, source: s, entry_args: Vec::new(), expected: acc, expected_stale: false, wasm_supported: false }
@@ -187,9 +190,11 @@ fn gen_cow_list_map_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
             }
             3 => {
                 let idx = rng.range(lists.len());
-                let pos = rng.range_i64(-1, i64::try_from(lists[idx].len()).unwrap_or(0) + 1);
-                acc += usize::try_from(pos).ok().and_then(|p| lists[idx].get(p)).copied().unwrap_or(0);
-                let _ = writeln!(s, "  acc = acc + listGet(l{idx}, {pos})");
+                if !lists[idx].is_empty() {
+                    let pos = rng.range(lists[idx].len());
+                    acc += lists[idx][pos];
+                    let _ = writeln!(s, "  acc = acc + listGet(l{idx}, {pos})");
+                }
             }
             4 if maps.len() < 5 => {
                 let (src, id) = (rng.range(maps.len()), maps.len());
@@ -207,7 +212,7 @@ fn gen_cow_list_map_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
             _ => {
                 let (idx, mk) = (rng.range(maps.len()), rng.range_i64(0, 6));
                 acc += maps[idx].get(&mk).copied().unwrap_or(0) + if maps[idx].contains_key(&mk) { 11 } else { 2 };
-                let _ = writeln!(s, "  acc = acc + mapGet(m{idx}, {mk})\n  if mapHas(m{idx}, {mk})\n    acc = acc + 11\n  else\n    acc = acc + 2\n  end");
+                let _ = writeln!(s, "  if mapHas(m{idx}, {mk})\n    acc = acc + mapGet(m{idx}, {mk}) + 11\n  else\n    acc = acc + 2\n  end");
             }
         }
     }
@@ -230,7 +235,7 @@ fn gen_cow_list_map_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
         let _ = writeln!(s, "  acc = acc + mapLength(m{idx}) * {w}");
         for k in 0..=5_i64 {
             acc += map.get(&k).copied().unwrap_or(0) * w;
-            let _ = writeln!(s, "  acc = acc + mapGet(m{idx}, {k}) * {w}");
+            let _ = writeln!(s, "  if mapHas(m{idx}, {k})\n    acc = acc + mapGet(m{idx}, {k}) * {w}\n  end");
         }
         let _ = writeln!(s, "  let dm{idx} = mapDrop(m{idx})");
         drops.push(format!("dm{idx}"));
@@ -338,18 +343,16 @@ fn gen_pool_case(rng: &mut Rng, seed: u64) -> HeapAstCase {
             _ => {
                 let h = rng.range(handles.len());
                 let val = pool_oracle_get(&pool, handles[h]);
-                expected_stale |= handles[h] >= 0 && val.is_none();
-                acc += if val.is_some() { 29 } else { 1 } + val.unwrap_or(0);
-                let _ = writeln!(s, "  if poolIsLive(p, h{h})\n    acc = acc + 29\n  else\n    acc = acc + 1\n  end\n  acc = acc + poolGet(p, h{h})");
+                acc += if let Some(v) = val { 29 + v } else { 1 };
+                let _ = writeln!(s, "  if poolIsLive(p, h{h})\n    acc = acc + 29 + poolGet(p, h{h})\n  else\n    acc = acc + 1\n  end");
             }
         }
     }
 
     for (h, &id) in handles.iter().enumerate() {
         let val = pool_oracle_get(&pool, id);
-        expected_stale |= id >= 0 && val.is_none();
-        acc += if val.is_some() { 11 } else { 2 } + val.unwrap_or(0);
-        let _ = writeln!(s, "  if poolIsLive(p, h{h})\n    acc = acc + 11\n  else\n    acc = acc + 2\n  end\n  acc = acc + poolGet(p, h{h})");
+        acc += if let Some(v) = val { 11 + v } else { 2 };
+        let _ = writeln!(s, "  if poolIsLive(p, h{h})\n    acc = acc + 11 + poolGet(p, h{h})\n  else\n    acc = acc + 2\n  end");
     }
     acc += i64::try_from(pool.live).unwrap_or(0) + i64::try_from(pool.cap).unwrap_or(0);
     s.push_str("  acc = acc + poolLength(p) + poolCapacity(p)\n  let pd = sal_rt_pool_drop(p)\n  if pd == 1\n    return acc\n  end\n  return -999999\nend\n");

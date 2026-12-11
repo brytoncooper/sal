@@ -1,8 +1,10 @@
-use super::rust_ops::{emit_rs_call, emit_rs_cast, rs_decimal_lit, rs_int_lit_typed};
+use super::rust_ops::{emit_rs_call, emit_rs_cast, rs_decimal_lit, rs_ident, rs_int_lit_typed};
 use super::rust_runtime::{RsUses, rs_int_info};
+use super::super::contracts::LoweredContracts;
 use super::super::{EmitContext, EmitError, format_f32_lit, unsupported};
 use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 pub const TARGET: &str = "rust";
 
@@ -11,6 +13,7 @@ pub struct RsFnState<'a> {
     pub ref_records: BTreeSet<&'a str>,
     pub locals: BTreeMap<String, TypeExpr>,
     pub ret_ty: &'a TypeExpr,
+    pub ensures: &'a [Expr],
 }
 
 pub fn rs_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut RsUses) -> Result<String, EmitError> {
@@ -35,7 +38,7 @@ pub fn rs_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut RsUses) -> Result<St
                 Ok("SalDecimal".to_string())
             }
             other if ctx.records.contains_key(other) || ctx.choices.contains_key(other) => {
-                Ok(other.to_string())
+                Ok(rs_ident(other))
             }
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
@@ -50,14 +53,110 @@ pub fn rs_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut RsUses) -> Result<St
 }
 
 fn rs_needs_clone(ty: &TypeExpr, ctx: &EmitContext) -> bool {
-    matches!(
-        ctx.resolve_base(ty),
-        TypeExpr::Named(n)
-            if n == "String"
+    match ctx.resolve_base(ty) {
+        TypeExpr::Named(n) => {
+            n == "String"
                 || n == "Bytes"
                 || ctx.records.contains_key(n)
                 || ctx.choices.contains_key(n)
-    )
+        }
+        TypeExpr::Array { elem, .. } => rs_needs_clone(elem, ctx),
+        TypeExpr::Generic { .. } => false,
+    }
+}
+
+pub fn emit_rs_contract_checks(
+    out: &mut String,
+    exprs: &[Expr],
+    indent: usize,
+    ctx: &EmitContext,
+    st: &RsFnState<'_>,
+    uses: &mut RsUses,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    let bt = TypeExpr::named("Bool");
+    for expr in exprs {
+        uses.uses_trap = true;
+        let cond = emit_rs_expr(expr, Some(&bt), ctx, st, uses)?;
+        let _ = writeln!(out, "{pad}if !({cond}) {{ sal_trap(\"SAL contract violation\"); }}");
+    }
+    Ok(())
+}
+
+pub fn emit_rs_entry_contracts(
+    out: &mut String,
+    lc: &LoweredContracts,
+    ctx: &EmitContext,
+    st: &mut RsFnState<'_>,
+    uses: &mut RsUses,
+) -> Result<(), EmitError> {
+    if !lc.requires.is_empty() {
+        emit_rs_contract_checks(out, &lc.requires, 4, ctx, st, uses)?;
+    }
+    for (name, expr) in &lc.old_bindings {
+        let ty = ctx
+            .infer_expr_type(expr, &st.locals)
+            .ok_or_else(|| unsupported(TARGET, format!("untyped old(...) snapshot `{name}`")))?;
+        let _ = rs_type(&ty, ctx, uses)?;
+        let rhs = emit_rs_expr(expr, Some(&ty), ctx, st, uses)?;
+        let _ = writeln!(out, "    let {name} = {rhs};");
+        st.scalar_muts.remove(name.as_str());
+        st.ref_records.remove(name.as_str());
+        st.locals.insert(name.clone(), ty);
+    }
+    Ok(())
+}
+
+pub fn emit_rs_return(
+    out: &mut String,
+    value: Option<&Expr>,
+    indent: usize,
+    ctx: &EmitContext,
+    st: &mut RsFnState<'_>,
+    uses: &mut RsUses,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    if st.ensures.is_empty() {
+        match value {
+            Some(e) => {
+                let _ = writeln!(out, "{pad}return {};", emit_rs_expr(e, Some(st.ret_ty), ctx, st, uses)?);
+            }
+            None => {
+                let _ = writeln!(out, "{pad}return;");
+            }
+        }
+        return Ok(());
+    }
+    match value {
+        Some(e) => {
+            let val = emit_rs_expr(e, Some(st.ret_ty), ctx, st, uses)?;
+            let _ = writeln!(out, "{pad}{{");
+            let _ = writeln!(out, "{pad}    let sal_res = {val};");
+            let prev_local = st.locals.insert("sal_res".to_string(), st.ret_ty.clone());
+            let prev_mut = st.scalar_muts.remove("sal_res");
+            let prev_rec = st.ref_records.remove("sal_res");
+            let check_res = emit_rs_contract_checks(out, st.ensures, indent + 4, ctx, st, uses);
+            if let Some(prev) = prev_local {
+                st.locals.insert("sal_res".to_string(), prev);
+            } else {
+                st.locals.remove("sal_res");
+            }
+            if prev_mut {
+                st.scalar_muts.insert("sal_res");
+            }
+            if prev_rec {
+                st.ref_records.insert("sal_res");
+            }
+            check_res?;
+            let _ = writeln!(out, "{pad}    return sal_res;");
+            let _ = writeln!(out, "{pad}}}");
+        }
+        None => {
+            emit_rs_contract_checks(out, st.ensures, indent, ctx, st, uses)?;
+            let _ = writeln!(out, "{pad}return;");
+        }
+    }
+    Ok(())
 }
 
 pub fn emit_rs_place(
@@ -68,14 +167,15 @@ pub fn emit_rs_place(
 ) -> Result<String, EmitError> {
     match expr {
         Expr::Var(v, _) => {
+            let rv = rs_ident(v);
             if st.scalar_muts.contains(v.as_str()) {
-                Ok(format!("(*{v})"))
+                Ok(format!("(*{rv})"))
             } else {
-                Ok(v.clone())
+                Ok(rv)
             }
         }
         Expr::FieldAccess { base, field, .. } => {
-            Ok(format!("{}.{field}", emit_rs_place(base, ctx, st, uses)?))
+            Ok(format!("{}.{}", emit_rs_place(base, ctx, st, uses)?, rs_ident(field)))
         }
         _ => emit_rs_expr(expr, None, ctx, st, uses),
     }
@@ -161,14 +261,15 @@ pub fn emit_rs_expr(
         Expr::StrLit(s, _) => Ok(format!("{s:?}.to_string()")),
         Expr::Var(v, _) => {
             if !st.locals.contains_key(v) && let Some(choice) = ctx.variants.get(v) {
-                return Ok(format!("{choice}::{v}"));
+                return Ok(format!("{}::{}", rs_ident(choice), rs_ident(v)));
             }
+            let rv = rs_ident(v);
             let clone_it = st.ref_records.contains(v.as_str())
                 || st.locals.get(v).is_some_and(|t| rs_needs_clone(t, ctx));
             if st.scalar_muts.contains(v.as_str()) {
-                return Ok(if clone_it { format!("(*{v}).clone()") } else { format!("(*{v})") });
+                return Ok(if clone_it { format!("(*{rv}).clone()") } else { format!("(*{rv})") });
             }
-            Ok(if clone_it { format!("({v}).clone()") } else { v.clone() })
+            Ok(if clone_it { format!("({rv}).clone()") } else { rv })
         }
         Expr::UnitWrap { expr, unit, .. } => {
             let base = ctx
@@ -224,7 +325,7 @@ pub fn emit_rs_expr(
         }
         Expr::Binary { op, lhs, rhs, .. } => emit_rs_binary(*op, lhs, rhs, expected, ctx, st, uses),
         Expr::FieldAccess { base, field, .. } => {
-            let place = format!("{}.{field}", emit_rs_place(base, ctx, st, uses)?);
+            let place = format!("{}.{}", emit_rs_place(base, ctx, st, uses)?, rs_ident(field));
             let clone_it = ctx
                 .infer_expr_type(expr, &st.locals)
                 .is_some_and(|t| rs_needs_clone(&t, ctx));

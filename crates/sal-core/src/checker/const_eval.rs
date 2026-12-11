@@ -176,8 +176,28 @@ pub fn check_float_literal(
     Some(TypeExpr::named("Float"))
 }
 
-pub fn check_try_expr(checker: &mut FnChecker<'_>, expr: &Expr, span: Span) -> Option<TypeExpr> {
-    let inner_ty = checker.check_expr(expr)?;
+pub fn check_try_expr(
+    checker: &mut FnChecker<'_>,
+    expr: &Expr,
+    span: Span,
+    expected: Option<&TypeExpr>,
+) -> Option<TypeExpr> {
+    let try_hint = expected.and_then(|exp_t| match &checker.sig.ret {
+        TypeExpr::Generic { name, args } if name == "Result" && args.len() == 2 => {
+            Some(TypeExpr::Generic {
+                name: "Result".to_string(),
+                args: vec![exp_t.clone(), args[1].clone()],
+            })
+        }
+        TypeExpr::Generic { name, args } if name == "Option" && args.len() == 1 => {
+            Some(TypeExpr::Generic {
+                name: "Option".to_string(),
+                args: vec![exp_t.clone()],
+            })
+        }
+        _ => None,
+    });
+    let inner_ty = checker.check_expr_expected(expr, try_hint.as_ref())?;
     match &inner_ty {
         TypeExpr::Generic { name, args }
             if (name == "Result" && args.len() == 2) || (name == "Option" && args.len() == 1) =>
@@ -207,7 +227,11 @@ pub fn check_try_expr(checker: &mut FnChecker<'_>, expr: &Expr, span: Span) -> O
             args.first().cloned()
         }
         _ => {
-            checker.push(span, format!("`try` requires `Result<T, E>` or `Option<T>`, got `{inner_ty}`"), None);
+            checker.push(
+                span,
+                format!("`try` requires `Result<T, E>` or `Option<T>`, got `{inner_ty}`"),
+                None,
+            );
             None
         }
     }

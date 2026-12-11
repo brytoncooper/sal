@@ -168,14 +168,15 @@ pub extern "C" fn sal_rt_pool_alloc(handle: i64, val: i64) -> i64 {
     })
 }
 
-/// Read the value at generational `id`, returning `0` on stale, out-of-bounds, or invalid handle.
+/// Read the value at generational `id`, trapping (sticky error + `0`) on stale, out-of-bounds, or invalid handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_pool_get(handle: i64, id: i64) -> i64 {
     with_state(|st| {
-        st.pools
-            .get(&handle)
-            .and_then(|pool| pool_get(pool, id))
-            .unwrap_or(0)
+        let Some(val) = st.pools.get(&handle).and_then(|pool| pool_get(pool, id)) else {
+            super::decimal::set_arith_error_flag();
+            return 0;
+        };
+        val
     })
 }
 

@@ -1,5 +1,5 @@
 use super::kotlin_call::{emit_kt_call, emit_kt_cast};
-use super::{TARGET, kt_type};
+use super::{TARGET, kt_ident, kt_type};
 use crate::emit::{EmitContext, EmitError, escape_quoted_str, format_f32_lit, unsupported};
 use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
@@ -198,9 +198,9 @@ pub fn emit_kt_expr(
             if !locals.contains_key(v)
                 && let Some(choice) = ctx.variants.get(v)
             {
-                return Ok(format!("{choice}.{v}"));
+                return Ok(format!("{}.{}", kt_ident(choice), kt_ident(v)));
             }
-            Ok(v.clone())
+            Ok(kt_ident(v))
         }
         Expr::UnitWrap { expr, unit, .. } => {
             let base = ctx
@@ -239,7 +239,7 @@ pub fn emit_kt_expr(
         Expr::Binary { op, lhs, rhs, .. } => emit_kt_binary(*op, lhs, rhs, expected, ctx, locals),
         Expr::FieldAccess { base, field, .. } => {
             let b = emit_kt_expr(base, None, ctx, locals)?;
-            Ok(format!("{b}.{field}"))
+            Ok(format!("{b}.{}", kt_ident(field)))
         }
         Expr::Call { callee, args, .. } => emit_kt_call(callee, args, ctx, locals),
         Expr::MethodCall { method, .. } => {

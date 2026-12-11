@@ -404,13 +404,6 @@ pub fn check_choice_no_payload(ch: &ChoiceDecl, target: &'static str) -> Result<
     Ok(())
 }
 
-pub fn check_not_must(r: &RecordDecl, target: &'static str) -> Result<(), EmitError> {
-    if r.is_must {
-        return Err(unsupported(target, format!("must record `{}`", r.name)));
-    }
-    Ok(())
-}
-
 pub fn ty_uses_decimal(ty: &TypeExpr, ctx: &EmitContext) -> bool {
     match ctx.resolve_base(ty) {
         TypeExpr::Named(n) => n == "Decimal",

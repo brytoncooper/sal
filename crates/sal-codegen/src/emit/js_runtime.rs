@@ -1,7 +1,110 @@
+use super::JsFnState;
+use super::js_expr::emit_js_expr;
+use super::super::contracts::LoweredContracts;
 use super::super::{EmitContext, EmitError, module_uses_decimal, unsupported};
-use sal_core::ast::{BinOp, Expr, Item, Stmt, TypeExpr, UnaryOp};
+use sal_core::ast::{BinOp, ContractClause, Expr, Item, Stmt, TypeExpr, UnaryOp};
 use sal_core::numeric::{Decimal128, IntWidth};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+pub fn js_ident(name: &str) -> String {
+    match name {
+        "arguments" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue"
+        | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "eval" | "export"
+        | "extends" | "false" | "finally" | "for" | "function" | "if" | "implements"
+        | "import" | "in" | "instanceof" | "interface" | "let" | "new" | "null" | "package"
+        | "private" | "protected" | "public" | "return" | "static" | "super" | "switch"
+        | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with"
+        | "yield" => format!("sal_{name}"),
+        _ => name.to_string(),
+    }
+}
+
+pub fn emit_js_ensures_checks(
+    out: &mut String,
+    ensures: &[Expr],
+    indent: usize,
+    ctx: &EmitContext,
+    locals: &BTreeMap<String, TypeExpr>,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    let bool_ty = TypeExpr::named("Bool");
+    for ens in ensures {
+        let cond = emit_js_expr(ens, Some(&bool_ty), ctx, locals)?;
+        let _ = writeln!(out, "{pad}if (!({cond})) throw new Error(\"SAL contract violation\");");
+    }
+    Ok(())
+}
+
+pub fn emit_js_entry_contracts(
+    out: &mut String,
+    lc: &LoweredContracts,
+    st: &mut JsFnState<'_>,
+) -> Result<(), EmitError> {
+    let bool_ty = TypeExpr::named("Bool");
+    for req in &lc.requires {
+        let cond = emit_js_expr(req, Some(&bool_ty), st.ctx, &st.locals)?;
+        let _ = writeln!(out, "  if (!({cond})) throw new Error(\"SAL contract violation\");");
+    }
+    for (old_name, old_expr) in &lc.old_bindings {
+        let old_ty = st.ctx.infer_expr_type(old_expr, &st.locals);
+        let mut val = emit_js_expr(old_expr, old_ty.as_ref(), st.ctx, &st.locals)?;
+        if old_ty.as_ref().is_some_and(|t| is_composite_ty(t, st.ctx))
+            && !is_fresh_ctor(old_expr, st.ctx)
+        {
+            val = format!("salClone({val})");
+        }
+        let _ = writeln!(out, "  const {old_name} = {val};");
+        if let Some(ty) = old_ty {
+            st.locals.insert(old_name.clone(), ty);
+        }
+    }
+    Ok(())
+}
+
+pub fn emit_js_return(
+    out: &mut String,
+    value: Option<&Expr>,
+    indent: usize,
+    st: &JsFnState<'_>,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    let is_unit = matches!(st.ctx.resolve_base(st.ret_ty), TypeExpr::Named(n) if n == "Unit");
+    match value {
+        Some(e) => {
+            let mut v = emit_js_expr(e, Some(st.ret_ty), st.ctx, &st.locals)?;
+            if is_composite_ty(st.ret_ty, st.ctx) && !is_fresh_ctor(e, st.ctx) {
+                v = format!("salClone({v})");
+            }
+            if is_unit {
+                if v != "undefined" {
+                    let _ = writeln!(out, "{pad}{v};");
+                }
+                if !st.ensures.is_empty() {
+                    emit_js_ensures_checks(out, st.ensures, indent, st.ctx, &st.locals)?;
+                }
+                let _ = writeln!(out, "{pad}return;");
+            } else if st.ensures.is_empty() {
+                let _ = writeln!(out, "{pad}return {v};");
+            } else {
+                let mut ens_locals = st.locals.clone();
+                ens_locals.insert("sal_res".to_string(), st.ret_ty.clone());
+                let _ = writeln!(out, "{pad}{{");
+                let _ = writeln!(out, "{pad}  const sal_res = {v};");
+                emit_js_ensures_checks(out, st.ensures, indent + 2, st.ctx, &ens_locals)?;
+                let _ = writeln!(out, "{pad}  return sal_res;");
+                let _ = writeln!(out, "{pad}}}");
+            }
+        }
+        None => {
+            if !st.ensures.is_empty() {
+                emit_js_ensures_checks(out, st.ensures, indent, st.ctx, &st.locals)?;
+            }
+            let _ = writeln!(out, "{pad}return;");
+        }
+    }
+    Ok(())
+}
 
 pub const TARGET: &str = "js";
 
@@ -236,7 +339,9 @@ fn expr_uses_decimal(expr: &Expr, ctx: &EmitContext) -> bool {
         Expr::UnitWrap { expr: inner, unit, .. } => {
             ctx.units.get(unit).is_some_and(|b| ctx.is_decimal(b)) || expr_uses_decimal(inner, ctx)
         }
-        Expr::Unary { expr: inner, .. } | Expr::FieldAccess { base: inner, .. } => expr_uses_decimal(inner, ctx),
+        Expr::Unary { expr: inner, .. }
+        | Expr::FieldAccess { base: inner, .. }
+        | Expr::Old { expr: inner, .. } => expr_uses_decimal(inner, ctx),
         Expr::Binary { lhs, rhs, .. } => expr_uses_decimal(lhs, ctx) || expr_uses_decimal(rhs, ctx),
         Expr::Call { args, .. } => args.iter().any(|a| expr_uses_decimal(&a.expr, ctx)),
         _ => false,
@@ -264,7 +369,14 @@ fn stmts_use_decimal(stmts: &[Stmt], ctx: &EmitContext) -> bool {
 pub fn module_uses_decimal_anywhere(items: &[&Item], ctx: &EmitContext) -> bool {
     module_uses_decimal(items, ctx)
         || items.iter().copied().any(|item| match item {
-            Item::Fn(f) => stmts_use_decimal(&f.body, ctx),
+            Item::Fn(f) => {
+                stmts_use_decimal(&f.body, ctx)
+                    || f.contracts.iter().any(|c| match c {
+                        ContractClause::Requires(e, _) | ContractClause::Ensures(e, _) => {
+                            expr_uses_decimal(e, ctx)
+                        }
+                    })
+            }
             _ => false,
         })
 }

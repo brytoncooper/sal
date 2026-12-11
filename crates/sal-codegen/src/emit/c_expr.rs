@@ -1,10 +1,12 @@
-use super::c_ops::{c_decimal_lit, c_int_lit_typed, emit_c_call, emit_c_cast};
+use super::c_ops::{c_decimal_lit, c_ident, c_int_lit_typed, emit_c_call, emit_c_cast};
 use super::c_runtime::{CUses, c_width_suffix};
+use super::super::contracts::LoweredContracts;
 use super::super::{
     EmitContext, EmitError, choice_has_payload, format_f32_lit, parse_decimal_lit, unsupported,
 };
 use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 pub const TARGET: &str = "c";
 
@@ -14,6 +16,49 @@ pub struct CFnState<'a> {
     pub locals: BTreeMap<String, TypeExpr>,
     pub ret_ty: &'a TypeExpr,
     pub tmp_counter: usize,
+    pub ensures: &'a [Expr],
+}
+
+pub fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let bytes = s.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+            return s;
+        }
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut wraps_all = true;
+        for (i, &b) in bytes.iter().enumerate() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = &s[1..s.len() - 1];
+        } else {
+            return s;
+        }
+    }
 }
 
 pub fn c_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut CUses) -> Result<String, EmitError> {
@@ -38,7 +83,7 @@ pub fn c_type(ty: &TypeExpr, ctx: &EmitContext, uses: &mut CUses) -> Result<Stri
             }
             "Bytes" => Err(unsupported(TARGET, "Bytes")),
             other if ctx.records.contains_key(other) || ctx.choices.contains_key(other) => {
-                Ok(other.to_string())
+                Ok(c_ident(other))
             }
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
@@ -53,15 +98,151 @@ pub fn c_decl(
     ctx: &EmitContext,
     uses: &mut CUses,
 ) -> Result<String, EmitError> {
-    match ctx.resolve_base(ty) {
-        TypeExpr::Array { elem, size } => {
-            if *size == 0 {
-                return Err(unsupported(TARGET, "zero-length Array"));
-            }
-            c_decl(elem, &format!("{name}[{size}]"), ctx, uses)
+    let mut cur = ty;
+    let mut declarator = c_ident(name);
+    while let TypeExpr::Array { elem, size } = ctx.resolve_base(cur) {
+        if *size == 0 {
+            return Err(unsupported(TARGET, "zero-length Array"));
         }
-        _ => Ok(format!("{} {name}", c_type(ty, ctx, uses)?)),
+        let _ = write!(declarator, "[{size}]");
+        cur = elem;
     }
+    Ok(format!("{} {declarator}", c_type(cur, ctx, uses)?))
+}
+
+fn c_zero_value(c_ty: &str) -> String {
+    match c_ty {
+        "bool" => "false".to_string(),
+        "int8_t" | "int16_t" | "int32_t" | "int64_t" | "uint8_t" | "uint16_t" | "uint32_t"
+        | "uint64_t" => "0".to_string(),
+        "float" => "0.0f".to_string(),
+        "double" => "0.0".to_string(),
+        "const char*" => "(const char*)0".to_string(),
+        "SalDecimal" => "(SalDecimal){ 0, 0 }".to_string(),
+        other => format!("({other}){{0}}"),
+    }
+}
+
+fn c_contract_trap(
+    ret_ty: &TypeExpr,
+    ctx: &EmitContext,
+    uses: &mut CUses,
+) -> Result<String, EmitError> {
+    if uses.fault_flag {
+        let ret_c = c_type(ret_ty, ctx, uses)?;
+        if ret_c == "void" {
+            Ok("sal_fault = 1; sal_fault_code = 4; return;".to_string())
+        } else {
+            Ok(format!(
+                "sal_fault = 1; sal_fault_code = 4; return {};",
+                c_zero_value(&ret_c)
+            ))
+        }
+    } else {
+        uses.uses_abort = true;
+        Ok("abort();".to_string())
+    }
+}
+
+pub fn emit_c_contract_checks(
+    out: &mut String,
+    exprs: &[Expr],
+    indent: usize,
+    ctx: &EmitContext,
+    st: &CFnState<'_>,
+    uses: &mut CUses,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    let bt = TypeExpr::named("Bool");
+    let trap = c_contract_trap(st.ret_ty, ctx, uses)?;
+    for expr in exprs {
+        let cond = emit_c_expr(expr, Some(&bt), ctx, st, uses)?;
+        let inner = strip_outer_parens(&cond);
+        let _ = writeln!(out, "{pad}if (!({inner})) {{ {trap} }}");
+    }
+    Ok(())
+}
+
+pub fn emit_c_entry_contracts(
+    out: &mut String,
+    lc: &LoweredContracts,
+    ctx: &EmitContext,
+    st: &mut CFnState<'_>,
+    uses: &mut CUses,
+) -> Result<(), EmitError> {
+    if !lc.requires.is_empty() {
+        emit_c_contract_checks(out, &lc.requires, 4, ctx, st, uses)?;
+    }
+    for (name, expr) in &lc.old_bindings {
+        let ty = ctx
+            .infer_expr_type(expr, &st.locals)
+            .ok_or_else(|| unsupported(TARGET, format!("untyped old(...) snapshot `{name}`")))?;
+        let decl = c_decl(&ty, name, ctx, uses)?;
+        let rhs = emit_c_expr(expr, Some(&ty), ctx, st, uses)?;
+        if matches!(ctx.resolve_base(&ty), TypeExpr::Array { .. }) {
+            uses.uses_memcpy = true;
+            let _ = writeln!(out, "    {decl}; memcpy({name}, {rhs}, sizeof({name}));");
+        } else {
+            let _ = writeln!(out, "    const {decl} = {rhs};");
+        }
+        st.record_ptrs.remove(name.as_str());
+        st.scalar_ptrs.remove(name.as_str());
+        st.locals.insert(name.clone(), ty);
+    }
+    Ok(())
+}
+
+pub fn emit_c_return(
+    out: &mut String,
+    value: Option<&Expr>,
+    indent: usize,
+    ctx: &EmitContext,
+    st: &mut CFnState<'_>,
+    uses: &mut CUses,
+) -> Result<(), EmitError> {
+    let pad = " ".repeat(indent);
+    if st.ensures.is_empty() {
+        match value {
+            Some(e) => {
+                let _ = writeln!(out, "{pad}return {};", emit_c_expr(e, Some(st.ret_ty), ctx, st, uses)?);
+            }
+            None => {
+                let _ = writeln!(out, "{pad}return;");
+            }
+        }
+        return Ok(());
+    }
+    match value {
+        Some(e) => {
+            let val = emit_c_expr(e, Some(st.ret_ty), ctx, st, uses)?;
+            let ret_decl = c_decl(st.ret_ty, "sal_res", ctx, uses)?;
+            let _ = writeln!(out, "{pad}{{");
+            let _ = writeln!(out, "{pad}    const {ret_decl} = {val};");
+            let prev_local = st.locals.insert("sal_res".to_string(), st.ret_ty.clone());
+            let prev_rec = st.record_ptrs.remove("sal_res");
+            let prev_scalar = st.scalar_ptrs.remove("sal_res");
+            let check_res = emit_c_contract_checks(out, st.ensures, indent + 4, ctx, st, uses);
+            if let Some(prev) = prev_local {
+                st.locals.insert("sal_res".to_string(), prev);
+            } else {
+                st.locals.remove("sal_res");
+            }
+            if prev_rec {
+                st.record_ptrs.insert("sal_res");
+            }
+            if prev_scalar {
+                st.scalar_ptrs.insert("sal_res");
+            }
+            check_res?;
+            let _ = writeln!(out, "{pad}    return sal_res;");
+            let _ = writeln!(out, "{pad}}}");
+        }
+        None => {
+            emit_c_contract_checks(out, st.ensures, indent, ctx, st, uses)?;
+            let _ = writeln!(out, "{pad}return;");
+        }
+    }
+    Ok(())
 }
 
 fn c_float_lit(raw: &str, expected: Option<&TypeExpr>, ctx: &EmitContext) -> String {
@@ -158,16 +339,19 @@ pub fn emit_c_expr(
                 && let Some(choice) = ctx.variants.get(v)
                 && let Some(ch) = ctx.choices.get(choice)
             {
+                let c_ch = c_ident(choice);
+                let c_v = c_ident(v);
                 return Ok(if choice_has_payload(ch) {
-                    format!("({choice}){{ .tag = {choice}_TAG_{v} }}")
+                    format!("({c_ch}){{ .tag = {c_ch}_TAG_{c_v} }}")
                 } else {
-                    format!("{choice}_{v}")
+                    format!("{c_ch}_{c_v}")
                 });
             }
+            let cv = c_ident(v);
             if st.scalar_ptrs.contains(v.as_str()) || st.record_ptrs.contains(v.as_str()) {
-                return Ok(format!("(*{v})"));
+                return Ok(format!("(*{cv})"));
             }
-            Ok(v.clone())
+            Ok(cv)
         }
         Expr::UnitWrap { expr, unit, .. } => {
             let base = ctx
@@ -215,10 +399,11 @@ pub fn emit_c_expr(
         }
         Expr::Binary { op, lhs, rhs, .. } => emit_c_binary(*op, lhs, rhs, expected, ctx, st, uses),
         Expr::FieldAccess { base, field, .. } => {
+            let cf = c_ident(field);
             if let Expr::Var(v, _) = base.as_ref() && st.record_ptrs.contains(v.as_str()) {
-                return Ok(format!("{v}->{field}"));
+                return Ok(format!("{}->{cf}", c_ident(v)));
             }
-            Ok(format!("{}.{field}", emit_c_expr(base, None, ctx, st, uses)?))
+            Ok(format!("{}.{cf}", emit_c_expr(base, None, ctx, st, uses)?))
         }
         Expr::Call { callee, args, .. } => emit_c_call(callee, args, ctx, st, uses),
         Expr::MethodCall { method, .. } => {

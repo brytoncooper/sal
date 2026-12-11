@@ -3,7 +3,9 @@
 
 mod build;
 
-use sal_codegen::{EmitTarget, compile_module_native, emit_module};
+use sal_codegen::emit::{CEmitOptions, emit_c_with_options};
+use sal_codegen::jit::compile_module_native_for_entry;
+use sal_codegen::{EmitTarget, emit_module};
 use sal_core::{check_module, parse_module};
 use std::env;
 use std::fs;
@@ -18,7 +20,7 @@ fn usage() {
            sal run   <file.sal> <functionName> [intArgs...]\n\
            sal bench <file.sal> <functionName> [intArgs...]\n\
            sal build [--target native|wasm] <file.sal> -o <out_path>\n\
-           sal emit  <c|rust|swift|kotlin|js|st|wgsl> <file.sal>"
+           sal emit  <c|rust|swift|kotlin|js|st|wgsl> [--header] [--fault=abort|flag] <file.sal>"
     );
 }
 
@@ -67,7 +69,7 @@ pub fn run_native_cmd(args: &[String], bench: bool) -> ExitCode {
     let Ok(call_args) = parse_i64_args(&args[2..]) else {
         return ExitCode::FAILURE;
     };
-    let compiled = match compile_module_native(&module) {
+    let compiled = match compile_module_native_for_entry(&module, fn_name) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("native codegen error: {e}");
@@ -111,6 +113,92 @@ pub fn run_native_cmd(args: &[String], bench: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_emit(args: &[String]) -> ExitCode {
+    if args.len() < 2 {
+        usage();
+        return ExitCode::FAILURE;
+    }
+    let Some(target) = EmitTarget::parse(&args[0]) else {
+        eprintln!(
+            "unknown target `{}` (expected: c, rust, swift, kotlin, js, st, wgsl)",
+            args[0]
+        );
+        return ExitCode::FAILURE;
+    };
+    let mut c_opts = CEmitOptions::default();
+    let mut used_c_flag = false;
+    let mut input: Option<&str> = None;
+    let mut idx = 1;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--header" {
+            c_opts.emit_header = true;
+            used_c_flag = true;
+        } else if let Some(val) = arg.strip_prefix("--fault=") {
+            used_c_flag = true;
+            match val {
+                "abort" => c_opts.fault_flag = false,
+                "flag" => c_opts.fault_flag = true,
+                _ => {
+                    eprintln!("unknown `--fault` mode `{val}` (expected: abort, flag)");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if arg == "--fault" {
+            idx += 1;
+            let Some(val) = args.get(idx).map(String::as_str) else {
+                eprintln!("missing value after `--fault` (expected: abort, flag)");
+                return ExitCode::FAILURE;
+            };
+            used_c_flag = true;
+            match val {
+                "abort" => c_opts.fault_flag = false,
+                "flag" => c_opts.fault_flag = true,
+                _ => {
+                    eprintln!("unknown `--fault` mode `{val}` (expected: abort, flag)");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if arg.starts_with('-') {
+            eprintln!("unknown option `{arg}`");
+            return ExitCode::FAILURE;
+        } else if input.is_none() {
+            input = Some(arg);
+        } else {
+            eprintln!("unexpected argument `{arg}`");
+            return ExitCode::FAILURE;
+        }
+        idx += 1;
+    }
+    if used_c_flag && target != EmitTarget::C {
+        eprintln!("error: `--header` and `--fault` are only supported for target `c`");
+        return ExitCode::FAILURE;
+    }
+    let Some(path) = input else {
+        usage();
+        return ExitCode::FAILURE;
+    };
+    let Ok((module, _)) = load_and_check(path) else {
+        return ExitCode::FAILURE;
+    };
+    let emitted = if target == EmitTarget::C && used_c_flag {
+        emit_c_with_options(&module, c_opts)
+    } else {
+        emit_module(&module, target)
+    };
+    match emitted {
+        Ok(code) => {
+            print!("{code}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("emit error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// @sace-calls cmd_emit
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -132,25 +220,7 @@ fn main() -> ExitCode {
         "run" => run_native_cmd(&args[2..], false),
         "bench" => run_native_cmd(&args[2..], true),
         "build" => build::cmd_build(&args[2..]),
-        "emit" if args.len() >= 4 => {
-            let Some(target) = EmitTarget::parse(&args[2]) else {
-                eprintln!("unknown target `{}` (expected: c, rust, swift, kotlin, js, st, wgsl)", args[2]);
-                return ExitCode::FAILURE;
-            };
-            let Ok((module, _)) = load_and_check(&args[3]) else {
-                return ExitCode::FAILURE;
-            };
-            match emit_module(&module, target) {
-                Ok(code) => {
-                    print!("{code}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("emit error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        "emit" => cmd_emit(&args[2..]),
         _ => {
             usage();
             ExitCode::FAILURE

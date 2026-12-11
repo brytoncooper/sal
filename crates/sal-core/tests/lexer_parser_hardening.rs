@@ -189,3 +189,98 @@ fn rejects_unknown_effect_names_and_non_finite_float_literals() {
         assert!(matches!(f.body[0], Stmt::Return { value: Some(Expr::IntLit(-42, _)), .. }));
     }
 }
+
+#[test]
+fn continuation_line_binary_operators_preserve_precedence_and_statement_boundaries() {
+    let ok_src = r#"
+function multilineMath(a: Int, b: Int, c: Int, d: Int) returns Int
+  requires a > 0
+    and b > 0
+    or c == 0
+do
+  let leading: Int = a
+    + b
+    * c
+    + d / 2
+    % 3
+  let trailing: Int = a +
+    b -
+    c *
+    d
+  let parenSub: Int = (
+    leading
+    - trailing
+    + 1
+  )
+  if a > 0
+    and b >= 0
+    return parenSub
+      + a
+      + b
+  end
+  return parenSub
+end
+
+function helper(x: Int) returns Int
+do
+  return x
+end
+
+function unaryMinusStartsNewStatement(flag: Bool, x: Int) returns Int
+do
+  if flag
+    -helper(x)
+  end
+  let keep: Int = x
+  -helper(keep)
+  return keep
+end
+"#;
+    let module = parse_module(ok_src).expect("parse multiline binary operators");
+    check_module(&module).expect("multiline binary operators must type-check");
+
+    // Verify exact AST for `if flag\n  -helper(x)\nend` (flag is NOT `flag - helper(x)`)
+    let Some(Item::Fn(unary_fn)) = module.items.iter().find(|i| matches!(i, Item::Fn(f) if f.sig.name == "unaryMinusStartsNewStatement")) else {
+        panic!("missing unaryMinusStartsNewStatement");
+    };
+    assert_eq!(unary_fn.body.len(), 4, "expected if, let, unary expr stmt, return");
+    assert!(
+        matches!(
+            &unary_fn.body[0],
+            Stmt::If {
+                cond: Expr::Var(name, _),
+                then_body,
+                ..
+            } if name == "flag" && matches!(then_body.as_slice(), [Stmt::Expr { expr: Expr::Unary { .. }, .. }])
+        ),
+        "leading `-` on new statement line inside `if` must remain unary statement, got: {:?}",
+        unary_fn.body[0]
+    );
+    assert!(
+        matches!(
+            &unary_fn.body[2],
+            Stmt::Expr {
+                expr: Expr::Unary { .. },
+                ..
+            }
+        ),
+        "leading `-` after `let` must remain separate unary statement, got: {:?}",
+        unary_fn.body[2]
+    );
+
+    // Verify pretty-print roundtrip stays 100% stable
+    let formatted = sal_core::pretty_print_module(&module);
+    let reparsed = parse_module(&formatted).expect("reparse formatted multiline module");
+    check_module(&reparsed).expect("reparsed multiline module must type-check");
+    assert_eq!(sal_core::pretty_print_module(&reparsed), formatted);
+
+    // Verify exact precedence of `a + b * c + d / 2 % 3`
+    assert!(
+        formatted.contains("let leading: Int = a + b * c + d / 2 % 3"),
+        "expected preserved precedence, got:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("let parenSub: Int = leading - trailing + 1"),
+        "expected parenthesized multiline subtraction, got:\n{formatted}"
+    );
+}

@@ -1,10 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
 #[path = "js_expr.rs"]
 mod js_expr;
 
 #[path = "js_runtime.rs"]
 mod js_runtime;
 
-use super::{EmitContext, EmitError, check_not_must, choice_has_payload, unsupported};
+use super::contracts::{lower_fn_contracts, stmts_always_returns};
+use super::{EmitContext, EmitError, choice_has_payload, unsupported};
+use js_runtime::{emit_js_ensures_checks, emit_js_entry_contracts, emit_js_return, js_ident};
 use js_expr::emit_js_expr;
 use js_runtime::{
     TARGET, emit_js_preamble, is_composite_ty, is_fresh_ctor,
@@ -13,14 +18,13 @@ use js_runtime::{
 use sal_core::ast::{
     ChoiceDecl, Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr,
 };
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 pub struct JsFnState<'a> {
     ctx: &'a EmitContext,
     ret_ty: &'a TypeExpr,
     edit_params: BTreeSet<String>,
     locals: BTreeMap<String, TypeExpr>,
+    ensures: &'a [Expr],
     match_seq: usize,
 }
 
@@ -50,12 +54,13 @@ fn emit_js_choice_match(
                 for (bname, field) in bindings.iter().zip(&variant.fields) {
                     validate_js_type(&field.ty, st.ctx)?;
                     if bname != "_" {
+                        let fname = js_ident(&field.name);
                         let access = if is_composite_ty(&field.ty, st.ctx) {
-                            format!("salClone({scr_var}.{})", field.name)
+                            format!("salClone({scr_var}.{fname})")
                         } else {
-                            format!("{scr_var}.{}", field.name)
+                            format!("{scr_var}.{fname}")
                         };
-                        let _ = writeln!(out, "{body_pad}const {bname} = {access};");
+                        let _ = writeln!(out, "{body_pad}const {} = {access};", js_ident(bname));
                         st.locals.insert(bname.clone(), field.ty.clone());
                     }
                 }
@@ -162,7 +167,7 @@ fn emit_js_stmt(
                 let _ = writeln!(out, "{pad}void ({rhs});");
             } else {
                 let kw = if *mutable { "let" } else { "const" };
-                let _ = writeln!(out, "{pad}{kw} {name} = {rhs};");
+                let _ = writeln!(out, "{pad}{kw} {} = {rhs};", js_ident(name));
                 st.locals.insert(name.clone(), var_ty);
             }
         }
@@ -177,7 +182,7 @@ fn emit_js_stmt(
             if let Expr::Var(v, _) = target
                 && st.edit_params.contains(v)
             {
-                let _ = writeln!(out, "{pad}salAssignObj({v}, {rhs});");
+                let _ = writeln!(out, "{pad}salAssignObj({}, {rhs});", js_ident(v));
             } else {
                 let lhs = emit_js_expr(target, None, st.ctx, &st.locals)?;
                 let _ = writeln!(out, "{pad}{lhs} = {rhs};");
@@ -213,18 +218,9 @@ fn emit_js_stmt(
             let _ = writeln!(out, "{pad}}}");
         }
         Stmt::Match { scrutinee, arms, .. } => emit_js_match(out, scrutinee, arms, indent, st)?,
-        Stmt::Return { value, .. } => match value {
-            Some(e) => {
-                let mut v = emit_js_expr(e, Some(st.ret_ty), st.ctx, &st.locals)?;
-                if is_composite_ty(st.ret_ty, st.ctx) && !is_fresh_ctor(e, st.ctx) {
-                    v = format!("salClone({v})");
-                }
-                let _ = writeln!(out, "{pad}return {v};");
-            }
-            None => {
-                let _ = writeln!(out, "{pad}return;");
-            }
-        },
+        Stmt::Return { value, .. } => {
+            emit_js_return(out, value.as_ref(), indent, st)?;
+        }
         Stmt::Expr { expr, .. } => {
             let v = emit_js_expr(expr, None, st.ctx, &st.locals)?;
             let _ = writeln!(out, "{pad}{v};");
@@ -234,20 +230,29 @@ fn emit_js_stmt(
 }
 
 pub fn emit_js_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(), EmitError> {
+    // @sace-calls lower_fn_contracts
+    // @sace-calls stmts_always_returns
+    let lc = lower_fn_contracts(&f.contracts, "sal_old_", "sal_res");
     let mut locals = BTreeMap::new();
     let mut edit_params = BTreeSet::new();
     let mut params = Vec::with_capacity(f.sig.params.len());
     let mut clone_on_entry = Vec::new();
     for p in &f.sig.params {
+        let pname = js_ident(&p.name);
         if p.mode == ParamMode::Edit {
             edit_params.insert(p.name.clone());
         } else if is_composite_ty(&p.ty, ctx) {
-            clone_on_entry.push(p.name.as_str());
+            clone_on_entry.push(pname.clone());
         }
         locals.insert(p.name.clone(), p.ty.clone());
-        params.push(p.name.as_str());
+        params.push(pname);
     }
-    let _ = writeln!(out, "export function {}({}) {{", f.sig.name, params.join(", "));
+    let _ = writeln!(
+        out,
+        "export function {}({}) {{",
+        js_ident(&f.sig.name),
+        params.join(", ")
+    );
     for pname in clone_on_entry {
         let _ = writeln!(out, "  {pname} = salClone({pname});");
     }
@@ -256,10 +261,20 @@ pub fn emit_js_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(),
         ret_ty: &f.sig.ret,
         edit_params,
         locals,
+        ensures: &lc.ensures,
         match_seq: 0,
     };
+    if !lc.requires.is_empty() || !lc.old_bindings.is_empty() {
+        emit_js_entry_contracts(out, &lc, &mut st)?;
+    }
     for s in &f.body {
         emit_js_stmt(out, s, 2, &mut st)?;
+    }
+    if matches!(ctx.resolve_base(&f.sig.ret), TypeExpr::Named(n) if n == "Unit")
+        && !lc.ensures.is_empty()
+        && !stmts_always_returns(&f.body)
+    {
+        emit_js_ensures_checks(out, &lc.ensures, 2, ctx, &st.locals)?;
     }
     out.push_str("}\n\n");
     Ok(())
@@ -271,31 +286,37 @@ pub fn emit_js_choice(out: &mut String, c: &ChoiceDecl, ctx: &EmitContext) -> Re
         for field in &v.fields {
             validate_js_type(&field.ty, ctx)?;
         }
+        let vkey = js_ident(&v.name);
         if v.fields.is_empty() {
-            entries.push(format!("  {}: Object.freeze({{ tag: {:?} }})", v.name, v.name));
+            entries.push(format!("  {vkey}: Object.freeze({{ tag: {:?} }})", v.name));
         } else {
-            let pnames: Vec<&str> = v.fields.iter().map(|f| f.name.as_str()).collect();
+            let pnames: Vec<String> = v.fields.iter().map(|f| js_ident(&f.name)).collect();
             let fassigns: Vec<String> = v
                 .fields
                 .iter()
                 .map(|f| {
+                    let fname = js_ident(&f.name);
                     if is_composite_ty(&f.ty, ctx) {
-                        format!("{}: salClone({})", f.name, f.name)
+                        format!("{fname}: salClone({fname})")
                     } else {
-                        f.name.clone()
+                        fname
                     }
                 })
                 .collect();
             entries.push(format!(
-                "  {}: ({}) => ({{ tag: {:?}, {} }})",
-                v.name,
+                "  {vkey}: ({}) => ({{ tag: {:?}, {} }})",
                 pnames.join(", "),
                 v.name,
                 fassigns.join(", ")
             ));
         }
     }
-    let _ = writeln!(out, "export const {} = Object.freeze({{\n{}\n}});\n", c.name, entries.join(",\n"));
+    let _ = writeln!(
+        out,
+        "export const {} = Object.freeze({{\n{}\n}});\n",
+        js_ident(&c.name),
+        entries.join(",\n")
+    );
     Ok(())
 }
 
@@ -327,7 +348,6 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
         match item {
             Item::Unit(u) => validate_js_type(&u.base, ctx)?,
             Item::Record(r) => {
-                check_not_must(r, TARGET)?;
                 for f in &r.fields {
                     validate_js_type(&f.ty, ctx)?;
                 }

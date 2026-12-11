@@ -58,12 +58,9 @@ impl Heap {
                 length(self.bytes.get(handle).map_or(0, Vec::len))
             }
             ("bytesGet", [Value::BytesHandle(handle), Value::Int(index)]) => {
-                let byte = self
-                    .bytes
-                    .get(handle)
-                    .and_then(|values| values.get(as_index(*index)));
-                // The ABI's -1 sentinel is lowered to the declared UInt8.
-                Value::UInt8(byte.copied().unwrap_or(u8::MAX))
+                let values = self.bytes.get(handle).ok_or(SalFault::StaleHandle)?;
+                let byte = values.get(as_index(*index)).ok_or(SalFault::Bounds)?;
+                Value::UInt8(*byte)
             }
             ("bytesPush", [Value::BytesHandle(handle), Value::UInt8(byte)]) => {
                 let Some(bytes) = self.bytes.get_mut(handle) else {
@@ -119,13 +116,11 @@ impl Heap {
             ("listRefCount", [Value::Int(handle)]) => {
                 length(self.lists.get(handle).map_or(0, Rc::strong_count))
             }
-            ("listGet", [Value::Int(handle), Value::Int(index)]) => Value::Int(
-                self.lists
-                    .get(handle)
-                    .and_then(|list| list.get(as_index(*index)))
-                    .copied()
-                    .unwrap_or(0),
-            ),
+            ("listGet", [Value::Int(handle), Value::Int(index)]) => {
+                let list = self.lists.get(handle).ok_or(SalFault::StaleHandle)?;
+                let item = list.get(as_index(*index)).ok_or(SalFault::Bounds)?;
+                Value::Int(*item)
+            }
             ("listPush", [Value::Int(handle), value]) => {
                 let input = int_argument(value)?;
                 let Some(list) = self.lists.get_mut(handle) else {
@@ -181,13 +176,12 @@ impl Heap {
             ("mapRefCount", [Value::Int(handle)]) => {
                 length(self.maps.get(handle).map_or(0, Rc::strong_count))
             }
-            ("mapGet", [Value::Int(handle), key]) => Value::Int(
-                self.maps
-                    .get(handle)
-                    .and_then(|map| map.get(&key.as_i64()?))
-                    .copied()
-                    .unwrap_or(0),
-            ),
+            ("mapGet", [Value::Int(handle), key]) => {
+                let key = int_argument(key)?;
+                let map = self.maps.get(handle).ok_or(SalFault::StaleHandle)?;
+                let item = map.get(&key).ok_or(SalFault::Bounds)?;
+                Value::Int(*item)
+            }
             ("mapHas", [Value::Int(handle), key]) => {
                 let key = int_argument(key)?;
                 Value::Bool(
@@ -247,7 +241,8 @@ impl Heap {
             }
             ("poolGet", [Value::Int(handle), id]) => {
                 let pool = self.pools.get(handle).ok_or(SalFault::StaleHandle)?;
-                Value::Int(pool.get(*handle, id)?.unwrap_or(0))
+                let val = pool.get(*handle, id)?.ok_or(SalFault::StaleHandle)?;
+                Value::Int(val)
             }
             ("poolIsLive", [Value::Int(handle), id]) => Value::Bool(
                 self.pools
@@ -299,21 +294,18 @@ fn string_call(name: &str, args: &[Value]) -> Eval {
         ("stringConcat", [Value::String(left), Value::String(right)]) => {
             Value::String(format!("{left}{right}"))
         }
-        ("stringByteAt", [Value::String(text), Value::Int(index)]) => Value::Int(
-            text.as_bytes()
-                .get(as_index(*index))
-                .map_or(-1, |&byte| i64::from(byte)),
-        ),
+        ("stringByteAt", [Value::String(text), Value::Int(index)]) => {
+            let byte = text.as_bytes().get(as_index(*index)).ok_or(SalFault::Bounds)?;
+            Value::Int(i64::from(*byte))
+        }
         ("stringSlice", [Value::String(text), Value::Int(start), Value::Int(end)]) => {
-            let clamp = |index| {
-                if index < 0 {
-                    0
-                } else {
-                    as_index(index).min(text.len())
-                }
-            };
-            let text = text.get(clamp(*start)..clamp(*end)).unwrap_or_default();
-            Value::String(text.to_owned())
+            let lo = usize::try_from(*start).map_err(|_| SalFault::Bounds)?;
+            let hi = usize::try_from(*end).map_err(|_| SalFault::Bounds)?;
+            if lo > hi || hi > text.len() {
+                return Err(SalFault::Bounds);
+            }
+            let slice = text.get(lo..hi).ok_or(SalFault::Bounds)?;
+            Value::String(slice.to_owned())
         }
         _ => return Err(runtime(format!("unbound string operation {name}"))),
     };

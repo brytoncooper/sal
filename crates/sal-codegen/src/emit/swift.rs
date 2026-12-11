@@ -7,10 +7,13 @@ mod swift_expr;
 #[path = "swift_rt.rs"]
 mod swift_rt;
 
-use super::{EmitContext, EmitError, check_not_must, module_uses_decimal, unsupported};
+use super::contracts::{lower_fn_contracts, stmts_always_returns};
+use super::{EmitContext, EmitError, module_uses_decimal, unsupported};
 use sal_core::ast::{Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+
+pub use swift_rt::swift_ident;
 
 pub const TARGET: &str = "swift";
 
@@ -18,6 +21,7 @@ pub struct SwiftFnCtx<'a> {
     pub ctx: &'a EmitContext,
     pub fn_ret: &'a TypeExpr,
     pub locals: BTreeMap<String, TypeExpr>,
+    pub ensures: &'a [Expr],
     pub tmp_seq: usize,
 }
 
@@ -40,7 +44,7 @@ pub fn swift_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError>
             "Unit" => Ok("Void".to_string()),
             "String" => Ok("String".to_string()),
             other if ctx.records.contains_key(other) || ctx.choices.contains_key(other) => {
-                Ok(other.to_string())
+                Ok(swift_ident(other))
             }
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
@@ -134,8 +138,9 @@ pub fn emit_swift_match(
                     .as_ref()
                     .ok_or_else(|| unsupported(TARGET, format!("unknown variant `{name}`")))?;
                 let (_, variant) = fc.ctx.resolve_variant_pattern(scr_t, name, TARGET)?;
+                let vname = swift_ident(name);
                 if bindings.is_empty() {
-                    let _ = writeln!(out, "{pad}case .{name}:");
+                    let _ = writeln!(out, "{pad}case .{vname}:");
                 } else {
                     if bindings.len() != variant.fields.len() {
                         return Err(unsupported(
@@ -149,10 +154,10 @@ pub fn emit_swift_match(
                             parts.push("_".to_string());
                         } else {
                             fc.locals.insert(b.clone(), f.ty.clone());
-                            parts.push(format!("let {b}"));
+                            parts.push(format!("let {}", swift_ident(b)));
                         }
                     }
-                    let _ = writeln!(out, "{pad}case .{name}({}):", parts.join(", "));
+                    let _ = writeln!(out, "{pad}case .{vname}({}):", parts.join(", "));
                 }
             }
         }
@@ -210,7 +215,7 @@ pub fn emit_swift_stmt(
             } else {
                 let kw = if *mutable { "var" } else { "let" };
                 let sw_ty = swift_type(&var_ty, fc.ctx)?;
-                let _ = writeln!(out, "{pad}{kw} {name}: {sw_ty} = {rhs}");
+                let _ = writeln!(out, "{pad}{kw} {}: {sw_ty} = {rhs}", swift_ident(name));
                 fc.locals.insert(name.clone(), var_ty);
             }
         }
@@ -245,22 +250,9 @@ pub fn emit_swift_stmt(
             let _ = writeln!(out, "{pad}}}");
         }
         Stmt::Match { scrutinee, arms, .. } => emit_swift_match(out, scrutinee, arms, indent, fc)?,
-        Stmt::Return { value, .. } => match value {
-            Some(e) => {
-                let v = swift_expr::emit_swift_expr(e, Some(fc.fn_ret), fc.ctx, &fc.locals)?;
-                if matches!(fc.ctx.resolve_base(fc.fn_ret), TypeExpr::Named(n) if n == "Unit") {
-                    if v != "()" {
-                        let _ = writeln!(out, "{pad}{v}");
-                    }
-                    let _ = writeln!(out, "{pad}return");
-                } else {
-                    let _ = writeln!(out, "{pad}return {v}");
-                }
-            }
-            None => {
-                let _ = writeln!(out, "{pad}return");
-            }
-        },
+        Stmt::Return { value, .. } => {
+            swift_rt::emit_swift_return(out, value.as_ref(), indent, fc)?;
+        }
         Stmt::Expr { expr, .. } => {
             let v = swift_expr::emit_swift_expr(expr, None, fc.ctx, &fc.locals)?;
             let is_void = fc.ctx.infer_expr_type(expr, &fc.locals)
@@ -276,26 +268,45 @@ pub fn emit_swift_stmt(
 }
 
 pub fn emit_swift_fn(out: &mut String, f: &FnDecl, ctx: &EmitContext) -> Result<(), EmitError> {
+    // @sace-calls lower_fn_contracts
+    // @sace-calls stmts_always_returns
+    let lc = lower_fn_contracts(&f.contracts, "sal_old_", "sal_res");
     let mut fc = SwiftFnCtx {
         ctx,
         fn_ret: &f.sig.ret,
         locals: BTreeMap::new(),
+        ensures: &lc.ensures,
         tmp_seq: 0,
     };
     let mut params = Vec::with_capacity(f.sig.params.len());
     for p in &f.sig.params {
         let pt = swift_type(&p.ty, ctx)?;
         fc.locals.insert(p.name.clone(), p.ty.clone());
+        let pname = swift_ident(&p.name);
         let item = match p.mode {
-            ParamMode::Edit => format!("_ {}: inout {pt}", p.name),
-            ParamMode::Read | ParamMode::Take => format!("_ {}: {pt}", p.name),
+            ParamMode::Edit => format!("_ {pname}: inout {pt}"),
+            ParamMode::Read | ParamMode::Take => format!("_ {pname}: {pt}"),
         };
         params.push(item);
     }
     let ret = swift_type(&f.sig.ret, ctx)?;
-    let _ = writeln!(out, "public func {}({}) -> {ret} {{", f.sig.name, params.join(", "));
+    let _ = writeln!(
+        out,
+        "public func {}({}) -> {ret} {{",
+        swift_ident(&f.sig.name),
+        params.join(", ")
+    );
+    if !lc.requires.is_empty() || !lc.old_bindings.is_empty() {
+        swift_rt::emit_swift_entry_contracts(out, &lc, &mut fc)?;
+    }
     for s in &f.body {
         emit_swift_stmt(out, s, 4, &mut fc)?;
+    }
+    if matches!(ctx.resolve_base(&f.sig.ret), TypeExpr::Named(n) if n == "Unit")
+        && !lc.ensures.is_empty()
+        && !stmts_always_returns(&f.body)
+    {
+        swift_rt::emit_swift_ensures_checks(out, &lc.ensures, 4, ctx, &fc.locals)?;
     }
     out.push_str("}\n\n");
     Ok(())
@@ -307,7 +318,7 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     let has_fn = items.iter().copied().any(|i| matches!(i, Item::Fn(_)));
     let uses_dec = module_uses_decimal(items, ctx)
         || items.iter().copied().any(|i| match i {
-            Item::Fn(f) => swift_rt::swift_stmts_use_dec(&f.body, ctx),
+            Item::Fn(f) => swift_rt::swift_fn_uses_dec(f, ctx),
             _ => false,
         });
     if uses_dec {
@@ -322,34 +333,40 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     for &item in items {
         match item {
             Item::Unit(u) => {
-                let _ = writeln!(out, "public typealias {} = {}\n", u.name, swift_type(&u.base, ctx)?);
+                let _ = writeln!(
+                    out,
+                    "public typealias {} = {}\n",
+                    swift_ident(&u.name),
+                    swift_type(&u.base, ctx)?
+                );
             }
             Item::Record(r) => {
-                check_not_must(r, TARGET)?;
-                let _ = writeln!(out, "public struct {}: Sendable, Equatable {{", r.name);
+                let _ = writeln!(out, "public struct {}: Sendable, Equatable {{", swift_ident(&r.name));
                 let mut init_params = Vec::with_capacity(r.fields.len());
-                for f in &r.fields {
+                for (idx, f) in r.fields.iter().enumerate() {
                     let ft = swift_type(&f.ty, ctx)?;
-                    let _ = writeln!(out, "    public var {}: {ft}", f.name);
-                    init_params.push(format!("{}: {ft}", f.name));
+                    let fname = swift_ident(&f.name);
+                    let _ = writeln!(out, "    public var {fname}: {ft}");
+                    init_params.push(format!("{fname} __sal_p{idx}: {ft}"));
                 }
                 let _ = writeln!(out, "    public init({}) {{", init_params.join(", "));
-                for f in &r.fields {
-                    let _ = writeln!(out, "        self.{} = {}", f.name, f.name);
+                for (idx, f) in r.fields.iter().enumerate() {
+                    let _ = writeln!(out, "        self.{} = __sal_p{idx}", swift_ident(&f.name));
                 }
                 out.push_str("    }\n}\n\n");
             }
             Item::Choice(c) => {
-                let _ = writeln!(out, "public enum {}: Sendable, Equatable {{", c.name);
+                let _ = writeln!(out, "public enum {}: Sendable, Equatable {{", swift_ident(&c.name));
                 for v in &c.variants {
+                    let vname = swift_ident(&v.name);
                     if v.fields.is_empty() {
-                        let _ = writeln!(out, "    case {}", v.name);
+                        let _ = writeln!(out, "    case {vname}");
                     } else {
                         let mut fs = Vec::with_capacity(v.fields.len());
                         for f in &v.fields {
-                            fs.push(format!("{}: {}", f.name, swift_type(&f.ty, ctx)?));
+                            fs.push(format!("{}: {}", swift_ident(&f.name), swift_type(&f.ty, ctx)?));
                         }
-                        let _ = writeln!(out, "    case {}({})", v.name, fs.join(", "));
+                        let _ = writeln!(out, "    case {vname}({})", fs.join(", "));
                     }
                 }
                 out.push_str("}\n\n");
@@ -359,9 +376,10 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
                 let mut params = Vec::with_capacity(sig.params.len());
                 for p in &sig.params {
                     let pt = swift_type(&p.ty, ctx)?;
+                    let pname = swift_ident(&p.name);
                     let item = match p.mode {
-                        ParamMode::Edit => format!("_ {}: inout {pt}", p.name),
-                        ParamMode::Read | ParamMode::Take => format!("_ {}: {pt}", p.name),
+                        ParamMode::Edit => format!("_ {pname}: inout {pt}"),
+                        ParamMode::Read | ParamMode::Take => format!("_ {pname}: {pt}"),
                     };
                     params.push(item);
                 }
@@ -370,7 +388,7 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
                     out,
                     "@_silgen_name(\"{}\")\npublic func {}({}) -> {ret}\n",
                     sig.name,
-                    sig.name,
+                    swift_ident(&sig.name),
                     params.join(", ")
                 );
             }

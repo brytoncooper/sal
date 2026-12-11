@@ -3,7 +3,7 @@
 
 mod link;
 
-pub use link::build_runtime_staticlib;
+pub use link::{build_runtime_staticlib, object_needs_sal_runtime};
 
 use crate::jit::builtins::BuiltinCache;
 use crate::jit::checked::ClifTargetMode;
@@ -16,7 +16,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_module::{FuncId, Linkage, Module as ClifModule};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use link::{object_needs_sal_runtime, run_tool_capture};
+use link::run_tool_capture;
 use sal_core::ast::{ChoiceDecl, FnDecl, FnSig, Item, Module, ParamMode, RecordDecl, TypeExpr};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -307,4 +307,40 @@ pub fn link_c_harness(obj_path: &Path, c_main: &str, exe_path: &Path) -> Result<
     let link_res = link_c_harness_with_libs(obj_path, &[&rt_path], &flags, c_main, exe_path);
     let _ = fs::remove_file(&rt_path);
     link_res
+}
+
+/// Return `true` if raw relocatable object bytes reference any `sal_rt_*` runtime symbol.
+#[must_use]
+pub fn object_bytes_need_sal_runtime(object_bytes: &[u8]) -> bool {
+    object_bytes.windows(7).any(|w| w == b"sal_rt_")
+}
+
+impl AotArtifact {
+    /// Return `true` if this object artifact references any `sal_rt_*` runtime symbol.
+    #[must_use]
+    pub fn needs_sal_runtime(&self) -> bool {
+        object_bytes_need_sal_runtime(&self.object_bytes)
+    }
+}
+
+/// Companion `libsal_rt.a` static archive and native linker flags emitted beside an AOT `.o`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeLinkInfo {
+    pub archive_path: std::path::PathBuf,
+    pub native_flags: Vec<String>,
+}
+
+/// If `obj_path` references `sal_rt_*`, build `libsal_rt.a` beside it and return link metadata.
+pub fn ensure_runtime_staticlib_for_object(
+    obj_path: &Path,
+) -> Result<Option<RuntimeLinkInfo>, AotError> {
+    if !link::object_needs_sal_runtime(obj_path, "")? {
+        return Ok(None);
+    }
+    let archive_path = obj_path.with_file_name("libsal_rt.a");
+    let native_flags = build_runtime_staticlib(&archive_path)?;
+    Ok(Some(RuntimeLinkInfo {
+        archive_path,
+        native_flags,
+    }))
 }

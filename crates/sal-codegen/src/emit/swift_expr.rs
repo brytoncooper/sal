@@ -1,5 +1,5 @@
 use super::swift_call::emit_swift_call;
-use super::{TARGET, swift_type};
+use super::{TARGET, swift_ident, swift_type};
 use crate::emit::{EmitContext, EmitError, escape_quoted_str, unsupported};
 use sal_core::ast::{BinOp, Expr, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
@@ -252,9 +252,9 @@ pub fn emit_swift_expr(
             if !locals.contains_key(v)
                 && let Some(choice) = ctx.variants.get(v)
             {
-                return Ok(format!("{choice}.{v}"));
+                return Ok(format!("{}.{}", swift_ident(choice), swift_ident(v)));
             }
-            Ok(v.clone())
+            Ok(swift_ident(v))
         }
         Expr::UnitWrap { expr, unit, .. } => {
             let base = ctx
@@ -296,7 +296,7 @@ pub fn emit_swift_expr(
         }
         Expr::FieldAccess { base, field, .. } => {
             let b = emit_swift_expr(base, None, ctx, locals)?;
-            Ok(format!("{b}.{field}"))
+            Ok(format!("{b}.{}", swift_ident(field)))
         }
         Expr::Call { callee, args, .. } => emit_swift_call(callee, args, ctx, locals),
         Expr::MethodCall { method, .. } => {

@@ -1,0 +1,239 @@
+//! End-to-end execution tests for JS runtime contracts (`requires`/`ensures`/`old`)
+//! and strict-mode JS keyword escaping via live `node`.
+
+mod common;
+
+use common::{TempDir, check_sal, node_available};
+use sal_codegen::{EmitTarget, emit_module};
+use sal_core::{check_module, parse_module};
+use std::fs;
+use std::process::Command;
+
+fn run_node_esm(tag: &str, js_module: &str, harness: &str) {
+    assert!(node_available(), "node must be installed to execute JS tests");
+    let dir = TempDir::new(&format!("emit_js_{tag}"));
+    let mod_path = dir.path().join("mod.mjs");
+    let run_path = dir.path().join("run.mjs");
+    fs::write(&mod_path, js_module).expect("write mod.mjs");
+    let driver = format!("import * as M from './mod.mjs';\n{harness}\n");
+    fs::write(&run_path, driver).expect("write run.mjs");
+
+    let chk = Command::new("node")
+        .args(["--check"])
+        .arg(&mod_path)
+        .output()
+        .expect("spawn node --check");
+    assert!(
+        chk.status.success(),
+        "{tag}: node --check failed:\n{}\n--- JS ---\n{js_module}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let out = Command::new("node").arg(&run_path).output().expect("spawn node");
+    assert!(
+        out.status.success(),
+        "{tag}: node failed:\nstdout:\n{}\nstderr:\n{}\n--- JS ---\n{js_module}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn js_enforces_runtime_contracts_requires_ensures_old() {
+    let sal = r#"
+record Account
+  id: Int
+  balance: Int
+end
+
+function requirePos(v: Int) returns Int
+  effects none
+  requires v > 0
+do
+  return v * 2
+end
+
+function checkedReturn(tag: Int, v: Int) returns Int
+  effects none
+  ensures result >= 0
+do
+  if tag == 0
+    return v
+  end
+  return v - 10
+end
+
+function transfer(edit from: Account, edit to: Account, amt: Int, corrupt: Bool) returns Int
+  effects none
+  requires from.id != to.id
+  requires amt > 0
+  ensures from.balance + to.balance == old(from.balance) + old(to.balance)
+  ensures old(from).id == from.id
+  ensures result == to.balance
+do
+  from.balance = from.balance - amt
+  if corrupt
+    to.balance = to.balance + amt + 1
+  else
+    to.balance = to.balance + amt
+  end
+  return to.balance
+end
+
+function runTransfer(fromId: Int, toId: Int, initFrom: Int, initTo: Int, amt: Int, corrupt: Bool) returns Int
+  effects none
+do
+  let mut a = Account(id: fromId, balance: initFrom)
+  let mut b = Account(id: toId, balance: initTo)
+  return transfer(edit a, edit b, amt, corrupt)
+end
+
+function bumpUnit(edit acc: Account, delta: Int, early: Bool, corrupt: Bool) returns Unit
+  effects none
+  requires delta >= 0
+  ensures acc.balance == old(acc.balance) + delta
+do
+  if early
+    if corrupt
+      acc.balance = acc.balance + delta + 1
+    else
+      acc.balance = acc.balance + delta
+    end
+    return
+  end
+  if corrupt
+    acc.balance = acc.balance + delta - 1
+  else
+    acc.balance = acc.balance + delta
+  end
+end
+
+function runUnit(initBal: Int, delta: Int, early: Bool, corrupt: Bool) returns Int
+  effects none
+do
+  let mut a = Account(id: 7, balance: initBal)
+  bumpUnit(edit a, delta, early, corrupt)
+  return a.balance
+end
+"#;
+    let module = check_sal(sal);
+    let js = emit_module(&module, EmitTarget::Js).expect("emit js contracts");
+    run_node_esm(
+        "contracts",
+        &js,
+        r#"
+function assertEq(a, b, msg) {
+  if (a !== b) throw new Error(msg + ": got " + String(a) + ", expected " + String(b));
+}
+function assertContractFail(fn, msg) {
+  let threw = false;
+  try { fn(); } catch (e) {
+    if (e instanceof Error && e.message.includes("SAL contract violation")) threw = true;
+    else throw new Error(msg + ": unexpected error " + e);
+  }
+  if (!threw) throw new Error(msg + ": expected SAL contract violation");
+}
+assertEq(M.requirePos(5n), 10n, "requires ok");
+assertEq(M.checkedReturn(0n, 4n), 4n, "ensures early return ok");
+assertEq(M.checkedReturn(1n, 15n), 5n, "ensures normal return ok");
+assertEq(M.runTransfer(1n, 2n, 100n, 50n, 20n, false), 70n, "transfer old() ok");
+assertEq(M.runUnit(10n, 5n, true, false), 15n, "unit early return ensures ok");
+assertEq(M.runUnit(10n, 5n, false, false), 15n, "unit implicit end ensures ok");
+
+assertContractFail(() => M.requirePos(0n), "requires fail");
+assertContractFail(() => M.checkedReturn(0n, -1n), "ensures early return fail");
+assertContractFail(() => M.checkedReturn(1n, 5n), "ensures normal return fail");
+assertContractFail(() => M.runTransfer(1n, 1n, 100n, 50n, 20n, false), "requires same id fail");
+assertContractFail(() => M.runTransfer(1n, 2n, 100n, 50n, 0n, false), "requires amt<=0 fail");
+assertContractFail(() => M.runTransfer(1n, 2n, 100n, 50n, 20n, true), "ensures old() mismatch fail");
+assertContractFail(() => M.runUnit(10n, -1n, false, false), "unit requires fail");
+assertContractFail(() => M.runUnit(10n, 5n, true, true), "unit early ensures fail");
+assertContractFail(() => M.runUnit(10n, 5n, false, true), "unit implicit end ensures fail");
+"#,
+    );
+}
+
+#[test]
+fn js_keyword_escaping_checks_and_executes_reserved_identifiers() {
+    assert!(node_available(), "node must be installed to check JS keywords");
+    let js_keywords = [
+        "default", "switch", "static", "const", "yield", "delete", "export", "import", "new",
+        "void", "typeof", "in", "class", "break", "catch", "continue", "debugger", "enum",
+        "extends", "finally", "for", "instanceof", "null", "super", "this", "throw", "try",
+        "var", "with", "await", "implements", "interface", "package", "private", "protected",
+        "public", "arguments", "eval",
+    ];
+    let dir = TempDir::new("emit_js_kw");
+    let mut checked_count = 0usize;
+    for kw in js_keywords {
+        let src = format!(
+            "record Box_{kw}\n  {kw}: Int32\nend\n\
+             function {kw}({kw}: Int32) returns Int32\n  effects none\ndo\n\
+               let mut b = Box_{kw}({kw}: {kw})\n\
+               return b.{kw} + 1\n\
+             end\n"
+        );
+        let Ok(parsed) = parse_module(&src) else {
+            continue;
+        };
+        if check_module(&parsed).is_err() {
+            continue;
+        }
+        checked_count += 1;
+        let js = emit_module(&parsed, EmitTarget::Js)
+            .unwrap_or_else(|e| panic!("emit JS failed for `{kw}`: {e}"));
+        let path = dir.path().join(format!("kw_{kw}.mjs"));
+        fs::write(&path, &js).expect("write kw mjs");
+        let out = Command::new("node")
+            .args(["--check"])
+            .arg(&path)
+            .output()
+            .expect("spawn node --check");
+        assert!(
+            out.status.success(),
+            "node --check failed for `{kw}`:\n{}\n--- JS ---\n{js}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    assert!(checked_count >= 30, "expected >=30 JS keywords checked, got {checked_count}");
+    let combined = r#"
+record KwRec
+  default: Int
+  switch: Int
+  static: Int
+  class: Int
+end
+choice KwChoice
+  export(new: Int)
+  import
+end
+function typeof(edit default: KwRec, delete: KwChoice, yield: Int) returns Int
+  effects none
+do
+  let in: Int = default.default + default.switch + default.static + default.class + yield
+  default = KwRec(default: in, switch: yield, static: 1, class: 2)
+  match delete
+    case export(void)
+      return default.default + void
+    case import
+      return default.default
+  end
+end
+function runKw() returns Int
+  effects none
+do
+  let mut r = KwRec(default: 1, switch: 2, static: 3, class: 4)
+  return typeof(edit r, export(new: 5), 6)
+end
+"#;
+    let module = check_sal(combined);
+    let js = emit_module(&module, EmitTarget::Js).expect("emit combined js keywords");
+    run_node_esm(
+        "kw_combined",
+        &js,
+        r#"
+if (M.runKw() !== 21n) throw new Error("expected 21n, got " + String(M.runKw()));
+"#,
+    );
+}

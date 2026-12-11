@@ -371,7 +371,7 @@ pub fn generate_wgsl_illegal_ast(rng: &mut Rng, seed: u64) -> WgslIllegalAstCase
             ("wgsl_ast_scalar_width", format!("function badScalar(x: {bty}) returns {bty}\n  effects none\ndo\n  return x\nend\n"))
         }
         4 => ("wgsl_ast_choice", format!("choice GpuMode\n  Off\n  On(level: Int32)\nend\nfunction badChoice(m: GpuMode) returns Int32\n  effects none\ndo\n  match m\n    case Off\n      return (0 as Int32)\n    case On(lv)\n      return lv + ({k} as Int32)\n  end\n  return (0 as Int32)\nend\n")),
-        5 => ("wgsl_ast_must_record", format!("must record GpuHandle\n  id: UInt32\nend\nfunction badMust(take h: GpuHandle) returns GpuHandle\n  effects none\ndo\n  return h\nend\nfunction badMustId() returns UInt32\n  effects none\ndo\n  return ({k} as UInt32)\nend\n")),
+        5 => ("wgsl_ast_extern_fn", format!("extern function gpuHost(x: Int32) returns Int32\n  effects [ffi]\nfunction badExtern(x: Int32) returns Int32\n  effects [ffi]\ndo\n  return gpuHost(x + ({k} as Int32))\nend\n")),
         6 => ("wgsl_ast_direct_rec", format!("function badRec(n: Int32) returns Int32\n  effects none\ndo\n  if n <= (1 as Int32)\n    return ({k} as Int32)\n  end\n  return badRec(n - (1 as Int32))\nend\n")),
         _ => ("wgsl_ast_mutual_rec", format!("function badA(n: Int32) returns Int32\n  effects none\ndo\n  if n <= (0 as Int32)\n    return ({k} as Int32)\n  end\n  return badB(n - (1 as Int32))\nend\nfunction badB(n: Int32) returns Int32\n  effects none\ndo\n  if n <= (0 as Int32)\n    return (1 as Int32)\n  end\n  return badA(n - (1 as Int32))\nend\n")),
     };

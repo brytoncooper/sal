@@ -1,7 +1,7 @@
 use super::super::{EmitContext, EmitError, check_call_aliasing, unsupported};
 use super::st_checked::{
-    ST_FAULT_ARGS, ST_FAULT_GUARD, StHelper, StModuleTracker, TARGET, st_helper_name, st_int_width,
-    st_min_lit,
+    ST_FAULT_ARGS, ST_FAULT_GUARD, StHelper, StModuleTracker, TARGET, st_helper_name, st_ident,
+    st_int_width, st_min_lit,
 };
 use sal_core::ast::{BinOp, CallArg, Expr, Field, ParamMode, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
@@ -27,7 +27,7 @@ pub fn st_type(ty: &TypeExpr, ctx: &EmitContext) -> Result<String, EmitError> {
             "String" => Err(unsupported(TARGET, "String")),
             "Unit" => Err(unsupported(TARGET, "Unit value type")),
             other if ctx.records.contains_key(other) || ctx.choices.contains_key(other) => {
-                Ok(other.to_string())
+                Ok(st_ident(other))
             }
             other => Err(unsupported(TARGET, format!("type `{other}`"))),
         },
@@ -346,7 +346,7 @@ impl StExprCtx<'_, '_> {
         rendered.extend(edits);
         rendered.push(ST_FAULT_ARGS.to_string());
         let ret = st_return_type(&sig.ret, ctx)?;
-        Ok(self.call(callee, &rendered.join(", "), &ret))
+        Ok(self.call(&st_ident(callee), &rendered.join(", "), &ret))
     }
 
     // @sace-calls emit_st_call
@@ -374,7 +374,7 @@ impl StExprCtx<'_, '_> {
             }
             Expr::BoolLit(b, _) => Ok(if *b { "TRUE" } else { "FALSE" }.to_string()),
             Expr::StrLit(_, _) => Err(unsupported(TARGET, "String literal")),
-            Expr::Var(v, _) => Ok(v.clone()),
+            Expr::Var(v, _) => Ok(st_ident(v)),
             Expr::UnitWrap { expr, unit, .. } => {
                 let base = ctx
                     .units
@@ -420,9 +420,11 @@ impl StExprCtx<'_, '_> {
                 Ok(format!("NOT ({})", self.emit_st_expr(inner, Some(&b))?))
             }
             Expr::Binary { op, lhs, rhs, .. } => self.emit_st_binary(*op, lhs, rhs, expected),
-            Expr::FieldAccess { base, field, .. } => {
-                Ok(format!("{}.{field}", self.emit_st_expr(base, None)?))
-            }
+            Expr::FieldAccess { base, field, .. } => Ok(format!(
+                "{}.{}",
+                self.emit_st_expr(base, None)?,
+                st_ident(field)
+            )),
             Expr::Call { callee, args, .. } => self.emit_st_call(callee, args),
             Expr::MethodCall { method, .. } => {
                 Err(unsupported(TARGET, format!("method call `.{method}(...)`")))

@@ -7,9 +7,13 @@ mod rust_ops;
 #[path = "rust_runtime.rs"]
 mod rust_runtime;
 
-use super::{EmitContext, EmitError, check_not_must, unsupported};
-use rust_expr::{RsFnState, TARGET, emit_rs_expr, emit_rs_place, rs_type};
-use rust_ops::rs_int_lit_typed;
+use super::contracts::{lower_fn_contracts, stmts_always_returns};
+use super::{EmitContext, EmitError, unsupported};
+use rust_expr::{
+    RsFnState, TARGET, emit_rs_contract_checks, emit_rs_entry_contracts, emit_rs_expr,
+    emit_rs_place, emit_rs_return, rs_type,
+};
+use rust_ops::{rs_ident, rs_int_lit_typed};
 use rust_runtime::{RsUses, emit_rs_preamble};
 use sal_core::ast::{Expr, FnDecl, Item, MatchArm, ParamMode, Pattern, Stmt, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,22 +46,29 @@ fn emit_rs_match_arm(
         }
         Pattern::Variant { name, bindings } => {
             let (ch, variant) = ctx.resolve_variant_pattern(scr_ty, name, TARGET)?;
-            let cname = &ch.name;
+            let cname = rs_ident(&ch.name);
+            let vname = rs_ident(name);
             if variant.fields.is_empty() {
-                let _ = writeln!(out, "{pad}{cname}::{name} => {{");
+                let _ = writeln!(out, "{pad}{cname}::{vname} => {{");
             } else {
                 let mut pats = Vec::with_capacity(variant.fields.len());
                 for (bname, field) in bindings.iter().zip(variant.fields.iter()) {
+                    let rf = rs_ident(&field.name);
                     if bname == "_" {
-                        pats.push(format!("{}: _", field.name));
+                        pats.push(format!("{rf}: _"));
                     } else {
                         st.scalar_muts.remove(bname.as_str());
                         st.ref_records.remove(bname.as_str());
                         st.locals.insert(bname.clone(), field.ty.clone());
-                        pats.push(format!("{}: {bname}", field.name));
+                        let rb = rs_ident(bname);
+                        if rb == rf {
+                            pats.push(rf);
+                        } else {
+                            pats.push(format!("{rf}: {rb}"));
+                        }
                     }
                 }
-                let _ = writeln!(out, "{pad}{cname}::{name} {{ {} }} => {{", pats.join(", "));
+                let _ = writeln!(out, "{pad}{cname}::{vname} {{ {} }} => {{", pats.join(", "));
             }
         }
     }
@@ -97,6 +108,7 @@ fn emit_rs_match(
     Ok(())
 }
 
+// @sace-calls emit_rs_return
 fn emit_rs_stmt(
     out: &mut String,
     stmt: &Stmt,
@@ -109,10 +121,11 @@ fn emit_rs_stmt(
     match stmt {
         Stmt::Let { mutable, name, ty, value, .. } => {
             let m = if *mutable { "mut " } else { "" };
+            let rname = rs_ident(name);
             let rhs = emit_rs_expr(value, ty.as_ref(), ctx, st, uses)?;
             if let Some(t) = ty {
                 let t_rs = rs_type(t, ctx, uses)?;
-                let _ = writeln!(out, "{pad}let {m}{name}: {t_rs} = {rhs};");
+                let _ = writeln!(out, "{pad}let {m}{rname}: {t_rs} = {rhs};");
                 st.scalar_muts.remove(name.as_str());
                 st.ref_records.remove(name.as_str());
                 st.locals.insert(name.clone(), t.clone());
@@ -121,7 +134,7 @@ fn emit_rs_stmt(
                     .infer_expr_type(value, &st.locals)
                     .ok_or_else(|| unsupported(TARGET, format!("untyped local `{name}`")))?;
                 let _ = rs_type(&inferred, ctx, uses)?;
-                let _ = writeln!(out, "{pad}let {m}{name} = {rhs};");
+                let _ = writeln!(out, "{pad}let {m}{rname} = {rhs};");
                 st.scalar_muts.remove(name.as_str());
                 st.ref_records.remove(name.as_str());
                 st.locals.insert(name.clone(), inferred);
@@ -130,7 +143,9 @@ fn emit_rs_stmt(
         Stmt::Assign { target, value, .. } => {
             let target_ty = ctx.infer_expr_type(target, &st.locals);
             let lhs = match target {
-                Expr::Var(v, _) if st.ref_records.contains(v.as_str()) => format!("*{v}"),
+                Expr::Var(v, _) if st.ref_records.contains(v.as_str()) => {
+                    format!("*{}", rs_ident(v))
+                }
                 _ => emit_rs_place(target, ctx, st, uses)?,
             };
             let rhs = emit_rs_expr(value, target_ty.as_ref(), ctx, st, uses)?;
@@ -173,14 +188,9 @@ fn emit_rs_stmt(
             st.ref_records = saved_r;
             let _ = writeln!(out, "{pad}}}");
         }
-        Stmt::Return { value, .. } => match value {
-            Some(e) => {
-                let _ = writeln!(out, "{pad}return {};", emit_rs_expr(e, Some(st.ret_ty), ctx, st, uses)?);
-            }
-            None => {
-                let _ = writeln!(out, "{pad}return;");
-            }
-        },
+        Stmt::Return { value, .. } => {
+            emit_rs_return(out, value.as_ref(), indent, ctx, st, uses)?;
+        }
         Stmt::Expr { expr, .. } => {
             let _ = writeln!(out, "{pad}{};", emit_rs_expr(expr, None, ctx, st, uses)?);
         }
@@ -197,37 +207,51 @@ fn emit_rs_fn(
     ctx: &EmitContext,
     uses: &mut RsUses,
 ) -> Result<(), EmitError> {
+    // @sace-calls lower_fn_contracts
+    // @sace-calls stmts_always_returns
+    let lc = lower_fn_contracts(&f.contracts, "sal_old_", "sal_res");
     let mut params = Vec::with_capacity(f.sig.params.len());
     let mut state = RsFnState {
         scalar_muts: BTreeSet::new(),
         ref_records: BTreeSet::new(),
         locals: BTreeMap::new(),
         ret_ty: &f.sig.ret,
+        ensures: &lc.ensures,
     };
     for p in &f.sig.params {
         let t = rs_type(&p.ty, ctx, uses)?;
         let is_rec = ctx.is_record_type(&p.ty);
+        let pname = rs_ident(&p.name);
         state.locals.insert(p.name.clone(), p.ty.clone());
         match (p.mode, is_rec) {
             (ParamMode::Edit, true) => {
                 state.ref_records.insert(p.name.as_str());
-                params.push(format!("{}: &mut {t}", p.name));
+                params.push(format!("{pname}: &mut {t}"));
             }
             (ParamMode::Edit, false) => {
                 state.scalar_muts.insert(p.name.as_str());
-                params.push(format!("{}: &mut {t}", p.name));
+                params.push(format!("{pname}: &mut {t}"));
             }
             (ParamMode::Read, true) => {
                 state.ref_records.insert(p.name.as_str());
-                params.push(format!("{}: &{t}", p.name));
+                params.push(format!("{pname}: &{t}"));
             }
-            _ => params.push(format!("{}: {t}", p.name)),
+            _ => params.push(format!("{pname}: {t}")),
         }
     }
     let ret = rs_type(&f.sig.ret, ctx, uses)?;
-    let _ = writeln!(out, "pub fn {}({}) -> {ret} {{", f.sig.name, params.join(", "));
+    let _ = writeln!(out, "pub fn {}({}) -> {ret} {{", rs_ident(&f.sig.name), params.join(", "));
+    if !lc.requires.is_empty() || !lc.old_bindings.is_empty() {
+        emit_rs_entry_contracts(out, &lc, ctx, &mut state, uses)?;
+    }
     for s in &f.body {
         emit_rs_stmt(out, s, 4, ctx, &mut state, uses)?;
+    }
+    if ctx.resolve_base(&f.sig.ret) == &TypeExpr::named("Unit")
+        && !lc.ensures.is_empty()
+        && !stmts_always_returns(&f.body)
+    {
+        emit_rs_contract_checks(out, &lc.ensures, 4, ctx, &state, uses)?;
     }
     out.push_str("}\n\n");
     Ok(())
@@ -239,27 +263,49 @@ pub fn emit(items: &[&Item], ctx: &EmitContext) -> Result<String, EmitError> {
     for &item in items {
         match item {
             Item::Unit(u) => {
-                let _ = writeln!(body, "pub type {} = {};", u.name, rs_type(&u.base, ctx, &mut uses)?);
+                let _ = writeln!(
+                    body,
+                    "pub type {} = {};",
+                    rs_ident(&u.name),
+                    rs_type(&u.base, ctx, &mut uses)?
+                );
             }
             Item::Record(r) => {
-                check_not_must(r, TARGET)?;
-                let _ = writeln!(body, "#[derive(Debug, Clone, PartialEq)]\npub struct {} {{", r.name);
+                let _ = writeln!(
+                    body,
+                    "#[derive(Debug, Clone, PartialEq)]\npub struct {} {{",
+                    rs_ident(&r.name)
+                );
                 for f in &r.fields {
-                    let _ = writeln!(body, "    pub {}: {},", f.name, rs_type(&f.ty, ctx, &mut uses)?);
+                    let _ = writeln!(
+                        body,
+                        "    pub {}: {},",
+                        rs_ident(&f.name),
+                        rs_type(&f.ty, ctx, &mut uses)?
+                    );
                 }
                 body.push_str("}\n\n");
             }
             Item::Choice(c) => {
-                let _ = writeln!(body, "#[derive(Debug, Clone, PartialEq)]\npub enum {} {{", c.name);
+                let _ = writeln!(
+                    body,
+                    "#[derive(Debug, Clone, PartialEq)]\npub enum {} {{",
+                    rs_ident(&c.name)
+                );
                 for v in &c.variants {
+                    let vname = rs_ident(&v.name);
                     if v.fields.is_empty() {
-                        let _ = writeln!(body, "    {},", v.name);
+                        let _ = writeln!(body, "    {vname},");
                     } else {
                         let mut fs = Vec::with_capacity(v.fields.len());
                         for f in &v.fields {
-                            fs.push(format!("{}: {}", f.name, rs_type(&f.ty, ctx, &mut uses)?));
+                            fs.push(format!(
+                                "{}: {}",
+                                rs_ident(&f.name),
+                                rs_type(&f.ty, ctx, &mut uses)?
+                            ));
                         }
-                        let _ = writeln!(body, "    {} {{ {} }},", v.name, fs.join(", "));
+                        let _ = writeln!(body, "    {vname} {{ {} }},", fs.join(", "));
                     }
                 }
                 body.push_str("}\n\n");

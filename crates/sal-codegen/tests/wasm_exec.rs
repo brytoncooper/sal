@@ -130,3 +130,65 @@ end
         );
     }
 }
+
+#[test]
+fn extern_bool_uses_i32_abi_in_wasm() {
+    let src = r#"
+extern function hostGate(enabled: Bool, level: Int) returns Bool
+
+function runGate(enabled: Bool, level: Int) returns Int
+  effects [ffi]
+do
+  let ok: Bool = hostGate(enabled, level)
+  if ok and ok == true
+    return 100
+  end
+  return 0
+end
+"#;
+    let module = check_sal(src);
+    let artifact = compile_module_wasm(&module).expect("compile extern bool wasm");
+    let sections = parse_wasm_sections(&artifact.bytes);
+    assert!(sections.iter().any(|(id, _)| *id == 2), "expected WASM import section");
+
+    if node_available() {
+        let tmp = common::TempDir::new("wasm_extern_bool");
+        let wasm_path = tmp.path().join("mod.wasm");
+        let loader_path = tmp.path().join("loader.mjs");
+        let runner_path = tmp.path().join("run.mjs");
+        std::fs::write(&wasm_path, &artifact.bytes).expect("write wasm");
+        std::fs::write(&loader_path, &artifact.js_loader).expect("write loader");
+        let runner = format!(
+            "import fs from 'node:fs';
+             import {{ instantiateSal }} from 'file://{}';
+             const bytes = fs.readFileSync('{}');
+             const seen = [];
+             const hostGate = (enabled, level) => {{
+               if (typeof enabled !== 'number') throw new Error('expected i32 number bool param, got ' + typeof enabled);
+               if (typeof level !== 'bigint') throw new Error('expected i64 bigint param');
+               seen.push([enabled, level]);
+               if (enabled === 1 && level > 10n) return 7;
+               return enabled === 1 && level === 5n;
+             }};
+             const loaded = await instantiateSal(bytes, {{ env: {{ hostGate }} }});
+             if (loaded.runGate(1, 20) !== 100n) throw new Error('expected 100 for truthy i32');
+             if (loaded.runGate(1, 5) !== 100n) throw new Error('expected 100 for JS boolean true');
+             if (loaded.runGate(1, 2) !== 0n) throw new Error('expected 0 for JS boolean false');
+             if (loaded.runGate(0, 20) !== 0n) throw new Error('expected 0 when disabled');
+             if (seen.length !== 4 || seen[0][0] !== 1 || seen[3][0] !== 0) throw new Error('unexpected param log');
+",
+            loader_path.display(),
+            wasm_path.display()
+        );
+        std::fs::write(&runner_path, runner).expect("write runner");
+        let out = std::process::Command::new("node")
+            .arg(&runner_path)
+            .output()
+            .expect("run node");
+        assert!(
+            out.status.success(),
+            "node extern bool test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

@@ -161,7 +161,7 @@ const ALL_EMIT_TARGETS: [EmitTarget; 7] = [
 
 pub fn generate_emit_unsupported_case(rng: &mut Rng) -> EmitUnsupportedCase {
     const CASES: [(&str, &str); 5] = [
-        ("must_record", "must record Permit\n  id: Int\nend\n"),
+        ("generic_result", "record Outcome\n  res: Result<Int, Int>\nend\n"),
         (
             "generic_pool_id",
             "record NodeHolder\n  pool: Pool<Int>\n  root: Id<Int>\nend\n",

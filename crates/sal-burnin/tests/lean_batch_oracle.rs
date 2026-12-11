@@ -308,7 +308,7 @@ function probePool(pool: Int, first: Int, second: Int, probe: Int) returns Int e
   if probe == 5 return sal_rt_pool_get(pool, current) end
   if probe == 7 return sal_rt_pool_alloc(pool, first) end
  end
- if sal_rt_pool_get(pool, original) == 0 and sal_rt_pool_is_live(pool, original) == 0
+ if sal_rt_pool_is_live(pool, original) == 0
   return -2
  end
  return -3

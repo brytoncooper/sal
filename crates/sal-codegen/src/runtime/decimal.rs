@@ -12,7 +12,7 @@ thread_local! {
     static THREAD_DEC_KEEP: RefCell<BTreeSet<i64>> = const { RefCell::new(BTreeSet::new()) };
 }
 
-fn set_arith_error_flag() {
+pub(crate) fn set_arith_error_flag() {
     LAST_ARITH_ERROR.with(|flag| flag.set(true));
 }
 
@@ -381,17 +381,19 @@ pub extern "C" fn sal_rt_bytes_push(handle: i64, byte: i64) -> i64 {
     })
 }
 
-/// Return the byte (`0..=255`) at `idx` in a `Bytes` handle, or `-1` if out of bounds/invalid.
+/// Return the byte (`0..=255`) at `idx` in a `Bytes` handle, trapping (sticky error + `-1`) if out of bounds or invalid.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_rt_bytes_get(handle: i64, idx: i64) -> i64 {
     let Ok(i) = usize::try_from(idx) else {
+        set_arith_error_flag();
         return -1;
     };
     with_state(|st| {
-        st.bytes
-            .get(&handle)
-            .and_then(|buf| buf.get(i))
-            .map_or(-1, |&b| i64::from(b))
+        let Some(&b) = st.bytes.get(&handle).and_then(|buf| buf.get(i)) else {
+            set_arith_error_flag();
+            return -1;
+        };
+        i64::from(b)
     })
 }
 

@@ -1,6 +1,7 @@
 use super::const_eval::{
     check_const_int_for_type, check_float_literal, check_int_literal, check_try_expr,
 };
+use super::builtins::check_builtin_variant_var;
 use super::table;
 use super::{FnChecker, MAX_CHECK_DEPTH};
 use crate::ast::{BinOp, Expr, Span, TypeExpr, UnaryOp};
@@ -12,15 +13,22 @@ fn check_binary_operands(
     rhs: &Expr,
     num_hint: Option<&TypeExpr>,
 ) -> Option<(TypeExpr, TypeExpr)> {
-    let lhs_untyped = lhs.is_untyped_numeric();
-    let rhs_untyped = rhs.is_untyped_numeric();
-    if num_hint.is_none() && lhs_untyped && !rhs_untyped {
+    fn needs_expected_hint(expr: &Expr) -> bool {
+        expr.is_untyped_numeric()
+            || matches!(expr, Expr::Var(n, _) if n == "None")
+            || matches!(expr, Expr::Call { callee, .. } if matches!(callee.as_str(), "None" | "Ok" | "Err"))
+    }
+    let lhs_needs_hint = needs_expected_hint(lhs);
+    let rhs_needs_hint = needs_expected_hint(rhs);
+    if num_hint.is_none() && lhs_needs_hint && !rhs_needs_hint {
         let rt = checker.check_expr(rhs)?;
         let lt = checker.check_expr_expected(lhs, Some(&rt))?;
         Some((lt, rt))
     } else {
         let lt = checker.check_expr_expected(lhs, num_hint)?;
-        let r_hint = if checker.table.is_numeric_type(&lt) {
+        let r_hint = if checker.table.is_numeric_type(&lt)
+            || matches!(&lt, TypeExpr::Generic { name, .. } if name == "Option" || name == "Result")
+        {
             Some(&lt)
         } else {
             num_hint
@@ -124,14 +132,22 @@ impl<'a> FnChecker<'a> {
         name: &str,
         span: Span,
         allow_move_must: bool,
+        expected: Option<&TypeExpr>,
     ) -> Option<TypeExpr> {
         if let Some(b) = self.locals.get(name).cloned() {
             if self.moved_ids.contains(&b.id) {
-                self.push(span, format!("use of moved value `{name}` (previously consumed via `take`)"), None);
+                self.push(
+                    span,
+                    format!("use of moved value `{name}` (previously consumed via `take`)"),
+                    None,
+                );
             } else if self.table.is_must_type(&b.ty) && !(allow_move_must && b.is_must) {
                 self.push(
                     span,
-                    format!("cannot copy or read linear `must` value `{name}: {}` without `take` or `return`", b.ty),
+                    format!(
+                        "cannot copy or read linear `must` value `{name}: {}` without `take` or `return`",
+                        b.ty
+                    ),
                     Some(format!("transfer `{name}` with `take {name}` or `return {name}`")),
                 );
             }
@@ -142,6 +158,10 @@ impl<'a> FnChecker<'a> {
         }
         if name == "Unit" {
             return Some(TypeExpr::unit());
+        }
+        // @sace-calls check_builtin_variant_var
+        if let Some(res) = check_builtin_variant_var(self, name, span, expected) {
+            return res;
         }
         self.push(span, format!("unknown identifier `{name}`"), None);
         None
@@ -278,7 +298,11 @@ impl<'a> FnChecker<'a> {
         expected: Option<&TypeExpr>,
     ) -> Option<TypeExpr> {
         if self.depth >= MAX_CHECK_DEPTH {
-            self.push(expr.span(), format!("maximum expression nesting depth ({MAX_CHECK_DEPTH}) exceeded"), None);
+            self.push(
+                expr.span(),
+                format!("maximum expression nesting depth ({MAX_CHECK_DEPTH}) exceeded"),
+                None,
+            );
             return None;
         }
         self.depth += 1;
@@ -287,22 +311,37 @@ impl<'a> FnChecker<'a> {
             Expr::FloatLit(_, raw, span) => check_float_literal(self, raw, false, *span, expected),
             Expr::BoolLit(_, _) => Some(TypeExpr::named("Bool")),
             Expr::StrLit(_, _) => Some(TypeExpr::named("String")),
-            Expr::Var(name, span) => self.check_var(name, *span, false),
+            Expr::Var(name, span) => self.check_var(name, *span, false, expected),
             Expr::UnitWrap { expr, unit, span } => self.check_unit_wrap(expr, unit, *span),
             Expr::Cast { expr, ty, span } => self.check_cast(expr, ty, *span),
-            Expr::Unary { op, expr: inner, span } => self.check_unary(expr, *op, inner, *span, expected),
-            Expr::Binary { op, lhs, rhs, span } => check_binary_expr(self, expr, *op, lhs, rhs, *span, expected),
+            Expr::Unary {
+                op,
+                expr: inner,
+                span,
+            } => self.check_unary(expr, *op, inner, *span, expected),
+            Expr::Binary { op, lhs, rhs, span } => {
+                check_binary_expr(self, expr, *op, lhs, rhs, *span, expected)
+            }
             Expr::FieldAccess { base, field, span } => self.check_field_access(base, field, *span),
-            Expr::Call { callee, args, span } => self.check_call(callee, args, *span),
-            Expr::MethodCall { receiver, method, args, span } => self.check_method_call(receiver, method, args, *span),
+            Expr::Call { callee, args, span } => self.check_call(callee, args, *span, expected),
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+            } => self.check_method_call(receiver, method, args, *span),
             Expr::Old { expr, span } => {
                 if !self.in_ensures {
-                    self.push(*span, "`old(...)` is only allowed inside `ensures` contract clauses", None);
+                    self.push(
+                        *span,
+                        "`old(...)` is only allowed inside `ensures` contract clauses",
+                        None,
+                    );
                 }
                 self.check_expr_expected(expr, expected)
             }
             Expr::Try { expr, span } => {
-                let ty = check_try_expr(self, expr, *span);
+                let ty = check_try_expr(self, expr, *span, expected);
                 self.check_no_unconsumed_must(*span);
                 ty
             }
