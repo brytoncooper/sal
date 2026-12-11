@@ -143,19 +143,24 @@ fn unify_branch_types(
 ) -> Option<TypeExpr> {
     let mut result: Option<TypeExpr> = None;
     for (ty, span) in types {
-        match &result {
-            _ if is_never(&ty) => {}
-            None => result = Some(ty),
-            Some(prev) if checker.table.types_equal(prev, &ty) => {}
-            Some(prev) => {
-                checker.push(
-                    span,
-                    format!("`{keyword}` expression branches have mismatched types: `{prev}` and `{ty}`"),
-                    Some("make every branch produce the same type".to_string()),
-                );
-                return None;
-            }
-        }
+        // Branches join to the wider type in either order (`Fn` / `FnOnce`, effect subsets).
+        // @sace-calls type_join
+        let joined = match &result {
+            _ if is_never(&ty) => continue,
+            None => ty,
+            Some(prev) => match checker.table.type_join(prev, &ty) {
+                Some(joined) => joined,
+                None => {
+                    checker.push(
+                        span,
+                        format!("`{keyword}` expression branches have mismatched types: `{prev}` and `{ty}`"),
+                        Some("make every branch produce the same type".to_string()),
+                    );
+                    return None;
+                }
+            },
+        };
+        result = Some(joined);
     }
     Some(result.unwrap_or_else(|| TypeExpr::named(NEVER)))
 }

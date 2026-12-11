@@ -103,6 +103,7 @@ impl Mono {
                 _ => Kind::Other,
             },
             TypeExpr::Array { elem, size } => Kind::Array(canon(elem), *size),
+            TypeExpr::Fn { .. } => Kind::Other,
         }
     }
 

@@ -1,6 +1,9 @@
 #[path = "sal_interp_call.rs"]
 mod call;
 
+#[path = "sal_interp_closures.rs"]
+mod closures;
+
 #[path = "sal_interp_poly.rs"]
 mod poly;
 
@@ -28,10 +31,12 @@ impl<'a> Interpreter<'a> {
         // @sace-calls negate
         // @sace-calls base_type
         // @sace-calls binary
-        // @sace-calls call
+        // @sace-calls call, method_call
         // @sace-calls bit_not
         // @sace-calls branch_value
         // @sace-calls match_value
+        // @sace-calls closure_expr
+        // @sace-calls alloc_frame_id
         self.step()?;
         Ok(match expr {
             Expr::IntLit(n, _) => int_literal(*n, hint),
@@ -111,8 +116,10 @@ impl<'a> Interpreter<'a> {
                 if let Some(val) = frame.old_snapshots.get(&key) {
                     return val.clone().map_err(Exit::from);
                 }
+                let id = self.alloc_frame_id();
                 return self.expr(
                     &mut Frame {
+                        id,
                         scopes: vec![frame.old.clone()],
                         subst: frame.subst.clone(),
                         ..Frame::default()
@@ -129,7 +136,8 @@ impl<'a> Interpreter<'a> {
             Expr::Match { scrutinee, arms, .. } => return self.match_value(frame, scrutinee, arms, hint),
             // @sace-calls array_lit
             Expr::ArrayLit { elements, .. } => return self.array_lit(frame, elements, hint),
-            Expr::MethodCall { .. } => Err(runtime("unbound host method")),
+            Expr::MethodCall { receiver, method, args, .. } => return self.method_call(frame, receiver, method, args, hint),
+            Expr::Closure { .. } | Expr::CallExpr { .. } => return self.closure_expr(frame, expr, hint),
         }?)
     }
     /// Without an expected array type, element 0 types the rest (as in the checker).

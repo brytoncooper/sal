@@ -5,7 +5,7 @@ use super::heap::Heap;
 use super::ops::{make_int, type_name, type_of};
 use super::{Eval, EvalOutcome, EvalValue, SalFault, Value, runtime};
 use sal_core::{ContractClause, Expr, FnDecl, Item, Module, Pattern, Stmt, TypeExpr};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Bindings = BTreeMap<String, Value>;
 type Types = BTreeMap<String, TypeExpr>;
@@ -36,6 +36,8 @@ impl Exit {
 
 #[derive(Default)]
 struct Frame {
+    /// Unique activation id from `Interpreter::alloc_frame_id` (never reused).
+    id: u64,
     scopes: Vec<Bindings>,
     old: Bindings,
     /// `old(...)` values (or entry faults) captured at function entry.
@@ -96,6 +98,10 @@ pub(super) struct Interpreter<'a> {
     fuel: u64,
     depth: usize,
     heap: Heap,
+    /// Last id handed out to a frame activation or single-use closure (monotonic).
+    next_frame_id: u64,
+    /// Single-use closure ids already called.
+    consumed_once: BTreeSet<u64>,
 }
 
 impl<'a> Interpreter<'a> {
@@ -116,12 +122,7 @@ impl<'a> Interpreter<'a> {
         if entry.sig.params.len() != args.len() {
             return Err(format!("incorrect arity for entry function {entry_fn}"));
         }
-        let mut interpreter = Self {
-            module,
-            fuel,
-            depth: 0,
-            heap: Heap::default(),
-        };
+        let mut interpreter = Self { module, fuel, depth: 0, heap: Heap::default(), next_frame_id: 0, consumed_once: BTreeSet::new() };
         // @sace-calls value_from_host
         // @sace-calls value_to_host
         let args = args
@@ -172,7 +173,7 @@ impl<'a> Interpreter<'a> {
         let types = f.sig.params.iter().map(|p| (p.name.clone(), p.ty.substitute(&subst))).collect();
         let ret = f.sig.ret.substitute(&subst);
         let mut frame =
-            Frame { old: params.clone(), scopes: vec![params], old_snapshots: BTreeMap::new(), ret: Some(ret.clone()), subst, types };
+            Frame { id: self.alloc_frame_id(), old: params.clone(), scopes: vec![params], old_snapshots: BTreeMap::new(), ret: Some(ret.clone()), subst, types };
         for clause in &f.contracts {
             if let ContractClause::Requires(expr, _) = clause
                 && !boolean(
@@ -210,7 +211,7 @@ impl<'a> Interpreter<'a> {
                                 old_stack.push(&arg.expr);
                             }
                         }
-                        Expr::MethodCall { receiver, args, .. } => {
+                        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
                             for arg in args.iter().rev() {
                                 old_stack.push(&arg.expr);
                             }
@@ -220,7 +221,8 @@ impl<'a> Interpreter<'a> {
                         | Expr::FloatLit(..)
                         | Expr::BoolLit(..)
                         | Expr::StrLit(..)
-                        | Expr::Var(..) => {}
+                        | Expr::Var(..)
+                        | Expr::Closure { .. } => {}
                         // Contract branches are single value expressions.
                         Expr::If { cond, then_body, else_body, .. } => {
                             old_stack.push(cond);
@@ -239,6 +241,7 @@ impl<'a> Interpreter<'a> {
         // @sace-calls contract_fault
         // @sace-calls block
         // @sace-calls stmt_value
+        // @sace-calls alloc_frame_id
         let value = match self.block(&mut frame, &f.body, &ret, Bindings::new()) {
             Ok(value) => value.unwrap_or(Value::Unit),
             Err(Exit::Return(value)) => value,

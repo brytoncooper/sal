@@ -389,3 +389,52 @@ end
         "{wgsl}",
     );
 }
+
+/// Validates `wgsl` with Naga when `SAL_NAGA_BIN` or a `naga` on `PATH` runs.
+fn naga_validate_if_available(wgsl: &str) {
+    let bin = std::env::var("SAL_NAGA_BIN").unwrap_or_else(|_| "naga".to_string());
+    if !std::process::Command::new(&bin).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let dir = common::TempDir::new("wgsl_idents_naga");
+    let path = dir.path().join("idents.wgsl");
+    std::fs::write(&path, wgsl).expect("write WGSL");
+    let out = std::process::Command::new(&bin).arg(&path).output().expect("spawn naga");
+    assert!(out.status.success(), "naga rejected:\n{wgsl}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// SEAM-7: pure Core32 Mode A closures (`read`, `edit` and empty captures, `twice` forwarding)
+/// specialize into `__sal_closure_<n>` / `__sal_ho_<n>` with `__sal_k*` parameters, and WGSL
+/// reserves `_` and every `__`-prefixed name: each is escaped injectively, user names included.
+#[test]
+fn escapes_reserved_double_underscore_names_of_mode_a_closures() {
+    let wgsl = check_and_emit("\
+function apply(x: Int32, f: Fn(Int32) returns Int32) returns Int32\n  return f(x)\nend\n\
+function twice(x: Int32, f: Fn(Int32) returns Int32) returns Int32\n  return apply(apply(x, f), f)\nend\n\
+function sal_esc__sal_closure_0(x: Int32) returns Int32\n  return x\nend\n\
+record Pt\n  __v: Int32\nend\n\
+function pick(__p: Pt) returns Int32\n  let __w: Int32 = __p.__v\n  let __w: Int32 = __w + 1\n  return __w\nend\n\
+function run(k: Int32) returns Int32\n  let scale: Int32 = k + 3\n  var acc: Int32 = 0\n\
+  let scaled = apply(k, function(v: Int32) returns Int32 do\n    return v * scale\n  end)\n\
+  let counted = apply(k, function(v: Int32) returns Int32 do\n    acc = acc + v + 1\n    return acc\n  end)\n\
+  let bumped = apply(k, function(v: Int32) returns Int32 do\n    return v + 7\n  end)\n\
+  let fwd = twice(k, function(v: Int32) returns Int32 do\n    acc = acc + 1\n    return v * 2 + scale\n  end)\n\
+  return scaled + counted + bumped + fwd + acc + sal_esc__sal_closure_0(k) + pick(Pt(__v: k))\nend\n");
+    let is_reserved = |t: &&str| t.starts_with("__") || *t == "_";
+    let reserved: Vec<&str> = wgsl.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(is_reserved).collect();
+    assert!(reserved.is_empty(), "reserved WGSL identifiers {reserved:?}:\n{wgsl}");
+    for needle in [
+        "fn sal_esc__sal_closure_0(scale: i32, v: i32) -> i32 {",
+        "fn sal_esc__sal_closure_1(acc: ptr<function, i32>, v: i32) -> i32 {",
+        "fn sal_esc__sal_closure_2(v: i32) -> i32 {",
+        "fn sal_esc__sal_ho_0(x: i32, sal_esc__sal_k1_0: i32) -> i32 {",
+        "return sal_esc__sal_closure_1(sal_esc__sal_k1_0, x);",
+        "fn sal_escsal_esc__sal_closure_0(x: i32) -> i32 {",
+        "    sal_esc__v: i32,",
+        "fn pick(sal_esc__p: Pt) -> i32 {",
+        "let sal_esc__w_sal1: i32 = sal_add_i32(sal_esc__w, 1);",
+    ] {
+        assert!(wgsl.contains(needle), "missing `{needle}`:\n{wgsl}");
+    }
+    naga_validate_if_available(&wgsl);
+}

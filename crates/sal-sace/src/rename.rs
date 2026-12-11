@@ -1,8 +1,10 @@
 //! Scope- and syntax-aware identifier renaming for SAL symbol bodies.
 
 mod body;
+mod closure;
 
 use body::scan_body_tokens;
+use closure::{at_fn_type, fn_value_decls, is_shadowed, scan_fn_type_tail, scan_param, skip_effects};
 use sal_core::{Span, Token, TokenKind, tokenize};
 
 const MAX_TYPE_NESTING: usize = 128;
@@ -24,6 +26,11 @@ struct RenameCursor<'a> {
     namespace: Vec<String>,
     /// `>` closers still owed to enclosing type-argument lists after a `>>` token.
     pending_gt: usize,
+    /// One frame per enclosing function, test or closure: each local's name, block depth
+    /// and whether it holds a function value (and so shadows same-named callees).
+    scopes: Vec<Vec<(String, usize, bool)>>,
+    /// Functions declared in this body to return `Fn` / `FnOnce`: a call yields a function value.
+    fn_returning: Vec<String>,
     hits: Vec<Hit>,
 }
 
@@ -87,10 +94,19 @@ fn skip_line_breaks(cur: &mut RenameCursor<'_>) {
     }
 }
 
-/// Consumes an identifier or qualified `a::b::name` path, recording a rename hit.
+/// Consumes a value-position identifier or `a::b::name` path, recording a rename hit unless
+/// a local function value shadows it.
+// @sace-calls consume_path
+fn consume_ident(cur: &mut RenameCursor<'_>, rename: bool) {
+    consume_path(cur, rename, true);
+}
+
+/// Consumes an identifier or qualified path, recording a rename hit; in a type position
+/// (`value_position` false) local values never shadow the name.
 // @sace-calls path_end
 // @sace-calls rename_target
-fn consume_ident(cur: &mut RenameCursor<'_>, rename: bool) {
+// @sace-calls is_shadowed
+fn consume_path(cur: &mut RenameCursor<'_>, rename: bool, value_position: bool) {
     let span = cur.tokens.get(cur.idx).map_or(Span::default(), |t| t.span);
     if !matches!(cur_kind(cur), TokenKind::Ident(_)) {
         return;
@@ -106,7 +122,9 @@ fn consume_ident(cur: &mut RenameCursor<'_>, rename: bool) {
         bump_tok(cur);
     }
     // @sace-calls rename_target
-    if rename && let Some(replacement) = rename_target(cur, &path) {
+    // @sace-calls is_shadowed
+    let shadowed = value_position && is_shadowed(cur, &path);
+    if rename && !shadowed && let Some(replacement) = rename_target(cur, &path) {
         cur.hits.push(Hit { span, text: path, replacement });
     }
 }
@@ -148,14 +166,20 @@ fn take_type_close(cur: &mut RenameCursor<'_>) {
 // @sace-calls at_type_param
 // @sace-calls at_type_close
 // @sace-calls take_type_close
+// @sace-calls at_fn_type
+// @sace-calls scan_fn_type_tail
 fn scan_type_expr(cur: &mut RenameCursor<'_>, depth: usize) {
     if depth >= MAX_TYPE_NESTING {
         return;
     }
-    // Type parameters shadow any same-named top-level item.
-    let rename = !at_type_param(cur);
-    consume_ident(cur, rename);
-    if *cur_kind(cur) == TokenKind::Lt {
+    // Type parameters shadow any same-named top-level item; `Fn(` is syntax, never a symbol.
+    let fn_type = at_fn_type(cur);
+    let rename = !at_type_param(cur) && !fn_type;
+    // @sace-calls consume_path
+    consume_path(cur, rename, false);
+    if fn_type {
+        scan_fn_type_tail(cur, depth);
+    } else if *cur_kind(cur) == TokenKind::Lt {
         bump_tok(cur);
         while !at_type_close(cur) && *cur_kind(cur) != TokenKind::Eof {
             let start = cur.idx;
@@ -192,11 +216,8 @@ fn scan_typed_field_list(cur: &mut RenameCursor<'_>) {
         ) {
             bump_tok(cur);
         }
-        consume_ident(cur, false); // parameter or variant field name
-        if *cur_kind(cur) == TokenKind::Colon {
-            bump_tok(cur);
-            scan_type_expr(cur, 0);
-        }
+        // @sace-calls scan_param
+        scan_param(cur);
         skip_line_breaks(cur);
         if *cur_kind(cur) == TokenKind::Comma {
             bump_tok(cur);
@@ -225,20 +246,8 @@ fn scan_fn_header(cur: &mut RenameCursor<'_>, top_level: bool) {
         scan_type_expr(cur, 0);
     }
     skip_line_breaks(cur);
-    if *cur_kind(cur) == TokenKind::Effects {
-        bump_tok(cur);
-        if *cur_kind(cur) == TokenKind::NoneKw {
-            bump_tok(cur);
-        } else if *cur_kind(cur) == TokenKind::LBracket {
-            bump_tok(cur);
-            while !matches!(cur_kind(cur), TokenKind::RBracket | TokenKind::Eof) {
-                bump_tok(cur);
-            }
-            if *cur_kind(cur) == TokenKind::RBracket {
-                bump_tok(cur);
-            }
-        }
-    }
+    // @sace-calls skip_effects
+    skip_effects(cur);
 }
 
 fn scan_type_decl_block(cur: &mut RenameCursor<'_>, kind: &TokenKind) {
@@ -326,8 +335,10 @@ fn scan_sal_items(cur: &mut RenameCursor<'_>) {
             TokenKind::Ident(word) if word == "test" && matches!(ahead_kind(cur, 1), TokenKind::Str(_)) => {
                 bump_tok(cur); // `test`
                 bump_tok(cur); // test name: never a symbol reference
+                cur.scopes.push(Vec::new());
                 // @sace-calls scan_body_tokens
                 scan_body_tokens(cur, false);
+                cur.scopes.pop();
             }
             TokenKind::Unit => {
                 bump_tok(cur);
@@ -354,8 +365,10 @@ fn scan_sal_items(cur: &mut RenameCursor<'_>) {
             }
             // @sace-calls scan_body_tokens
             TokenKind::Function => {
+                cur.scopes.push(Vec::new()); // the parameters, then the body's locals
                 scan_fn_header(cur, true);
                 scan_body_tokens(cur, true);
+                cur.scopes.pop();
             }
             _ => scan_body_tokens(cur, false),
         }
@@ -370,6 +383,7 @@ fn scan_sal_items(cur: &mut RenameCursor<'_>) {
 ///
 /// Renames only top-level symbol references (types, unit wraps, call/constructor callees)
 /// and, when `is_definition` is true, top-level declaration headers matching `old_name`.
+// @sace-calls fn_value_decls
 pub fn rename_sal_body(
     body: &str,
     old_name: &str,
@@ -388,6 +402,8 @@ pub fn rename_sal_body(
         is_definition,
         namespace: Vec::new(),
         pending_gt: 0,
+        scopes: Vec::new(),
+        fn_returning: fn_value_decls(&tokens),
         hits: Vec::new(),
     };
     scan_sal_items(&mut cur);

@@ -2,6 +2,8 @@ import SAL.Oracle.BatchPool
 import SAL.Oracle.BatchCheckerProofs
 import SAL.Oracle.BatchMustProofs
 import SAL.Oracle.BatchPolicyProofs
+import SAL.Oracle.BatchClosures
+import SAL.Oracle.BatchSuspend
 
 /-!
 Line protocol (space-separated, decimal integer tokens):
@@ -25,6 +27,14 @@ Static checkers (each answers `OK:1` or a fault; see the `SAL.Oracle.Batch*` mod
 * `policy_list strict|hybrid <kex>:<sig> ...`: negotiation, `OK:<kex>:<sig>` or
   `downgradeRejected`.
 
+Phase 1.1.3 closure and suspension models (`SAL.Oracle.BatchClosures`, `BatchLedger`,
+`BatchSuspend`, bound to `SAL.Phase1.ClosuresModel` and `SAL.Phase1.SuspendPoly`):
+* `capture <mode> <must> <mutable> <escapes> <aliasedEdit>`, `captures <mode>:<closure>:<loc> ...`:
+  capture rules, faults `linearCapture`, `immutableEdit`, `aliasConflict`, `captureEscape`.
+* `must_ledger <r> <action> ...`: `mustStep` replay, `OK:<holder code>` or `illegalTransfer`.
+* `inst_sig <ho> <cb>`, `well_signed <caller> <ho> <cb>`: signature masks, faults
+  `suspendViolation`, `effectViolation`.
+
 Decimal values use mantissa,scale, comparisons use -1/0/1, and booleans use 0/1.
 Each input line produces one OK:value or FAULT:kind line. Malformed lines yield invalidQuery.
 -/
@@ -41,6 +51,11 @@ private def runLine (line : String) : String :=
     | "effect" :: args => effectQuery args
     | "policy" :: args => policyQuery args
     | "policy_list" :: args => policyListQuery args
+    | "capture" :: args => captureQuery args
+    | "captures" :: args => capturesQuery args
+    | "must_ledger" :: args => mustLedgerQuery args
+    | "inst_sig" :: args => instSigQuery args
+    | "well_signed" :: args => wellSignedQuery args
     | _ => numeric tokens
   match result with
   | .ok value => s!"OK:{value}"

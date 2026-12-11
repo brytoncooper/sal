@@ -3,7 +3,7 @@
 //! unification against explicit type arguments, the contextual type and argument types.
 
 use super::SymbolTable;
-use crate::ast::{ChoiceVariant, Field, FnSig, ParamMode, TypeExpr, is_type_param_name};
+use crate::ast::{ChoiceVariant, EffectSet, Field, FnParamType, FnSig, ParamMode, TypeExpr, is_type_param_name};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Arity of a built-in generic type constructor; `None` for non-built-ins.
@@ -84,6 +84,11 @@ impl SymbolTable {
                 arity_ok && args.iter().all(|a| self.is_valid_type_in(a, scope))
             }
             TypeExpr::Array { elem, size } => *size != 0 && self.is_valid_type_in(elem, scope),
+            TypeExpr::Fn { params, ret, effects, .. } => {
+                params.iter().all(|p| self.is_valid_type_in(&p.ty, scope))
+                    && self.is_valid_type_in(ret, scope)
+                    && effects.effects.iter().all(|e| EffectSet::is_valid_effect(e))
+            }
         }
     }
 
@@ -96,7 +101,7 @@ impl SymbolTable {
                 let params = self.decl_type_params(name)?;
                 (params.len() == args.len()).then(|| (name.clone(), bind_params(params, args)))
             }
-            TypeExpr::Array { .. } => None,
+            TypeExpr::Array { .. } | TypeExpr::Fn { .. } => None,
         }
     }
 
@@ -136,6 +141,27 @@ impl SymbolTable {
             TypeExpr::named(name)
         } else {
             TypeExpr::Generic { name: name.to_string(), args: params.iter().map(TypeExpr::named).collect() }
+        }
+    }
+
+    /// `ty` with `Int64` / `Float64` spelled as their canonical `Int` / `Float` everywhere,
+    /// including inside function types (parameter modes, effects and `once` are kept; the
+    /// effect set is already ordered).
+    #[must_use]
+    // @sace-calls canonical_type_name
+    pub fn canon_type(ty: &TypeExpr) -> TypeExpr {
+        match ty {
+            TypeExpr::Named(name) => TypeExpr::Named(Self::canonical_type_name(name).to_string()),
+            TypeExpr::Generic { name, args } => {
+                TypeExpr::Generic { name: name.clone(), args: args.iter().map(Self::canon_type).collect() }
+            }
+            TypeExpr::Array { elem, size } => TypeExpr::Array { elem: Box::new(Self::canon_type(elem)), size: *size },
+            TypeExpr::Fn { params, ret, effects, once } => TypeExpr::Fn {
+                params: params.iter().map(|p| FnParamType { mode: p.mode, ty: Self::canon_type(&p.ty) }).collect(),
+                ret: Box::new(Self::canon_type(ret)),
+                effects: effects.clone(),
+                once: *once,
+            },
         }
     }
 }
@@ -189,6 +215,18 @@ impl Infer {
             }
             (TypeExpr::Array { elem: pe, size: ps }, TypeExpr::Array { elem: ae, size: asz }) => {
                 ps == asz && self.unify(table, pe, ae)
+            }
+            // Function types unify slot by slot (same modes); the actual effects must stay
+            // within the pattern's and a single-use `FnOnce` only fits a `FnOnce` pattern.
+            (
+                TypeExpr::Fn { params: pp, ret: pr, effects: pe, once: po },
+                TypeExpr::Fn { params: ap, ret: ar, effects: ae, once: ao },
+            ) => {
+                pp.len() == ap.len()
+                    && pp.iter().zip(ap).all(|(p, a)| p.mode == a.mode && self.unify(table, &p.ty, &a.ty))
+                    && self.unify(table, pr, ar)
+                    && ae.is_subset_of(pe)
+                    && (!*ao || *po)
             }
             _ => table.types_equal(pattern, actual),
         }

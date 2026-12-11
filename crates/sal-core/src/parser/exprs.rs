@@ -1,5 +1,5 @@
 use super::{ParseError, Parser};
-use crate::ast::{BinOp, CallArg, Expr, Span, UnaryOp};
+use crate::ast::{BinOp, Expr, Span, UnaryOp};
 use crate::lexer::TokenKind;
 
 pub(super) const UNARY_PRECEDENCE: u8 = 10;
@@ -20,72 +20,6 @@ pub(super) fn binary_precedence(op: BinOp) -> u8 {
 }
 
 impl Parser {
-    fn parse_args(&mut self) -> Result<Vec<CallArg>, ParseError> {
-        self.consume(&TokenKind::LParen, "`(`")?;
-        self.paren_depth += 1;
-        let mut args = Vec::new();
-        let mut max_h = 0_usize;
-        self.skip_newlines();
-        if !matches!(self.peek_kind(), TokenKind::RParen) {
-            loop {
-                self.skip_newlines();
-                let sp = self.peek().span;
-                let has_prefix_mode = matches!(
-                    self.peek_kind(),
-                    TokenKind::Read | TokenKind::Edit | TokenKind::Take
-                );
-                let mut mode = self.take_mode();
-
-                // Named arg: `field: expr` or `field: take expr`
-                let name = if matches!(self.peek_kind(), TokenKind::Ident(_))
-                    && self
-                        .tokens
-                        .get(self.pos + 1)
-                        .is_some_and(|t| t.kind == TokenKind::Colon)
-                {
-                    let (n, _) = self.expect_ident("argument name")?;
-                    self.advance(); // `:`
-                    self.skip_newlines();
-                    if matches!(
-                        self.peek_kind(),
-                        TokenKind::Read | TokenKind::Edit | TokenKind::Take
-                    ) {
-                        if has_prefix_mode {
-                            return self.err("duplicate parameter mode qualifier in named argument");
-                        }
-                        mode = self.take_mode();
-                    }
-                    Some(n)
-                } else {
-                    None
-                };
-
-                let expr = self.parse_expr()?;
-                max_h = max_h.max(self.last_expr_height);
-                args.push(CallArg {
-                    mode,
-                    name,
-                    expr,
-                    span: sp,
-                });
-                self.skip_newlines();
-                if matches!(self.peek_kind(), TokenKind::Comma) {
-                    self.advance();
-                    self.skip_newlines();
-                    if matches!(self.peek_non_newline_kind(), TokenKind::RParen) {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-        self.paren_depth = self.paren_depth.saturating_sub(1);
-        self.consume(&TokenKind::RParen, "`)`")?;
-        self.last_expr_height = max_h;
-        Ok(args)
-    }
-
     /// `[e0, e1, ...]`; newlines and a trailing comma are allowed inside the brackets.
     fn parse_array_lit(&mut self) -> Result<Expr, ParseError> {
         let span = self.consume(&TokenKind::LBracket, "`[`")?;
@@ -113,6 +47,7 @@ impl Parser {
     // @sace-calls parse_match_expr
     // @sace-calls parse_array_lit
     // @sace-calls qualified_tail
+    // @sace-calls parse_args
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         match self.peek_kind().clone() {
             TokenKind::Int(n) => {
@@ -186,6 +121,8 @@ impl Parser {
                 expr
             }
             TokenKind::LBracket => self.parse_array_lit(),
+            // @sace-calls parse_closure
+            TokenKind::Function => self.parse_closure(),
             TokenKind::LParen => {
                 self.advance();
                 self.paren_depth += 1;
@@ -225,28 +162,14 @@ impl Parser {
         let mut height = self.last_expr_height;
         loop {
             match self.peek_kind() {
-                TokenKind::Dot => {
-                    let sp = self.advance().span;
-                    let (field, _) = self.expect_ident("field or method name")?;
-                    if matches!(self.peek_kind(), TokenKind::LParen) {
-                        let args = self.parse_args()?;
-                        height = height.max(self.last_expr_height).saturating_add(1);
-                        self.check_depth(self.depth.saturating_add(height))?;
-                        expr = Expr::MethodCall {
-                            receiver: Box::new(expr),
-                            method: field,
-                            args,
-                            span: sp,
-                        };
-                    } else {
-                        height = height.saturating_add(1);
-                        self.check_depth(self.depth.saturating_add(height))?;
-                        expr = Expr::FieldAccess {
-                            base: Box::new(expr),
-                            field,
-                            span: sp,
-                        };
-                    }
+                // Suffix bodies live in out-of-line helpers so this frame, which sits on
+                // every nested-parenthesis recursion, stays small (see the depth tests).
+                // @sace-calls parse_dot_suffix
+                TokenKind::Dot => expr = self.parse_dot_suffix(expr, &mut height)?,
+                // @sace-calls at_indirect_call
+                // @sace-calls parse_indirect_call
+                TokenKind::LParen if self.at_indirect_call(&expr) => {
+                    expr = self.parse_indirect_call(expr, &mut height)?;
                 }
                 TokenKind::As => {
                     height = height.saturating_add(1);

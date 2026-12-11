@@ -121,6 +121,7 @@ impl<'a> ModuleCtx<'a> {
             }
             // Arrays are inline values (not opaque handles): their decimals are kept per frame.
             TypeExpr::Array { elem, .. } => self.mentions_decimal(elem, opaque, seen),
+            TypeExpr::Fn { .. } => false,
         }
     }
 
@@ -176,6 +177,12 @@ impl<'a> ModuleCtx<'a> {
                 }
             }
             TypeExpr::Array { elem, size } => MirType::Array(Box::new(self.resolve_at(elem, depth)?), *size),
+            TypeExpr::Fn { .. } => {
+                return Err(MirError::Lower {
+                    function: "<types>".to_string(),
+                    message: "function types are unsupported in SAL-MIR lowering".to_string(),
+                });
+            }
         })
     }
 }

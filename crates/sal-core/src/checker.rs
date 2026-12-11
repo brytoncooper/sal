@@ -1,7 +1,11 @@
 mod builtins;
 mod calls;
+mod closure_rules;
+mod closure_taint;
+mod closures;
 mod const_eval;
 mod ctors;
+mod fn_types;
 mod decls;
 mod generic_calls;
 mod handles;
@@ -224,6 +228,11 @@ pub(super) struct FnChecker<'a> {
     pub(super) handle_aliases: BTreeMap<u64, BTreeSet<u64>>,
     /// Storage borrowed by slice temporaries in the arguments of the calls being checked.
     pub(super) temp_borrows: Vec<(String, u64)>,
+    /// Function-typed locals holding `edit` captures, by binding id, with the captured storage.
+    pub(super) closure_edits: BTreeMap<u64, slices::SliceBorrow>,
+    /// Exclusive accesses the next checked call makes before its arguments (the callee's own
+    /// `edit` captures when calling through a closure).
+    pub(super) call_seed: Vec<alias::PlaceAccess>,
 }
 
 impl<'a> FnChecker<'a> {
@@ -276,6 +285,8 @@ fn check_fn(f: &FnDecl, table: &SymbolTable, diags: &mut Vec<Diagnostic>) {
         slice_borrows: BTreeMap::new(),
         handle_aliases: BTreeMap::new(),
         temp_borrows: Vec::new(),
+        closure_edits: BTreeMap::new(),
+        call_seed: Vec::new(),
     };
     // @sace-calls link_handle_params
     checker.link_handle_params();

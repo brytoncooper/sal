@@ -9,10 +9,10 @@
 
 use super::EmitError;
 use super::common::unsupported;
-use super::p111_walk::Node;
+use super::p111_walk::node_types;
 use super::p112::{DEC_HASH, HashUse, walk_fn};
 use sal_mir::mir::{MirArg, MirExpr, MirExprKind, MirFunction, MirModule, MirStmt, MirType};
-use sal_core::ast::{Expr, Item, Module, Stmt, TypeExpr};
+use sal_core::ast::{Item, Module, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `sal_rt_hash_init` / `sal_rt_hash_mix`: the structural-hash mixing externs.
@@ -68,12 +68,15 @@ fn mentions_secret(ty: &TypeExpr) -> bool {
         TypeExpr::Named(_) => false,
         TypeExpr::Generic { name, args } => name == "Secret" || args.iter().any(mentions_secret),
         TypeExpr::Array { elem, .. } => mentions_secret(elem),
+        TypeExpr::Fn { params, ret, .. } => params.iter().any(|p| mentions_secret(&p.ty)) || mentions_secret(ret),
     }
 }
 
-/// The first `Secret<T>` written in a declaration, signature, `let`, or cast of `module`.
+/// The first `Secret<T>` written in a declaration, signature, `let`, cast, call type argument,
+/// or closure signature (closure bodies included) of `module`.
 // @sace-calls walk_fn
 // @sace-calls mentions_secret
+// @sace-calls node_types
 fn find_secret(module: &Module) -> Option<String> {
     let mut found: Option<String> = None;
     let mut note = |ty: &TypeExpr| {
@@ -89,7 +92,7 @@ fn find_secret(module: &Module) -> Option<String> {
             Item::ExternFn(sig) => sig.params.iter().map(|p| &p.ty).chain([&sig.ret]).for_each(&mut note),
             Item::Fn(f) => {
                 f.sig.params.iter().map(|p| &p.ty).chain([&f.sig.ret]).for_each(&mut note);
-                walk_fn(f, &mut |node| if let Node::Stmt(Stmt::Let { ty: Some(ty), .. }) | Node::Expr(Expr::Cast { ty, .. }) = node { note(ty) });
+                walk_fn(f, &mut |node| node_types(node).into_iter().for_each(&mut note));
             }
             Item::Interface(_) | Item::Test(_) => {}
         }

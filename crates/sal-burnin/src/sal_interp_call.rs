@@ -4,6 +4,7 @@
 //! containers, and plain runtime builtins.
 
 use super::super::{Bindings, Flow, Frame, Interpreter};
+use super::closures::{return_closures, sync_closures};
 use crate::sal_interp::ops::{type_name, type_of};
 use crate::sal_interp::{Value, runtime};
 use sal_core::ast::{CallArg, FnSig, Param};
@@ -26,6 +27,9 @@ impl Interpreter<'_> {
     // @sace-calls array_set
     // @sace-calls assert_eq
     // @sace-calls instance
+    // @sace-calls call_local_closure
+    // @sace-calls sync_closures
+    // @sace-calls return_closures
     pub(super) fn call(
         &mut self,
         frame: &mut Frame,
@@ -37,6 +41,9 @@ impl Interpreter<'_> {
         // Type arguments written in a generic body (`listNew<a>()`) name this instantiation's.
         let type_args: Vec<TypeExpr> = type_args.iter().map(|ty| ty.substitute(&frame.subst)).collect();
         let type_args = type_args.as_slice();
+        if let Some(result) = self.call_local_closure(frame, name, args) {
+            return result;
+        }
         for item in &self.module.items {
             match item {
                 Item::Record(record) if record.name == name => {
@@ -58,8 +65,10 @@ impl Interpreter<'_> {
                     }
                 }
                 Item::Fn(f) if f.sig.name == name => {
-                    let (values, subst) = self.generic_args(frame, &f.sig, args, type_args, hint)?;
-                    let (value, params) = self.invoke(f, values, subst)?;
+                    let (mut values, subst) = self.generic_args(frame, &f.sig, args, type_args, hint)?;
+                    sync_closures(frame, &mut values);
+                    let (mut value, mut params) = self.invoke(f, values, subst)?;
+                    return_closures(frame, args, &f.sig.params, &mut params, None, &mut value);
                     for (arg, param) in args.iter().zip(&f.sig.params) {
                         if param.mode == ParamMode::Edit {
                             *frame.place(&arg.expr)? = params
@@ -288,6 +297,18 @@ impl Interpreter<'_> {
             out.insert(field.name.clone(), value);
         }
         Ok(out)
+    }
+    /// `receiver.method(args)` calls the closure the record field `receiver.method` holds,
+    /// exactly like `(receiver.method)(args)`; any other method is an unbound host method. A
+    /// place receiver is only peeked here, so every receiver is evaluated once, by the call.
+    // @sace-calls closure_expr
+    pub(super) fn method_call(&mut self, frame: &mut Frame, receiver: &Expr, method: &str, args: &[CallArg], hint: Option<&TypeExpr>) -> Flow {
+        let span = receiver.span();
+        let field = Expr::FieldAccess { base: Box::new(receiver.clone()), field: method.to_string(), span };
+        if receiver.root_var().is_some() && !matches!(frame.place(&field), Ok(Value::Closure(_))) {
+            return Err(runtime("unbound host method").into());
+        }
+        self.closure_expr(frame, &Expr::CallExpr { callee: Box::new(field), args: args.to_vec(), span }, hint)
     }
 }
 

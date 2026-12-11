@@ -58,7 +58,7 @@ fn push_expr_children<'e>(expr: &'e Expr, stack: &mut Vec<OldWalk<'e>>) {
         | Expr::Old { expr: inner, .. } => children.push(OldWalk::Expr(inner)),
         Expr::Binary { lhs, rhs, .. } => children.extend([OldWalk::Expr(lhs), OldWalk::Expr(rhs)]),
         Expr::Call { args, .. } => children.extend(args.iter().map(|arg| OldWalk::Expr(&arg.expr))),
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
             children.push(OldWalk::Expr(receiver));
             children.extend(args.iter().map(|arg| OldWalk::Expr(&arg.expr)));
         }
@@ -71,7 +71,12 @@ fn push_expr_children<'e>(expr: &'e Expr, stack: &mut Vec<OldWalk<'e>>) {
             children.extend(arms.iter().flat_map(|arm| arm.body.iter()).map(OldWalk::Stmt));
         }
         Expr::ArrayLit { elements, .. } => children.extend(elements.iter().map(OldWalk::Expr)),
-        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) | Expr::Var(..) => {}
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::Var(..)
+        | Expr::Closure { .. } => {}
     }
     stack.extend(children.into_iter().rev());
 }

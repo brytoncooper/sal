@@ -1,5 +1,5 @@
 use super::stmt::{MatchArm, Stmt};
-use super::types::{ParamMode, Span, TypeExpr};
+use super::types::{EffectSet, Param, ParamMode, Span, TypeExpr};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -147,6 +147,21 @@ pub enum Expr {
         elements: Vec<Expr>,
         span: Span,
     },
+    /// Anonymous checked closure: `function(a: T, ...) returns R [effects [...]] do ... end`.
+    /// `ret_type` and `effects` are boxed so `Expr` stays 80 bytes (parser recursion depth).
+    Closure {
+        params: Vec<Param>,
+        ret_type: Box<TypeExpr>,
+        effects: Box<EffectSet>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    /// Indirect call through an arbitrary closure-valued expression (`makeAdder(1)(2)`, `r.cb(x)`).
+    CallExpr {
+        callee: Box<Expr>,
+        args: Vec<CallArg>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -168,7 +183,9 @@ impl Expr {
             | Self::Try { span: s, .. }
             | Self::If { span: s, .. }
             | Self::Match { span: s, .. }
-            | Self::ArrayLit { span: s, .. } => *s,
+            | Self::ArrayLit { span: s, .. }
+            | Self::Closure { span: s, .. }
+            | Self::CallExpr { span: s, .. } => *s,
         }
     }
 

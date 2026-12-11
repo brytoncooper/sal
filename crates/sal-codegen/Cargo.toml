@@ -11,4 +11,5 @@ sal-mir.workspace = true
 sal-native.workspace = true
 
 [dev-dependencies]
+sal-burnin = { path = "../sal-burnin" }
 sal-core.workspace = true

@@ -49,6 +49,7 @@ impl SymbolTable {
                 }
             }
             TypeExpr::Array { elem, .. } => vec![elem.as_ref().clone()],
+            TypeExpr::Fn { .. } => Vec::new(),
         }
     }
 
@@ -80,6 +81,9 @@ impl SymbolTable {
             TypeExpr::Named(n) if is_type_param_name(n) => table.linear_params.contains(n),
             TypeExpr::Named(n) | TypeExpr::Generic { name: n, .. } => table.records.get(n).is_some_and(|r| r.is_must),
             TypeExpr::Array { .. } => false,
+            // Only a single-use `FnOnce` (it captured a `must` value by `take`) must be consumed;
+            // an ordinary reusable `Fn` may be dropped or invoked any number of times.
+            TypeExpr::Fn { once, .. } => *once,
         }) != Walk::NotFound
     }
 
@@ -98,10 +102,14 @@ impl SymbolTable {
         }) != Walk::NotFound
     }
 
-    /// An opaque lowercase type parameter is reachable.
+    /// An opaque lowercase type parameter is reachable, including through the parameter and
+    /// result types of a function type (`Fn(a) returns b` mentions `a` and `b`). Only this
+    /// query looks inside `Fn`: a function value physically holds no values of its signature
+    /// types, so linearity, taint and containment stay with its captured environment.
     // @sace-calls walk_types
     pub fn contains_type_param(&self, ty: &TypeExpr) -> bool {
-        self.walk_types(ty, |_, cur| cur.is_type_param()) != Walk::NotFound
+        self.walk_types(ty, |_, cur| cur.is_type_param() || matches!(cur, TypeExpr::Fn { .. } if cur.has_type_param()))
+            != Walk::NotFound
     }
 
     /// A value of `ty` physically contains a value of the type named `name` (phantom
@@ -115,11 +123,17 @@ impl SymbolTable {
     /// A shared heap handle (`String`, `Bytes`, a container or `Own<T>`) is reachable, so a
     /// copy of the value aliases the same storage. Truncated walks conservatively hold one.
     // @sace-calls walk_types
+    // @sace-calls holds_heap_handle
     pub(super) fn holds_heap_handle(&self, ty: &TypeExpr) -> bool {
-        self.walk_types(ty, |_, cur| match cur {
+        self.walk_types(ty, |table, cur| match cur {
             TypeExpr::Named(n) => matches!(n.as_str(), "String" | "Bytes"),
             TypeExpr::Generic { name, .. } => matches!(name.as_str(), "List" | "Map" | "Set" | "Queue" | "Pool" | "Own"),
             TypeExpr::Array { .. } => false,
+            // A function type exposes only its signature: handles flow through its parameters
+            // and result. Captured environments are tracked by `closure_rules` escape checks.
+            TypeExpr::Fn { params, ret, .. } => {
+                params.iter().any(|p| table.holds_heap_handle(&p.ty)) || table.holds_heap_handle(ret)
+            }
         }) != Walk::NotFound
     }
 
@@ -130,6 +144,10 @@ impl SymbolTable {
             TypeExpr::Named(n) => n == "StrSlice",
             TypeExpr::Generic { name, args } => name == "Slice" || args.iter().any(Self::contains_slice),
             TypeExpr::Array { elem, .. } => Self::contains_slice(elem),
+            // Only a returned view would outlive the call (and is rejected as ill-formed); a
+            // `read` view parameter is fine. A closure that captures a view is rejected at
+            // its escape sites by `closure_rules`.
+            TypeExpr::Fn { ret, .. } => Self::contains_slice(ret),
         }
     }
 

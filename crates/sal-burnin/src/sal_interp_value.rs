@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use sal_core::ast::Param;
+use sal_core::{Stmt, TypeExpr};
 use super::EvalValue;
 use super::heap::Heap;
-use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Value {
@@ -33,6 +36,49 @@ pub(super) enum Value {
     Own(OwnBox),
     /// `StrSlice`: a borrowed byte view of a `String` (the checker keeps it non-escaping).
     StrSlice(Vec<u8>),
+    /// A closure value; copying it deep-copies its captured environment.
+    Closure(Box<Closure>),
+}
+
+/// A closure: captured values, shared code, and single-use state. `Clone` deep-copies the
+/// environment (mutable value semantics); the code is immutable and shared, and so is the
+/// single-use id, so every copy of a `FnOnce` closure shares its one call.
+#[derive(Clone)]
+pub(super) struct Closure {
+    /// Captured outer values by name.
+    pub(super) env: BTreeMap<String, Value>,
+    /// Outer names captured by `edit` (assigned, or passed as `edit`, inside the body).
+    pub(super) edits: Vec<String>,
+    pub(super) code: Arc<ClosureCode>,
+    /// Single-use (`FnOnce`) id: calling any copy records it in the interpreter's spent set,
+    /// and a second call traps.
+    pub(super) once_id: Option<u64>,
+    /// Unique (never reused) id of the frame activation that created a non-escaping closure:
+    /// calls made from that frame (or through call arguments and captures) write its `edit`
+    /// captures back to the frame. Cleared when the closure escapes through a return.
+    pub(super) origin: Option<u64>,
+}
+
+/// Closures compare by captured state and code. `origin` and `once_id` are interpreter
+/// bookkeeping, never part of a closure's value, so they cannot make equality depend on
+/// which activation or allocation produced a closure.
+impl PartialEq for Closure {
+    fn eq(&self, other: &Self) -> bool {
+        self.env == other.env
+            && self.edits == other.edits
+            && self.code == other.code
+            && self.once_id.is_some() == other.once_id.is_some()
+    }
+}
+
+/// The code of a closure, with the generic instantiation and static types it was created in.
+#[derive(PartialEq)]
+pub(super) struct ClosureCode {
+    pub(super) params: Vec<Param>,
+    pub(super) body: Vec<Stmt>,
+    pub(super) ret: TypeExpr,
+    pub(super) subst: BTreeMap<String, TypeExpr>,
+    pub(super) types: BTreeMap<String, TypeExpr>,
 }
 
 static UNIT: Value = Value::Unit;
@@ -124,6 +170,10 @@ impl OwnBox {
 
     pub(super) fn get(&self) -> &Value {
         self.0.as_deref().unwrap_or(&UNIT)
+    }
+
+    pub(super) fn get_mut(&mut self) -> Option<&mut Value> {
+        self.0.as_deref_mut()
     }
 
     pub(super) fn into_inner(mut self) -> Value {

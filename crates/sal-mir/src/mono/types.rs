@@ -26,6 +26,7 @@ impl Mono {
     // @sace-calls option_instance
     // @sace-calls result_instance
     // @sace-calls ty
+    // @sace-calls fn_family
     pub(crate) fn lower_ty(&mut self, ty: &TypeExpr) -> MonoResult<TypeExpr> {
         let ty = canon(ty);
         Ok(match &ty {
@@ -43,6 +44,7 @@ impl Mono {
                 },
             },
             TypeExpr::Array { elem, size } => TypeExpr::Array { elem: Box::new(self.lower_ty(elem)?), size: *size },
+            TypeExpr::Fn { .. } => named(&self.fn_family(&ty)?),
         })
     }
 

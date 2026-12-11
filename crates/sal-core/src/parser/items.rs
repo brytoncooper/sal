@@ -11,10 +11,13 @@ impl Parser {
         pub fn parse_type(&mut self) -> Result<TypeExpr, ParseError> {
         // @sace-calls consume_type_close
         // @sace-calls qualified_tail
+        // @sace-calls parse_fn_type
         self.enter_depth()?;
         let (name, _) = self.expect_ident("type name")?;
         let name = self.qualified_tail(name)?;
-        let res = if matches!(self.peek_kind(), TokenKind::Lt) {
+        let res = if (name == "Fn" || name == "FnOnce") && matches!(self.peek_kind(), TokenKind::LParen) {
+            self.parse_fn_type(name == "FnOnce")?
+        } else if matches!(self.peek_kind(), TokenKind::Lt) {
             self.advance();
             if name == "Array" {
                 let elem = self.parse_type()?;
@@ -74,7 +77,7 @@ impl Parser {
         Ok(res)
     }
 
-        fn parse_effects(&mut self) -> Result<EffectSet, ParseError> {
+    pub(super) fn parse_effects(&mut self) -> Result<EffectSet, ParseError> {
         if matches!(self.peek_kind(), TokenKind::NoneKw) {
             self.advance();
             return Ok(EffectSet::none());
@@ -105,16 +108,9 @@ impl Parser {
         Ok(EffectSet { effects })
     }
 
-    fn parse_signature(&mut self) -> Result<FnSig, ParseError> {
-        if matches!(self.peek_kind(), TokenKind::Ident(w) if w == "fn") {
-            return self.err(
-                "SAL uses `function name(...) returns Type do ... end` — use `function` instead of `fn`",
-            );
-        }
-        let span = self.consume(&TokenKind::Function, "`function`")?;
-        let (name, _) = self.expect_ident("function name")?;
-        // @sace-calls parse_type_params
-        let type_params = self.parse_type_params()?;
+    /// `(mode name: Type, ...)` parameters of a declaration or closure. Each mode defaults
+    /// to `read`; newlines and a trailing comma are allowed inside the parentheses.
+    pub(super) fn parse_params(&mut self) -> Result<Vec<Param>, ParseError> {
         self.consume(&TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
         self.skip_newlines();
@@ -144,6 +140,21 @@ impl Parser {
             }
         }
         self.consume(&TokenKind::RParen, "`)`")?;
+        Ok(params)
+    }
+
+    // @sace-calls parse_params
+    fn parse_signature(&mut self) -> Result<FnSig, ParseError> {
+        if matches!(self.peek_kind(), TokenKind::Ident(w) if w == "fn") {
+            return self.err(
+                "SAL uses `function name(...) returns Type do ... end` — use `function` instead of `fn`",
+            );
+        }
+        let span = self.consume(&TokenKind::Function, "`function`")?;
+        let (name, _) = self.expect_ident("function name")?;
+        // @sace-calls parse_type_params
+        let type_params = self.parse_type_params()?;
+        let params = self.parse_params()?;
 
         let ret = if matches!(self.peek_non_newline_kind(), TokenKind::Returns) {
             self.skip_newlines();

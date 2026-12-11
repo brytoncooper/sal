@@ -10,11 +10,11 @@
 
 #![forbid(unsafe_code)]
 
+use sal_core::ast::{ContractClause, Expr, FnDecl, Item, TypeExpr};
 use super::EmitError;
 use super::common::unsupported;
-use super::p111_walk::{Node, walk_expr, walk_stmts};
+use super::p111_walk::{Node, node_types, walk_expr, walk_stmts};
 use super::p112_views::VIEW_CALLS;
-use sal_core::ast::{ContractClause, Expr, FnDecl, Item, Stmt, TypeExpr};
 
 /// The structural-hash runtime primitives monomorphization declares as externs.
 const HASH_FNS: [&str; 3] = ["sal_rt_hash_init", "sal_rt_hash_mix", DEC_HASH];
@@ -46,6 +46,9 @@ fn heap_type(ty: &TypeExpr) -> Option<&TypeExpr> {
         TypeExpr::Generic { name, .. } if HEAP_TYPES.contains(&name.as_str()) => Some(ty),
         TypeExpr::Generic { args, .. } => args.iter().find_map(heap_type),
         TypeExpr::Named(n) if n == "StrSlice" => Some(ty),
+        // Closures lower to Mode A specializations or defunctionalized choices before emission
+        // (no heap-allocated environment), so only the types in the `Fn` signature can count.
+        TypeExpr::Fn { params, ret, .. } => params.iter().find_map(|p| heap_type(&p.ty)).or_else(|| heap_type(ret)),
         TypeExpr::Named(_) => None,
         TypeExpr::Array { elem, .. } => heap_type(elem),
     }
@@ -56,6 +59,7 @@ fn has_view(ty: &TypeExpr) -> bool {
     match ty {
         TypeExpr::Generic { name, args } => name == "Slice" || args.iter().any(has_view),
         TypeExpr::Named(_) => false,
+        TypeExpr::Fn { params, ret, .. } => params.iter().any(|p| has_view(&p.ty)) || has_view(ret),
         TypeExpr::Array { elem, .. } => has_view(elem),
     }
 }
@@ -82,10 +86,12 @@ pub(super) fn walk_fn(f: &FnDecl, visit: &mut dyn FnMut(Node<'_>)) {
     }
 }
 
-/// Fail-closed check of the calls, `let` annotations and casts inside `f`'s body and contracts
-/// (`views`: whether `Slice<T>` lowers, so an unannotated `let s = asSlice(a)` is caught too).
+/// Fail-closed check of the calls and written types (`let` annotations, casts, call type
+/// arguments, closure signatures) inside `f`'s body and contracts (`views`: whether `Slice<T>`
+/// lowers, so an unannotated `let s = asSlice(a)` is caught too).
 // @sace-calls check_type
 // @sace-calls walk_fn
+// @sace-calls node_types
 fn check_fn(f: &FnDecl, target: &'static str, views: bool) -> Result<(), EmitError> {
     let mut found: Result<(), EmitError> = Ok(());
     walk_fn(f, &mut |node| {
@@ -93,17 +99,13 @@ fn check_fn(f: &FnDecl, target: &'static str, views: bool) -> Result<(), EmitErr
             return;
         }
         found = match node {
-            Node::Stmt(Stmt::Let { ty: Some(ty), .. }) | Node::Expr(Expr::Cast { ty, .. }) => check_type(ty, target, views),
-            Node::Expr(Expr::Call { callee, type_args, .. }) => {
-                if HEAP_CALLS.contains(&callee.as_str()) {
-                    Err(unsupported(target, format!("`{callee}`: {HEAP_WHY}")))
-                } else if !views && VIEW_CALLS.contains(&callee.as_str()) {
-                    Err(unsupported(target, format!("`{callee}`: borrowed Slice views")))
-                } else {
-                    type_args.iter().try_for_each(|ty| check_type(ty, target, views))
-                }
+            Node::Expr(Expr::Call { callee, .. }) if HEAP_CALLS.contains(&callee.as_str()) => {
+                Err(unsupported(target, format!("`{callee}`: {HEAP_WHY}")))
             }
-            _ => Ok(()),
+            Node::Expr(Expr::Call { callee, .. }) if !views && VIEW_CALLS.contains(&callee.as_str()) => {
+                Err(unsupported(target, format!("`{callee}`: borrowed Slice views")))
+            }
+            _ => node_types(node).into_iter().try_for_each(|ty| check_type(ty, target, views)),
         };
     });
     found

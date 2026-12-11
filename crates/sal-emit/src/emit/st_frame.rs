@@ -97,13 +97,16 @@ pub struct StFrame {
 }
 
 /// A source name: rejects the emitter's reserved names, then registers it case-insensitively.
+/// A name with `__` (IEC forbids it), such as the monomorphizer's `__sal_k1_0` capture
+/// parameter, is sanitized first; a clash with the sanitized spelling is still rejected.
 // @sace-calls st_reserved
 // @sace-calls st_register_unique
 fn source_name(seen: &mut BTreeSet<String>, raw: &str, kind: &str) -> Result<String, EmitError> {
-    if st_reserved(raw) {
+    let name = if raw.contains("__") { st_sanitize(raw) } else { raw.to_string() };
+    if st_reserved(raw) || st_reserved(&name) {
         return Err(unsupported(TARGET, format!("reserved ST name `{raw}`")));
     }
-    st_register_unique(seen, raw, kind)
+    st_register_unique(seen, &name, kind)
 }
 
 /// A fresh name for a synthetic local: its sanitized spelling, suffixed until unused.

@@ -54,7 +54,12 @@ pub(super) fn var_uses(e: &Expr, name: &str) -> usize {
         Expr::Binary { lhs, rhs, .. } => var_uses(lhs, name) + var_uses(rhs, name),
         Expr::ArrayLit { elements, .. } => elements.iter().map(|x| var_uses(x, name)).sum(),
         Expr::Call { args, .. } => args.iter().map(|a| var_uses(&a.expr, name)).sum(),
-        Expr::MethodCall { .. } | Expr::Try { .. } | Expr::If { .. } | Expr::Match { .. } => 2,
+        Expr::MethodCall { .. }
+        | Expr::Try { .. }
+        | Expr::If { .. }
+        | Expr::Match { .. }
+        | Expr::Closure { .. }
+        | Expr::CallExpr { .. } => 2,
     }
 }
 

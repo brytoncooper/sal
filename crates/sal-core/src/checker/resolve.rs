@@ -116,11 +116,11 @@ fn own_name(namespace: &[String], name: &str) -> String {
     if name.contains("::") { name.to_string() } else { qualify(namespace, name) }
 }
 
-struct Resolver<'a> {
+pub(super) struct Resolver<'a> {
     index: &'a NameIndex,
     namespace: Vec<String>,
     /// Parameters and bindings seen so far; they shadow declarations.
-    locals: BTreeSet<String>,
+    pub(super) locals: BTreeSet<String>,
     symbol: String,
     span: Span,
     diags: Vec<Diagnostic>,
@@ -130,7 +130,6 @@ impl Resolver<'_> {
     // @sace-calls is_builtin_name
     // @sace-calls lookup_scope
     fn name(&mut self, name: &mut String, span: Span, lookup: Lookup) {
-        // @sace-calls lookup_scope
         if name.contains("::") {
             if let Some(scope) = self.index.lookup_scope(name, lookup)
                 && scope.visibility == Visibility::Private
@@ -163,7 +162,7 @@ impl Resolver<'_> {
     }
 
     // @sace-calls is_builtin_generic
-    fn ty(&mut self, ty: &mut TypeExpr) {
+    pub(super) fn ty(&mut self, ty: &mut TypeExpr) {
         match ty {
             // Lowercase opaque type parameters are never namespace-qualified.
             TypeExpr::Named(name) if crate::ast::is_type_param_name(name) => {}
@@ -175,6 +174,10 @@ impl Resolver<'_> {
                 args.iter_mut().for_each(|arg| self.ty(arg));
             }
             TypeExpr::Array { elem, .. } => self.ty(elem),
+            TypeExpr::Fn { params, ret, .. } => {
+                params.iter_mut().for_each(|p| self.ty(&mut p.ty));
+                self.ty(ret);
+            }
         }
     }
 
@@ -192,7 +195,8 @@ impl Resolver<'_> {
         match expr {
             Expr::Var(name, span) if !self.locals.contains(name.as_str()) => self.name(name, *span, Lookup::Value),
             Expr::Call { callee, args, span, type_args } => {
-                self.name(callee, *span, Lookup::Callee);
+                // A function-valued local shadows every declaration of the same name.
+                if !self.locals.contains(callee.as_str()) { self.name(callee, *span, Lookup::Callee); }
                 type_args.iter_mut().for_each(|ty| self.ty(ty));
                 args.iter_mut().for_each(|arg| self.expr(&mut arg.expr));
             }
@@ -212,7 +216,7 @@ impl Resolver<'_> {
                 self.expr(lhs);
                 self.expr(rhs);
             }
-            Expr::MethodCall { receiver, args, .. } => {
+            Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
                 self.expr(receiver);
                 args.iter_mut().for_each(|arg| self.expr(&mut arg.expr));
             }
@@ -226,7 +230,13 @@ impl Resolver<'_> {
                 self.arms(arms);
             }
             Expr::ArrayLit { elements, .. } => elements.iter_mut().for_each(|e| self.expr(e)),
-            Expr::Var(..) | Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) => {}
+            // @sace-calls closure_expr
+            Expr::Closure { params, ret_type, body, .. } => self.closure_expr(params, ret_type, body),
+            Expr::Var(..)
+            | Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..) => {}
         }
     }
 
@@ -251,7 +261,7 @@ impl Resolver<'_> {
         self.locals = saved;
     }
 
-    fn stmts(&mut self, stmts: &mut [Stmt]) {
+    pub(super) fn stmts(&mut self, stmts: &mut [Stmt]) {
         for stmt in stmts {
             match stmt {
                 Stmt::Let { name, ty, value, .. } => {
@@ -356,6 +366,7 @@ impl Resolver<'_> {
                 self.private_types_in(elem, out);
                 return;
             }
+            TypeExpr::Fn { params, ret, .. } => return params.iter().map(|p| &p.ty).chain([ret.as_ref()]).for_each(|t| self.private_types_in(t, out)),
         };
         if let Some(scope) = self.index.types.get(name)
             && scope.visibility == Visibility::Private
@@ -421,7 +432,6 @@ pub(super) fn resolve_item<'i>(item: &'i Item, index: &NameIndex) -> (Cow<'i, It
     };
     let mut resolved = item.clone();
     resolver.item(&mut resolved);
-    // @sace-calls check_exposure
     resolver.check_exposure(&resolved);
     (Cow::Owned(resolved), resolver.diags)
 }

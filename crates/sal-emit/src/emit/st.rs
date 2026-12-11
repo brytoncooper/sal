@@ -113,11 +113,14 @@ fn value_deps<'a>(ty: &'a MirType, out: &mut BTreeSet<&'a str>) {
 /// Registers a module-scope ST name (`TYPE`, enumerator, or `FUNCTION`) in the one shared,
 /// case-insensitive `seen` set, rejecting the emitter's reserved names: IEC identifiers are
 /// case-insensitive and these share one scope (MatIEC fails on a `TYPE` / `FUNCTION`, an
-/// enumerator / `FUNCTION`, or a cross-choice enumerator collision).
+/// enumerator / `FUNCTION`, or a cross-choice enumerator collision). A `TYPE` / `FUNCTION` (a
+/// POU, resolved through `StGlobals`) named like a MatIEC standard-library identifier is escaped
+/// first (`st_global_ident`); enumerators keep their spelling, which every use site repeats.
 // @sace-calls st_register_unique
 // @sace-calls st_reserved
 fn st_register_global(seen: &mut BTreeSet<String>, raw: &str, kind: &str) -> Result<String, EmitError> {
-    let name = st_register_unique(seen, raw, kind)?;
+    let escaped = if kind == "variant" { raw.to_string() } else { st_checked::st_global_ident(raw) };
+    let name = st_register_unique(seen, &escaped, kind)?;
     if st_reserved(&name) {
         return Err(unsupported(TARGET, format!("{kind} `{raw}` collides with an emitter-reserved ST name")));
     }

@@ -2,6 +2,7 @@ use super::alias::{PlaceAccess, record_arg_access};
 use super::bitwise::check_rotate_builtin_call;
 use super::builtins::{check_array_builtin_call, check_assert_builtin_call, check_builtin_variant_call};
 use super::exprs::{collect_expr_root_vars, expr_contains_try};
+use super::fn_types::{clamp_effects, is_ho_param};
 use super::generics::Infer;
 use super::{FnChecker, table};
 use crate::ast::{CallArg, Expr, FnSig, Param, ParamMode, Span, TypeExpr};
@@ -88,6 +89,7 @@ impl<'a> FnChecker<'a> {
             && sig.params.first().is_some_and(|first| std::ptr::eq(first, param))
             && arg.expr.root_var().is_none();
         // @sace-calls check_expr_for_sink
+        // @sace-calls type_assignable
         let arg_ty = match (&arg.mode, &arg.expr) {
             // @sace-calls check_take_var
             (ParamMode::Take, Expr::Var(vname, vspan)) => self.check_take_var(vname, *vspan, arg.span, expected),
@@ -95,14 +97,9 @@ impl<'a> FnChecker<'a> {
             _ => self.check_expr_expected(&arg.expr, expected),
         };
         if let Some(actual) = &arg_ty {
-            if let Some(want) = expected
-                && !self.table.types_equal(actual, want)
-            {
-                self.push(
-                    arg.span,
-                    format!("argument `{}` to `{}` expects `{want}`, got `{actual}`", param.name, sig.name),
-                    None,
-                );
+            // @sace-calls check_arg_assignable
+            if let Some(want) = expected {
+                self.check_arg_assignable(sig, arg, param, actual, want);
             }
             if table::contains_secret(self.table, actual)
                 && sig.effects.contains_any(&["log", "net", "io", "ffi", "hw"])
@@ -180,6 +177,7 @@ impl<'a> FnChecker<'a> {
         mut infer: Option<&mut Infer>,
     ) -> Option<TypeExpr> {
         // @sace-calls check_try_with_must_args, collect_expr_root_vars
+        let seed = std::mem::take(&mut self.call_seed);
         self.check_call_effects(sig, span);
         if args.len() != sig.params.len() {
             self.push(
@@ -189,7 +187,7 @@ impl<'a> FnChecker<'a> {
             );
             return Some(sig.ret.clone());
         }
-        let mut tracker = CallAliasTracker::default();
+        let mut tracker = CallAliasTracker { accesses: seed, ..CallAliasTracker::default() };
         let mut arg_is_must = Vec::with_capacity(args.len());
         // Slice temporaries (`f(asSlice(xs), listDrop(xs))`) borrow for the whole call.
         // @sace-calls temp_view_origins
@@ -207,14 +205,20 @@ impl<'a> FnChecker<'a> {
             if let Some(actual) = &arg_ty {
                 self.check_alloc_callee_arg(sig, arg, param.mode, actual);
             }
-            if let (Some(inf), None, Some(actual)) = (infer.as_deref_mut(), &expected, &arg_ty)
-                && !inf.unify(self.table, &param.ty, actual)
-            {
-                self.push(
-                    arg.span,
-                    format!("argument `{}` to `{}` expects `{}`, got `{actual}`", param.name, sig.name, param.ty),
-                    None,
-                );
+            // A callback unifies by shape; its effects are charged once the parameter resolves.
+            // @sace-calls is_ho_param
+            // @sace-calls clamp_effects
+            if let (Some(inf), None, Some(actual)) = (infer.as_deref_mut(), &expected, &arg_ty) {
+                let shape = if is_ho_param(param) { clamp_effects(actual, &param.ty) } else { actual.clone() };
+                if !inf.unify(self.table, &param.ty, &shape) {
+                    self.push(
+                        arg.span,
+                        format!("argument `{}` to `{}` expects `{}`, got `{actual}`", param.name, sig.name, param.ty),
+                        None,
+                    );
+                } else if let (true, Some(want)) = (is_ho_param(param), inf.resolve(&param.ty)) {
+                    self.check_arg_assignable(sig, arg, param, actual, &want);
+                }
             }
             arg_is_must.push(
                 arg_ty.as_ref().is_some_and(|t| self.table.is_must_type(t))
@@ -270,6 +274,14 @@ impl<'a> FnChecker<'a> {
         span: Span,
         expected: Option<&TypeExpr>,
     ) -> Option<TypeExpr> {
+        // A local of function type shadows every declaration of the same name.
+        // @sace-calls check_local_fn_call
+        if let Some(res) = self.check_local_fn_call(callee, type_args, args, span) {
+            return res;
+        }
+        // @sace-calls shadowed_callee
+        let shadowed = self.shadowed_callee(callee);
+        let callee = shadowed.as_deref().unwrap_or(callee);
         if let Some(res) = self.check_ctor_call(callee, type_args, args, span, expected) {
             return res;
         }
@@ -308,6 +320,10 @@ impl<'a> FnChecker<'a> {
         None
     }
 
+    // @sace-calls record_instance
+    // @sace-calls call_fn_value
+    /// `receiver.method(args)`: an interface method, or a call through the `Fn`-typed field
+    /// `method` of a (possibly generic) record, checked exactly like `(receiver.method)(args)`.
     pub fn check_method_call(
         &mut self,
         receiver: &Expr,
@@ -324,6 +340,13 @@ impl<'a> FnChecker<'a> {
             }
             self.push(span, format!("interface `{iface_name}` has no method `{method}`"), None);
             return None;
+        }
+        let field_fn = self.table.record_instance(&recv_ty).and_then(|(_, fields)| {
+            fields.into_iter().find(|f| f.name == method && matches!(f.ty, TypeExpr::Fn { .. })).map(|f| f.ty)
+        });
+        if let Some(ty) = field_fn {
+            let field = Expr::FieldAccess { base: Box::new(receiver.clone()), field: method.to_string(), span };
+            return self.call_fn_value(&field, &ty, args, span);
         }
         self.push(span, format!("cannot call method `{method}` on type `{recv_ty}`"), None);
         None

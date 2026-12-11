@@ -1,5 +1,5 @@
 use super::{ParseError, Parser};
-use crate::ast::{Expr, MatchArm, Pattern, Span, Stmt};
+use crate::ast::{EffectSet, Expr, MatchArm, Pattern, Span, Stmt, TypeExpr};
 use crate::lexer::TokenKind;
 
 impl Parser {
@@ -151,6 +151,51 @@ impl Parser {
     }
 
     // @sace-calls branch_stmt_to_expr
+    /// Anonymous closure `function(mode name: Type, ...) [returns T] [effects ...] do ... end`.
+    /// `returns` defaults to `Unit` and `effects` to pure. The body is a statement block, so
+    /// enclosing parentheses do not leak into its newline-sensitive operator handling.
+    // @sace-calls parse_params
+    // @sace-calls parse_effects
+    pub(super) fn parse_closure(&mut self) -> Result<Expr, ParseError> {
+        let span = self.consume(&TokenKind::Function, "`function`")?;
+        if !matches!(self.peek_kind(), TokenKind::LParen) {
+            return self.err(
+                "expected `(` after `function` in a closure expression (named functions are top-level declarations)",
+            );
+        }
+        self.enter_depth()?;
+        let params = self.parse_params()?;
+        let ret_type = if matches!(self.peek_non_newline_kind(), TokenKind::Returns) {
+            self.skip_newlines();
+            self.advance();
+            self.parse_type()?
+        } else {
+            TypeExpr::unit()
+        };
+        self.skip_newlines();
+        let effects = if matches!(self.peek_kind(), TokenKind::Effects) {
+            self.advance();
+            self.parse_effects()?
+        } else {
+            EffectSet::none()
+        };
+        self.skip_newlines();
+        self.consume(&TokenKind::Do, "`do` to start the closure body")?;
+        let saved_parens = std::mem::take(&mut self.paren_depth);
+        let body = self.parse_block(&[TokenKind::End])?;
+        self.paren_depth = saved_parens;
+        self.consume(&TokenKind::End, "`end` to close the closure body")?;
+        self.exit_depth();
+        self.last_expr_height = 1;
+        Ok(Expr::Closure {
+            params,
+            ret_type: Box::new(ret_type),
+            effects: Box::new(effects),
+            body,
+            span,
+        })
+    }
+
     pub(super) fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
         let stmt = self.parse_if()?;
         match branch_stmt_to_expr(stmt) {

@@ -22,7 +22,7 @@ pub(super) fn unwrap_unit_type<'a>(ty: &'a TypeExpr, units: &'a BTreeMap<String,
             TypeExpr::Generic { name, args } if name == "Secret" && args.len() == 1 => {
                 cur = &args[0];
             }
-            TypeExpr::Generic { .. } | TypeExpr::Array { .. } => break,
+            TypeExpr::Generic { .. } | TypeExpr::Array { .. } | TypeExpr::Fn { .. } => break,
         }
     }
     cur
@@ -34,6 +34,7 @@ fn type_expr_mentions_decimal(ty: &TypeExpr) -> bool {
         TypeExpr::Named(name) => name == "Decimal",
         TypeExpr::Generic { args, .. } => args.iter().any(type_expr_mentions_decimal),
         TypeExpr::Array { elem, .. } => type_expr_mentions_decimal(elem),
+        TypeExpr::Fn { .. } => false,
     }
 }
 
@@ -56,7 +57,8 @@ fn expr_mentions_decimal(expr: &Expr) -> bool {
         | Expr::FloatLit(_, _, _)
         | Expr::BoolLit(_, _)
         | Expr::StrLit(_, _)
-        | Expr::Var(_, _) => false,
+        | Expr::Var(_, _)
+        | Expr::Closure { .. } => false,
         Expr::UnitWrap { expr, .. }
         | Expr::Unary { expr, .. }
         | Expr::FieldAccess { base: expr, .. }
@@ -73,7 +75,7 @@ fn expr_mentions_decimal(expr: &Expr) -> bool {
                 || callee.starts_with("sal_rt_dec_")
                 || args.iter().any(|a| expr_mentions_decimal(&a.expr))
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
             expr_mentions_decimal(receiver)
                 || args.iter().any(|a| expr_mentions_decimal(&a.expr))
         }

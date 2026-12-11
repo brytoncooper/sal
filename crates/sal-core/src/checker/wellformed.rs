@@ -1,10 +1,11 @@
 //! Well-formedness of declared types beyond name resolution: typed containers hold no
 //! linear `must` values and hash their `Map` keys / `Set` elements, and borrowed views
-//! (`Slice<T>`, `StrSlice`) are never nested inside another type constructor.
+//! (`Slice<T>`, `StrSlice`) are never nested inside another type constructor. Function types
+//! name only known effects and well-formed parameter / result types, and never return a view.
 
 use super::SymbolTable;
 use super::traits::StructuralTrait;
-use crate::ast::{FnSig, ParamMode, TypeExpr};
+use crate::ast::{EffectSet, FnParamType, FnSig, ParamMode, TypeExpr};
 use std::collections::BTreeSet;
 
 /// Upper bound on distinct generic instantiations expanded for one well-formedness query.
@@ -35,6 +36,7 @@ impl SymbolTable {
     /// of a binding, where a borrowed view may appear.
     // @sace-calls is_container
     // @sace-calls container_arg_violation
+    // @sace-calls fn_type_violation
     fn wf_violation_at(&self, ty: &TypeExpr, top: bool) -> Option<String> {
         let is_view = matches!(ty, TypeExpr::Named(n) if n == "StrSlice")
             || matches!(ty, TypeExpr::Generic { name, .. } if name == "Slice");
@@ -44,6 +46,7 @@ impl SymbolTable {
         match ty {
             TypeExpr::Named(_) => None,
             TypeExpr::Array { elem, .. } => self.wf_violation_at(elem, false),
+            TypeExpr::Fn { params, ret, effects, .. } => self.fn_type_violation(ty, params, ret, effects),
             TypeExpr::Generic { name, args } => {
                 if is_container(name) || name == "Slice" {
                     for (i, arg) in args.iter().enumerate() {
@@ -55,6 +58,36 @@ impl SymbolTable {
                 args.iter().find_map(|arg| self.wf_violation_at(arg, false))
             }
         }
+    }
+
+    /// Why a function type is ill-formed: an unknown effect, an unknown or ill-formed
+    /// parameter or result type, a non-`read` view parameter, or a returned view.
+    // @sace-calls wf_violation_at
+    fn fn_type_violation(
+        &self,
+        ty: &TypeExpr,
+        params: &[FnParamType],
+        ret: &TypeExpr,
+        effects: &EffectSet,
+    ) -> Option<String> {
+        if let Some(bad) = effects.effects.iter().find(|e| !EffectSet::is_valid_effect(e)) {
+            return Some(format!("function type `{ty}` has unknown effect `{bad}` (allowed effects: alloc, io, log, net, hw, ffi)"));
+        }
+        for p in params {
+            if !self.is_valid_type(&p.ty) {
+                return Some(format!("function type `{ty}` has unknown parameter type `{}`", p.ty));
+            }
+            if let Some(why) = self.wf_violation_at(&p.ty, true) {
+                return Some(format!("function type `{ty}` parameter: {why}"));
+            }
+            if p.mode != ParamMode::Read && !self.type_may_escape(&p.ty) {
+                return Some(format!("borrowed view `{}` can only be a `read` parameter of `{ty}`", p.ty));
+            }
+        }
+        if !self.is_valid_type(ret) {
+            return Some(format!("function type `{ty}` has unknown result type `{ret}`"));
+        }
+        self.wf_violation_at(ret, false).map(|why| format!("function type `{ty}` result: {why}"))
     }
 
     /// Why an instantiated generic `record` / `choice` reachable from `ty` has an ill-formed

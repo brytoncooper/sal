@@ -1,3 +1,5 @@
+mod canonical;
+
 use crate::ast::{ContractClause, Expr, Item, MatchArm, Module, Pattern, Stmt, TypeExpr, Visibility};
 use crate::checker::targets::{CapabilityTier, TargetCompat, TargetId, analyze_module_targets};
 use crate::parser::{format_expr, format_fn_sig};
@@ -57,6 +59,7 @@ fn type_param_list(params: &[String]) -> String {
 
 /// Extract the canonical signature/contract of a SAL symbol (strictly excluding function body).
 // @sace-calls type_param_list
+// @sace-calls fn_type_suffix
 pub fn extract_contract(item: &Item) -> SymbolContract {
     let surface = match item {
         Item::Unit(u) => format!("unit {}:{}", u.name, u.base),
@@ -107,6 +110,8 @@ pub fn extract_contract(item: &Item) -> SymbolContract {
         Item::ExternFn(sig) => format!("extern {}", format_fn_sig(sig)),
         Item::Test(t) => format!("test {:?} effects {}", t.name, t.effects),
     };
+    // Function types again, fully delimited: `Display` leaves curried effects ambiguous.
+    let surface = surface + &canonical::fn_type_suffix(item);
     // Top-level public items keep their historical surface (and hash).
     let surface = match (item.visibility(), item.namespace_path()) {
         (Visibility::Public, []) => surface,
@@ -148,35 +153,41 @@ pub fn extract_module_contracts(module: &Module) -> Vec<SymbolContract> {
 }
 
 /// Extract every outgoing symbol reference from a SAL symbol.
+///
+/// A call through a local function value (an `Fn` / `FnOnce` parameter or closure parameter, or
+/// a `let` annotated `Fn` or bound to a closure literal) is never an edge while that local is in
+/// scope. Any other local (`x: Int`, `for i`, `case Some(v)`) leaves `x(...)` naming the
+/// top-level `x`, the rule the scoped walker in `sal-sace` applies.
+// @sace-calls bind_fn_local
+// @sace-calls collect_block
 pub fn extract_refs(item: &Item) -> BTreeSet<SymbolRef> {
-    let mut refs = BTreeSet::new();
+    let mut refs = Refs::default();
     match item {
-        Item::Unit(u) => collect_type_refs(&u.base, &mut refs),
+        Item::Unit(u) => collect_type_refs(&u.base, &mut refs.out),
         Item::Record(r) => {
             for f in &r.fields {
-                collect_type_refs(&f.ty, &mut refs);
+                collect_type_refs(&f.ty, &mut refs.out);
             }
         }
         Item::Choice(c) => {
-            for v in &c.variants {
-                for f in &v.fields {
-                    collect_type_refs(&f.ty, &mut refs);
-                }
+            for f in c.variants.iter().flat_map(|v| &v.fields) {
+                collect_type_refs(&f.ty, &mut refs.out);
             }
         }
         Item::Interface(i) => {
             for m in &i.methods {
                 for p in &m.params {
-                    collect_type_refs(&p.ty, &mut refs);
+                    collect_type_refs(&p.ty, &mut refs.out);
                 }
-                collect_type_refs(&m.ret, &mut refs);
+                collect_type_refs(&m.ret, &mut refs.out);
             }
         }
         Item::Fn(f) => {
             for p in &f.sig.params {
-                collect_type_refs(&p.ty, &mut refs);
+                collect_type_refs(&p.ty, &mut refs.out);
+                bind_fn_local(&mut refs, &p.name, Some(&p.ty), None);
             }
-            collect_type_refs(&f.sig.ret, &mut refs);
+            collect_type_refs(&f.sig.ret, &mut refs.out);
             for c in &f.contracts {
                 match c {
                     ContractClause::Requires(e, _) | ContractClause::Ensures(e, _) => {
@@ -184,55 +195,65 @@ pub fn extract_refs(item: &Item) -> BTreeSet<SymbolRef> {
                     }
                 }
             }
-            for s in &f.body {
-                collect_stmt_refs(s, &mut refs);
-            }
+            collect_block(&f.body, &mut refs);
         }
         Item::ExternFn(sig) => {
             for p in &sig.params {
-                collect_type_refs(&p.ty, &mut refs);
+                collect_type_refs(&p.ty, &mut refs.out);
             }
-            collect_type_refs(&sig.ret, &mut refs);
+            collect_type_refs(&sig.ret, &mut refs.out);
         }
-        Item::Test(t) => t.body.iter().for_each(|s| collect_stmt_refs(s, &mut refs)),
+        Item::Test(t) => collect_block(&t.body, &mut refs),
     }
-    refs.retain(|r| r.name != item.name());
-    refs
+    let mut out = refs.out;
+    out.retain(|r| r.name != item.name());
+    out
+}
+
+/// References found so far, and the local function values in scope (see [`extract_refs`]).
+#[derive(Default)]
+struct Refs {
+    out: BTreeSet<SymbolRef>,
+    fn_locals: BTreeSet<String>,
+}
+
+/// Binds `name` in the current scope: a function value when typed `Fn` / `FnOnce`, or untyped
+/// and initialised with a closure literal; any other binding unshadows the name.
+fn bind_fn_local(refs: &mut Refs, name: &str, ty: Option<&TypeExpr>, value: Option<&Expr>) {
+    let callable = match ty {
+        Some(ty) => matches!(ty, TypeExpr::Fn { .. }),
+        None => matches!(value, Some(Expr::Closure { .. })),
+    };
+    if callable {
+        refs.fn_locals.insert(name.to_string());
+    } else {
+        refs.fn_locals.remove(name);
+    }
+}
+
+/// Scans a nested scope in which `shadowed` names are plain values; its bindings end with it.
+fn collect_scoped(refs: &mut Refs, shadowed: &[String], scan: impl FnOnce(&mut Refs)) {
+    let outer = refs.fn_locals.clone();
+    for name in shadowed {
+        refs.fn_locals.remove(name);
+    }
+    scan(refs);
+    refs.fn_locals = outer;
+}
+
+// @sace-calls collect_scoped
+// @sace-calls collect_stmt_refs
+fn collect_block(stmts: &[Stmt], refs: &mut Refs) {
+    collect_scoped(refs, &[], |refs| stmts.iter().for_each(|s| collect_stmt_refs(s, refs)));
 }
 
 fn is_builtin_type(name: &str) -> bool {
     matches!(
         name,
-        "Int"
-            | "Int8"
-            | "Int16"
-            | "Int32"
-            | "Int64"
-            | "UInt8"
-            | "UInt16"
-            | "UInt32"
-            | "UInt64"
-            | "Float"
-            | "Float32"
-            | "Float64"
-            | "Decimal"
-            | "Bool"
-            | "Unit"
-            | "String"
-            | "Bytes"
-            | "Secret"
-            | "Option"
-            | "Result"
-            | "Pool"
-            | "Id"
-            | "List"
-            | "Map"
-            | "Array"
-            | "Set"
-            | "Queue"
-            | "Own"
-            | "Slice"
-            | "StrSlice"
+        "Int" | "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"
+            | "Float" | "Float32" | "Float64" | "Decimal" | "Bool" | "Unit" | "String" | "Bytes"
+            | "Secret" | "Option" | "Result" | "Pool" | "Id" | "List" | "Map" | "Array" | "Set"
+            | "Queue" | "Own" | "Slice" | "StrSlice"
     )
 }
 
@@ -247,6 +268,10 @@ fn collect_type_refs(ty: &TypeExpr, out: &mut BTreeSet<SymbolRef>) {
                     kind: SymbolRefKind::TypeRef,
                 });
             }
+        }
+        TypeExpr::Fn { params, ret, .. } => {
+            params.iter().for_each(|p| collect_type_refs(&p.ty, out));
+            collect_type_refs(ret, out);
         }
         TypeExpr::Generic { name, args } => {
             if !is_builtin_type(name) {
@@ -263,61 +288,43 @@ fn collect_type_refs(ty: &TypeExpr, out: &mut BTreeSet<SymbolRef>) {
     }
 }
 
-fn collect_stmt_refs(stmt: &Stmt, out: &mut BTreeSet<SymbolRef>) {
+// @sace-calls bind_fn_local
+// @sace-calls collect_block
+// @sace-calls collect_scoped
+fn collect_stmt_refs(stmt: &Stmt, refs: &mut Refs) {
     match stmt {
-        Stmt::Let { ty, value, .. } => {
+        Stmt::Let { name, ty, value, .. } => {
             if let Some(t) = ty {
-                collect_type_refs(t, out);
+                collect_type_refs(t, &mut refs.out);
             }
-            collect_expr_refs(value, out);
+            collect_expr_refs(value, refs);
+            bind_fn_local(refs, name, ty.as_ref(), Some(value));
         }
         Stmt::Assign { target, value, .. } => {
-            collect_expr_refs(target, out);
-            collect_expr_refs(value, out);
+            collect_expr_refs(target, refs);
+            collect_expr_refs(value, refs);
         }
-        Stmt::If {
-            cond,
-            then_body,
-            else_body,
-            ..
-        } => {
-            collect_expr_refs(cond, out);
-            for s in then_body {
-                collect_stmt_refs(s, out);
-            }
-            for s in else_body {
-                collect_stmt_refs(s, out);
-            }
+        Stmt::If { cond, then_body, else_body, .. } => {
+            collect_expr_refs(cond, refs);
+            collect_block(then_body, refs);
+            collect_block(else_body, refs);
         }
         Stmt::While { cond, body, .. } => {
-            collect_expr_refs(cond, out);
-            for s in body {
-                collect_stmt_refs(s, out);
-            }
+            collect_expr_refs(cond, refs);
+            collect_block(body, refs);
         }
-        Stmt::ForRange { start, end, body, .. } => {
-            collect_expr_refs(start, out);
-            collect_expr_refs(end, out);
-            for s in body {
-                collect_stmt_refs(s, out);
-            }
+        Stmt::ForRange { var, start, end, body, .. } => {
+            collect_expr_refs(start, refs);
+            collect_expr_refs(end, refs);
+            collect_scoped(refs, std::slice::from_ref(var), |refs| collect_block(body, refs));
         }
-        Stmt::Break(_) | Stmt::Continue(_) => {}
-        Stmt::Match {
-            scrutinee, arms, ..
-        } => {
-            collect_expr_refs(scrutinee, out);
-            // @sace-calls collect_arm_refs
-            for arm in arms {
-                collect_arm_refs(arm, out);
-            }
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return { value: None, .. } => {}
+        // @sace-calls collect_arm_refs
+        Stmt::Match { scrutinee, arms, .. } => {
+            collect_expr_refs(scrutinee, refs);
+            arms.iter().for_each(|arm| collect_arm_refs(arm, refs));
         }
-        Stmt::Return { value, .. } => {
-            if let Some(e) = value {
-                collect_expr_refs(e, out);
-            }
-        }
-        Stmt::Expr { expr, .. } => collect_expr_refs(expr, out),
+        Stmt::Return { value: Some(expr), .. } | Stmt::Expr { expr, .. } => collect_expr_refs(expr, refs),
     }
 }
 
@@ -336,44 +343,60 @@ fn variant_ref(name: &str, in_pattern: bool, out: &mut BTreeSet<SymbolRef>) {
 }
 
 // @sace-calls variant_ref
-fn collect_arm_refs(arm: &MatchArm, out: &mut BTreeSet<SymbolRef>) {
-    if let Pattern::Variant { name, .. } = &arm.pattern {
-        variant_ref(name, true, out);
-    }
-    for s in &arm.body {
-        collect_stmt_refs(s, out);
-    }
+// @sace-calls collect_scoped
+/// Payload bindings are plain values within their arm.
+fn collect_arm_refs(arm: &MatchArm, refs: &mut Refs) {
+    let bindings: &[String] = match &arm.pattern {
+        Pattern::Variant { name, bindings } => {
+            variant_ref(name, true, &mut refs.out);
+            bindings
+        }
+        _ => &[],
+    };
+    collect_scoped(refs, bindings, |refs| collect_block(&arm.body, refs));
 }
 
-fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<SymbolRef>) {
+// @sace-calls bind_fn_local
+// @sace-calls collect_block
+// @sace-calls collect_scoped
+fn collect_expr_refs(expr: &Expr, refs: &mut Refs) {
     match expr {
         Expr::IntLit(_, _)
         | Expr::FloatLit(_, _, _)
         | Expr::BoolLit(_, _)
         | Expr::StrLit(_, _) => {}
+        // Calls and types inside a closure are dependencies of the enclosing symbol.
+        Expr::Closure { params, ret_type, body, .. } => {
+            params.iter().for_each(|p| collect_type_refs(&p.ty, &mut refs.out));
+            collect_type_refs(ret_type, &mut refs.out);
+            collect_scoped(refs, &[], |refs| {
+                params.iter().for_each(|p| bind_fn_local(refs, &p.name, Some(&p.ty), None));
+                collect_block(body, refs);
+            });
+        }
         // @sace-calls variant_ref
-        Expr::Var(name, _) => variant_ref(name, false, out),
+        Expr::Var(name, _) => variant_ref(name, false, &mut refs.out),
         Expr::UnitWrap { expr, unit, .. } => {
-            collect_expr_refs(expr, out);
-            out.insert(SymbolRef {
+            collect_expr_refs(expr, refs);
+            refs.out.insert(SymbolRef {
                 name: unit.clone(),
                 kind: SymbolRefKind::TypeRef,
             });
         }
         Expr::Cast { expr, ty, .. } => {
-            collect_expr_refs(expr, out);
-            collect_type_refs(ty, out);
+            collect_expr_refs(expr, refs);
+            collect_type_refs(ty, &mut refs.out);
         }
         Expr::Unary { expr, .. } | Expr::Old { expr, .. } | Expr::Try { expr, .. } => {
-            collect_expr_refs(expr, out);
+            collect_expr_refs(expr, refs);
         }
         Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_refs(lhs, out);
-            collect_expr_refs(rhs, out);
+            collect_expr_refs(lhs, refs);
+            collect_expr_refs(rhs, refs);
         }
-        Expr::FieldAccess { base, .. } => collect_expr_refs(base, out),
+        Expr::FieldAccess { base, .. } => collect_expr_refs(base, refs),
         Expr::Call { callee, args, type_args, .. } => {
-            type_args.iter().for_each(|ty| collect_type_refs(ty, out));
+            type_args.iter().for_each(|ty| collect_type_refs(ty, &mut refs.out));
             // `ns::Record(...)` constructs a type; classify by the last path segment.
             let kind = if callee
                 .rsplit("::")
@@ -385,30 +408,31 @@ fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<SymbolRef>) {
             } else {
                 SymbolRefKind::Calls
             };
-            out.insert(SymbolRef {
-                name: callee.clone(),
-                kind,
-            });
+            // A call through a local function value in scope is never an edge.
+            if !refs.fn_locals.contains(callee) {
+                refs.out.insert(SymbolRef { name: callee.clone(), kind });
+            }
             for a in args {
-                collect_expr_refs(&a.expr, out);
+                collect_expr_refs(&a.expr, refs);
             }
         }
-        Expr::MethodCall { receiver, args, .. } => {
-            collect_expr_refs(receiver, out);
+        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
+            collect_expr_refs(receiver, refs);
             for a in args {
-                collect_expr_refs(&a.expr, out);
+                collect_expr_refs(&a.expr, refs);
             }
         }
         Expr::If { cond, then_body, else_body, .. } => {
-            collect_expr_refs(cond, out);
-            then_body.iter().chain(else_body).for_each(|s| collect_stmt_refs(s, out));
+            collect_expr_refs(cond, refs);
+            collect_block(then_body, refs);
+            collect_block(else_body, refs);
         }
         Expr::Match { scrutinee, arms, .. } => {
-            collect_expr_refs(scrutinee, out);
+            collect_expr_refs(scrutinee, refs);
             for arm in arms {
-                collect_arm_refs(arm, out);
+                collect_arm_refs(arm, refs);
             }
         }
-        Expr::ArrayLit { elements, .. } => elements.iter().for_each(|e| collect_expr_refs(e, out)),
+        Expr::ArrayLit { elements, .. } => elements.iter().for_each(|e| collect_expr_refs(e, refs)),
     }
 }

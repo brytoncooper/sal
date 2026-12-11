@@ -93,6 +93,7 @@ impl FnLower<'_, '_> {
             }
             Expr::If { .. } | Expr::Match { .. } => self.lower_branch_expr(e, hint),
             Expr::ArrayLit { elements, .. } => self.lower_array_lit(elements, hint),
+            Expr::Closure { .. } | Expr::CallExpr { .. } => self.err("closures are unsupported in SAL-MIR lowering"),
         }
     }
 

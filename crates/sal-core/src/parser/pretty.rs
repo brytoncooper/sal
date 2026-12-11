@@ -48,13 +48,14 @@ fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
     let precedence = match expr {
         Expr::Binary { op, .. } => binary_precedence(*op),
         Expr::Unary { .. } | Expr::Try { .. } => UNARY_PRECEDENCE,
-        Expr::If { .. } | Expr::Match { .. } => 0,
+        // Block-shaped expressions bind loosest: any operand or callee position groups them.
+        Expr::If { .. } | Expr::Match { .. } | Expr::Closure { .. } => 0,
         _ => POSTFIX_PRECEDENCE,
     };
     // After a bare type name in a cast, the parser reads '<' as a
     // generic argument list. Only the rightmost expression can meet it.
     if precedence < minimum
-        || (before_less_than && matches!(expr, Expr::Cast { ty: TypeExpr::Named(_), .. }))
+        || (before_less_than && matches!(expr, Expr::Cast { ty, .. } if ends_in_bare_name(ty)))
     {
         return format!("({})", render_expr(expr));
     }
@@ -68,7 +69,7 @@ fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
         Expr::StrLit(s, _) => format!("{s:?}"),
         Expr::Var(v, _) => v.clone(),
         Expr::UnitWrap { expr, unit, .. } => format!("{} {unit}", postfix_base(expr)),
-        Expr::Cast { expr, ty, .. } => format!("{} as {ty}", postfix_base(expr)),
+        Expr::Cast { expr, ty, .. } => format!("{} as {}", postfix_base(expr), render_type(ty, false)),
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Neg if needs_grouping_after_minus(expr) => format!("-({})", render_expr(expr)),
             UnaryOp::Neg => format!("-{}", unary_operand(expr)),
@@ -85,7 +86,8 @@ fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
         Expr::FieldAccess { base, field, .. } => format!("{}.{field}", postfix_base(base)),
         Expr::Call { callee, args, type_args, .. } => {
             let a = format_call_args(args);
-            format!("{callee}{}({a})", type_list(type_args))
+            let type_args: Vec<String> = type_args.iter().map(|t| render_type(t, false)).collect();
+            format!("{callee}{}({a})", type_list(&type_args))
         }
         Expr::MethodCall {
             receiver,
@@ -96,16 +98,39 @@ fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
             let a = format_call_args(args);
             format!("{}.{method}({a})", postfix_base(receiver))
         }
+        Expr::CallExpr { callee, args, .. } => format!("{}({})", render_callee(callee), format_call_args(args)),
         Expr::Old { expr, .. } => format!("old({})", render_expr(expr)),
         Expr::Try { expr, .. } => format!("try {}", unary_operand(expr)),
-        Expr::If { .. } | Expr::Match { .. } => render_branch_expr(expr),
+        Expr::If { .. } | Expr::Match { .. } | Expr::Closure { .. } => render_branch_expr(expr),
         Expr::ArrayLit { elements, .. } => {
             format!("[{}]", elements.iter().map(render_expr).collect::<Vec<_>>().join(", "))
         }
     }
 }
 
-/// Renders an expression-valued `if`/`match` with indentation relative to column 0.
+/// Renders a `CallExpr` callee. Only a callee ending in `)` (a direct, method, indirect or `old`
+/// call) prints bare, as in `makeAdder(1)(2)`; anything else is grouped, so `(r.cb)(1)` and
+/// `(g)(1)` never reparse as the method call `r.cb(1)` or the direct call `g(1)`.
+fn render_callee(callee: &Expr) -> String {
+    match callee {
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::CallExpr { .. } | Expr::Old { .. } => render_expr(callee),
+        _ => format!("({})", render_expr(callee)),
+    }
+}
+
+/// True when a type's printed text ends in a bare name, which a following `<` would extend
+/// into a generic argument list (`x as Fn(Int) returns Int < y`).
+fn ends_in_bare_name(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named(_) => true,
+        TypeExpr::Fn { ret, effects, .. } => effects.is_pure() && ends_in_bare_name(ret),
+        TypeExpr::Generic { .. } | TypeExpr::Array { .. } => false,
+    }
+}
+
+/// Renders a block-shaped expression (`if`, `match`, or a closure) with indentation
+/// relative to column 0. Callers re-indent continuation lines to their own depth, so
+/// nested closures indent correctly at any statement level.
 // @sace-calls format_match_arms
 fn render_branch_expr(expr: &Expr) -> String {
     let mut out = String::new();
@@ -117,6 +142,15 @@ fn render_branch_expr(expr: &Expr) -> String {
         Expr::Match { scrutinee, arms, .. } => {
             let _ = writeln!(out, "match {}", render_expr(scrutinee));
             format_match_arms(&mut out, arms, 0);
+        }
+        Expr::Closure { params, ret_type, effects, body, .. } => {
+            // A pure closure omits `effects none`; the parser defaults an absent clause to pure.
+            let effects = if effects.is_pure() { String::new() } else { format!(" effects {effects}") };
+            let ret = render_type(ret_type, !effects.is_empty());
+            let _ = writeln!(out, "function({}) returns {ret}{effects} do", format_params(params));
+            for stmt in body {
+                format_stmt(&mut out, stmt, 2);
+            }
         }
         _ => return render_expr(expr),
     }
@@ -187,7 +221,7 @@ fn format_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             ..
         } => {
             let m = if *mutable { "mut " } else { "" };
-            let t = ty.as_ref().map(|t| format!(": {t}")).unwrap_or_default();
+            let t = ty.as_ref().map(|t| format!(": {}", render_type(t, false))).unwrap_or_default();
             let _ = writeln!(out, "{pad}let {m}{name}{t} = {}", render_expr(value));
         }
         Stmt::Assign { target, value, .. } => {
@@ -258,24 +292,63 @@ fn type_list<T: std::fmt::Display>(items: &[T]) -> String {
     format!("<{}>", items.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
 }
 
-// @sace-calls type_list
-pub fn render_signature(sig: &FnSig) -> String {
-    let params: Vec<String> = sig
-        .params
+/// Renders a type as its `Display` does, except where that text is ambiguous: the parser binds
+/// a same-line `effects` clause to the innermost trailing function type. A pure trailing `Fn`
+/// therefore spells out `effects none` when `effects_follows` (its owner's clause comes next).
+fn render_type(ty: &TypeExpr, effects_follows: bool) -> String {
+    match ty {
+        TypeExpr::Named(name) => name.clone(),
+        TypeExpr::Generic { name, args } => {
+            let args: Vec<String> = args.iter().map(|a| render_type(a, false)).collect();
+            format!("{name}<{}>", args.join(", "))
+        }
+        TypeExpr::Array { elem, size } => format!("Array<{}, {size}>", render_type(elem, false)),
+        TypeExpr::Fn { params, ret, effects, once } => {
+            let params: Vec<String> = params
+                .iter()
+                .map(|p| match p.mode {
+                    ParamMode::Read => render_type(&p.ty, false),
+                    mode => format!("{mode} {}", render_type(&p.ty, false)),
+                })
+                .collect();
+            // Any clause printed here (even `effects none`) follows `ret`, which must then spell its own.
+            let has_clause = !effects.is_pure() || effects_follows;
+            let ret = render_type(ret, has_clause);
+            let keyword = if *once { "FnOnce" } else { "Fn" };
+            let clause = if has_clause { format!(" effects {effects}") } else { String::new() };
+            format!("{keyword}({}) returns {ret}{clause}", params.join(", "))
+        }
+    }
+}
+
+/// `name: T` parameters joined by `, `, prefixing `edit`/`take` and omitting the default `read`.
+fn format_params(params: &[crate::ast::Param]) -> String {
+    params
         .iter()
         .map(|p| match p.mode {
-            ParamMode::Read => format!("{}: {}", p.name, p.ty),
-            ParamMode::Edit => format!("edit {}: {}", p.name, p.ty),
-            ParamMode::Take => format!("take {}: {}", p.name, p.ty),
+            ParamMode::Read => format!("{}: {}", p.name, render_type(&p.ty, false)),
+            ParamMode::Edit => format!("edit {}: {}", p.name, render_type(&p.ty, false)),
+            ParamMode::Take => format!("take {}: {}", p.name, render_type(&p.ty, false)),
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// @sace-calls type_list
+pub fn render_signature(sig: &FnSig) -> String {
+    // A same-line `effects` after a returned `Fn` type would bind to that type, so a pure
+    // signature returning one omits its clause (absent means pure, as in the parser).
+    let clause = if sig.effects.is_pure() && matches!(sig.ret, TypeExpr::Fn { .. }) {
+        String::new()
+    } else {
+        format!(" effects {}", sig.effects)
+    };
     format!(
-        "function {}{}({}) returns {} effects {}",
+        "function {}{}({}) returns {}{clause}",
         sig.name,
         type_list(&sig.type_params),
-        params.join(", "),
-        sig.ret,
-        sig.effects
+        format_params(&sig.params),
+        render_type(&sig.ret, !clause.is_empty()),
     )
 }
 
@@ -304,7 +377,7 @@ fn render_item_body(item: &Item) -> String {
             let prefix = if r.is_must { "must record" } else { "record" };
             let _ = writeln!(out, "{prefix} {}{}", r.name, type_list(&r.type_params));
             for f in &r.fields {
-                let _ = writeln!(out, "  {}: {}", f.name, f.ty);
+                let _ = writeln!(out, "  {}: {}", f.name, render_type(&f.ty, false));
             }
             out.push_str("end\n");
         }
@@ -317,7 +390,7 @@ fn render_item_body(item: &Item) -> String {
                     let fields: Vec<String> = v
                         .fields
                         .iter()
-                        .map(|f| format!("{}: {}", f.name, f.ty))
+                        .map(|f| format!("{}: {}", f.name, render_type(&f.ty, false)))
                         .collect();
                     let _ = writeln!(out, "  {}({})", v.name, fields.join(", "));
                 }

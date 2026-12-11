@@ -62,6 +62,11 @@ impl WgslWrappers {
     }
 }
 
+/// WGSL spelling of a SAL identifier. Keywords, reserved words and predeclared names get a
+/// `sal_` prefix. WGSL also rejects `_` and every `__`-prefixed name, which `sal-mir`
+/// synthesizes (`__sal_closure_0`, `__sal_ho_0`, `__sal_eq_T`, ...): any name starting with `_`
+/// or with the `sal_esc` escape prefix itself gets `sal_esc` prepended, so the escape stays
+/// injective (`__x` becomes `sal_esc__x`, and a user `sal_esc__x` becomes `sal_escsal_esc__x`).
 pub(super) fn wgsl_ident(name: &str) -> String {
     match name {
         // WGSL 1.0 §15.1 keywords
@@ -108,6 +113,7 @@ pub(super) fn wgsl_ident(name: &str) -> String {
             format!("sal_{name}")
         }
         other if other.starts_with("texture_") => format!("sal_{other}"),
+        other if other.starts_with('_') || other.starts_with("sal_esc") => format!("sal_esc{other}"),
         _ => name.to_string(),
     }
 }

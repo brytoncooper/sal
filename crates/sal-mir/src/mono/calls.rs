@@ -81,7 +81,11 @@ impl FnCx<'_> {
     // @sace-calls poly_call
     // @sace-calls sig_args
     // @sace-calls variant_call
+    // @sace-calls closure_call
     pub(crate) fn call(&mut self, callee: &str, type_args: &[TypeExpr], args: &[CallArg], span: Span, exp: Option<&TypeExpr>) -> MonoResult<Typed> {
+        if let Some(out) = self.closure_call(callee, type_args, args, span, exp)? {
+            return Ok(out);
+        }
         if let Some(out) = self.ctor_call(callee, type_args, args, span, exp)? {
             return Ok(out);
         }

@@ -9,10 +9,13 @@
 use super::FnChecker;
 use super::branch_expr::walk_branch_expr;
 use super::calls::CallAliasTracker;
-use crate::ast::{CallArg, Expr, ParamMode, Stmt};
+use super::closure_rules::{branch_tails, holds_fn, merge_borrow};
+use super::closures::syntactic_captures;
+use crate::ast::{CallArg, Expr, ParamMode, Stmt, TypeExpr};
 
 /// One argument's access to a variable or dotted field path.
-pub(super) struct PlaceAccess {
+#[derive(Debug, Clone)]
+pub(crate) struct PlaceAccess {
     path: Vec<String>,
     mode: ParamMode,
 }
@@ -55,7 +58,7 @@ impl PlaceUses {
                     self.collect_arg(arg);
                 }
             }
-            Expr::MethodCall { receiver, args, .. } => {
+            Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
                 self.collect(receiver);
                 for arg in args {
                     self.collect_arg(arg);
@@ -89,7 +92,20 @@ impl PlaceUses {
                 self.collect(lhs);
                 self.collect(rhs);
             }
-            Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) | Expr::Var(..) => {}
+            Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::Var(..) => {}
+            // A closure accesses what it captures: `read` captures read, `edit` and `take`
+            // captures need the place exclusively (`ClosuresModel.lean::canCapture`).
+            // @sace-calls syntactic_captures
+            Expr::Closure { params, body, .. } => {
+                for (name, mode) in syntactic_captures(params, body) {
+                    let uses = if mode == ParamMode::Read { &mut self.reads } else { &mut self.writes };
+                    uses.push(vec![name]);
+                }
+            }
         }
     }
 
@@ -101,10 +117,30 @@ impl PlaceUses {
     }
 }
 
+/// Exclusive accesses to `names`: what a call through a closure does to its `edit` captures.
+pub(super) fn edit_accesses(names: Vec<String>) -> Vec<PlaceAccess> {
+    names.into_iter().map(|name| PlaceAccess { path: vec![name], mode: ParamMode::Edit }).collect()
+}
+
+/// The accesses one argument makes, plus the exclusive accesses of every closure local it
+/// passes along (`ho(f, x)` and `two(f, f)` alias `f`'s `edit` captures).
+// @sace-calls direct_accesses
+// @sace-calls live_closure_edits
+fn arg_accesses(checker: &mut FnChecker<'_>, arg: &CallArg, mode: ParamMode) -> Vec<PlaceAccess> {
+    let mut accesses = direct_accesses(checker, arg, mode);
+    let edits: Vec<String> = accesses
+        .iter()
+        .filter_map(|a| a.path.first().and_then(|root| checker.locals.get(root)))
+        .flat_map(|b| checker.live_closure_edits(b.id))
+        .collect();
+    accesses.extend(edit_accesses(edits));
+    accesses
+}
+
 /// The accesses one argument makes. Non-place expressions read every place they mention
 /// and `edit` every place they write (nested `edit` arguments, branch assignments).
 // @sace-calls collect
-fn arg_accesses(
+fn direct_accesses(
     checker: &mut FnChecker<'_>,
     arg: &CallArg,
     mode: ParamMode,
@@ -181,4 +217,129 @@ pub(super) fn record_arg_access(
         }
     }
     tracker.accesses.extend(accesses);
+}
+
+impl FnChecker<'_> {
+    /// Outer bindings a closure-valued expression holds `edit` captures of: a closure literal,
+    /// a local bound to one, a branch value, a call that may hand one back (`id(f)`), or a
+    /// field (`b.val`) or `try` payload of one of those.
+    // @sace-calls captures_of
+    // @sace-calls branch_tails
+    // @sace-calls call_result_type
+    // @sace-calls may_hold_fn
+    pub(super) fn closure_edit_origins(&self, expr: &Expr) -> Vec<(String, u64)> {
+        match expr {
+            Expr::Closure { params, body, .. } => self
+                .captures_of(params, body)
+                .into_iter()
+                .filter(|(_, mode)| *mode == ParamMode::Edit)
+                .filter_map(|(name, _)| self.locals.get(&name).map(|b| (name, b.id)))
+                .collect(),
+            Expr::Var(name, _) => {
+                let edits = self.locals.get(name).and_then(|b| self.closure_edits.get(&b.id));
+                edits.map(|e| e.origins.clone()).unwrap_or_default()
+            }
+            Expr::If { .. } | Expr::Match { .. } => {
+                branch_tails(expr).into_iter().flat_map(|t| self.closure_edit_origins(t)).collect()
+            }
+            Expr::Call { args, .. } | Expr::CallExpr { args, .. } | Expr::MethodCall { args, .. } => {
+                let ret = self.call_result_type(expr);
+                if ret.is_some_and(|r| r.has_type_param() || holds_fn(self.table, &r)) {
+                    args.iter().flat_map(|a| self.closure_edit_origins(&a.expr)).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            Expr::FieldAccess { base, .. } if self.may_hold_fn(expr) => self.closure_edit_origins(base),
+            Expr::Try { expr: inner, .. } => self.closure_edit_origins(inner),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Records the `edit` captures the function-holding local `name` may hold after
+    /// `name = value`, on top of those it may still hold from an earlier binding.
+    // @sace-calls closure_edit_origins
+    // @sace-calls holds_fn
+    // @sace-calls merge_borrow
+    pub(super) fn note_closure_edits(&mut self, name: &str, value: &Expr) {
+        let Some(id) = self.locals.get(name).filter(|b| holds_fn(self.table, &b.ty)).map(|b| b.id) else {
+            return;
+        };
+        let origins = self.closure_edit_origins(value);
+        if !origins.is_empty() {
+            merge_borrow(&mut self.closure_edits, id, name, origins);
+        }
+    }
+
+    /// Declared type of a local, field path, `try` payload or call result (`h`, `b.val`,
+    /// `try mk()`, `wrap(f)`), as far as it is known without checking `expr` again.
+    // @sace-calls record_instance
+    // @sace-calls call_result_type
+    pub(super) fn value_type(&self, expr: &Expr) -> Option<TypeExpr> {
+        match expr {
+            Expr::Var(name, _) => self.locals.get(name).map(|b| b.ty.clone()),
+            Expr::FieldAccess { base, field, .. } => {
+                let (_, fields) = self.table.record_instance(&self.value_type(base)?)?;
+                fields.into_iter().find(|f| f.name == *field).map(|f| f.ty)
+            }
+            Expr::Try { expr: inner, .. } => match self.value_type(inner)? {
+                TypeExpr::Generic { name, args } if name == "Option" || name == "Result" => args.into_iter().next(),
+                _ => None,
+            },
+            Expr::Call { .. } | Expr::CallExpr { .. } | Expr::MethodCall { .. } => self.call_result_type(expr),
+            _ => None,
+        }
+    }
+
+    /// `expr` may hold a function: its type is unknown, opaque (`a`) or holds one.
+    // @sace-calls value_type
+    // @sace-calls holds_fn
+    pub(super) fn may_hold_fn(&self, expr: &Expr) -> bool {
+        self.value_type(expr).is_none_or(|ty| ty.has_type_param() || holds_fn(self.table, &ty))
+    }
+
+    /// Pattern bindings (ids from `first`) of a `match` on a closure-holding scrutinee hold
+    /// whatever it borrows or edit-captures (`case Some(g)` of a borrowing `o`).
+    // @sace-calls closure_borrows
+    // @sace-calls closure_edit_origins
+    // @sace-calls holds_fn
+    // @sace-calls merge_borrow
+    pub(super) fn note_pattern_closures(&mut self, first: u64, scrutinee: &Expr) {
+        let borrows = self.closure_borrows(scrutinee).map(|(_, origins)| origins);
+        let edits = self.closure_edit_origins(scrutinee);
+        if borrows.is_none() && edits.is_empty() {
+            return;
+        }
+        let table = self.table;
+        let bound: Vec<(String, u64)> = self
+            .locals
+            .iter()
+            .filter(|(_, b)| b.id >= first && holds_fn(table, &b.ty))
+            .map(|(name, b)| (name.clone(), b.id))
+            .collect();
+        for (name, id) in bound {
+            if let Some(origins) = &borrows {
+                merge_borrow(&mut self.slice_borrows, id, &name, origins.clone());
+            }
+            if !edits.is_empty() {
+                merge_borrow(&mut self.closure_edits, id, &name, edits.clone());
+            }
+        }
+    }
+
+    /// Names of the still-bound storage the closure local `binding_id` edit-captures (storage
+    /// outside a closure body's own scope stays bound for the whole body).
+    pub(super) fn live_closure_edits(&self, binding_id: u64) -> Vec<String> {
+        let Some(edits) = self.closure_edits.get(&binding_id) else { return Vec::new() };
+        let live = |(name, id): &&(String, u64)| self.locals.get(name).is_none_or(|b| b.id == *id);
+        edits.origins.iter().filter(live).map(|(name, _)| name.clone()).collect()
+    }
+
+    /// The live closure local holding an `edit` capture of binding `name` (id `id`), if any.
+    pub(super) fn edit_capture_holder(&self, name: &str, id: u64) -> Option<String> {
+        self.closure_edits.iter().find_map(|(closure_id, edits)| {
+            let live = self.locals.get(&edits.name).is_some_and(|b| b.id == *closure_id);
+            (live && edits.origins.iter().any(|(n, oid)| n == name && *oid == id)).then(|| edits.name.clone())
+        })
+    }
 }

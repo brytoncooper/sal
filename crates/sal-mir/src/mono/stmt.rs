@@ -4,7 +4,7 @@
 use super::MonoResult;
 use super::build::named;
 use super::expr::FnCx;
-use sal_core::ast::{ContractClause, Expr, FnDecl, MatchArm, Pattern, Stmt, TypeExpr};
+use sal_core::ast::{ContractClause, Expr, FnDecl, MatchArm, Param, Pattern, Stmt, TypeExpr};
 use std::collections::BTreeSet;
 
 fn note(name: &str, out: &mut BTreeSet<String>) {
@@ -20,6 +20,10 @@ fn expr_names(e: &Expr, out: &mut BTreeSet<String>) {
     match e {
         Expr::Var(name, _) => note(name, out),
         Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) => {}
+        Expr::Closure { params, body, .. } => {
+            params.iter().for_each(|p| note(&p.name, out));
+            stmt_names(body, out);
+        }
         Expr::UnitWrap { expr, .. } | Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Old { expr, .. } | Expr::Try { expr, .. } => {
             expr_names(expr, out);
         }
@@ -30,7 +34,7 @@ fn expr_names(e: &Expr, out: &mut BTreeSet<String>) {
         }
         Expr::ArrayLit { elements, .. } => elements.iter().for_each(|x| expr_names(x, out)),
         Expr::Call { args, .. } => args.iter().for_each(|a| expr_names(&a.expr, out)),
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
             expr_names(receiver, out);
             args.iter().for_each(|a| expr_names(&a.expr, out));
         }
@@ -97,13 +101,22 @@ fn stmt_names(stmts: &[Stmt], out: &mut BTreeSet<String>) {
 }
 
 // @sace-calls note
-// @sace-calls expr_names
 // @sace-calls stmt_names
+/// Every `__sal_`-prefixed identifier written in a parameter list and body (nested closures
+/// included): synthesized parameters and locals must never shadow or capture one.
+pub(crate) fn reserved_body(params: &[Param], body: &[Stmt]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    params.iter().for_each(|p| note(&p.name, &mut out));
+    stmt_names(body, &mut out);
+    out
+}
+
+// @sace-calls expr_names
+// @sace-calls reserved_body
 /// Every `__sal_`-prefixed identifier the user wrote in `decl` (parameters, locals, pattern
 /// bindings and references): synthesized locals must never shadow or capture one.
 pub(crate) fn reserved_locals(decl: &FnDecl) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    decl.sig.params.iter().for_each(|p| note(&p.name, &mut out));
+    let mut out = reserved_body(&decl.sig.params, &decl.body);
     for clause in &decl.contracts {
         let (ContractClause::Requires(e, _) | ContractClause::Ensures(e, _)) = clause;
         expr_names(e, &mut out);
@@ -125,9 +138,23 @@ impl FnCx<'_> {
     }
 
     /// Statements in the current scope.
-    // @sace-calls stmt
+    // @sace-calls stmts_then
     pub(crate) fn stmts(&mut self, body: &[Stmt]) -> MonoResult<Vec<Stmt>> {
-        body.iter().map(|s| self.stmt(s)).collect()
+        self.stmts_then(body, &[])
+    }
+
+    /// Statements in the current scope, followed in the same block by `after` (rewritten by
+    /// the caller): a `let`-bound closure may become statically known (`closures_let`).
+    // @sace-calls let_known
+    // @sace-calls stmt
+    pub(crate) fn stmts_then(&mut self, body: &[Stmt], after: &[Stmt]) -> MonoResult<Vec<Stmt>> {
+        let mut out = Vec::with_capacity(body.len());
+        for (i, s) in body.iter().enumerate() {
+            if !self.let_known(s, body.get(i + 1..).unwrap_or_default(), after)? {
+                out.push(self.stmt(s)?);
+            }
+        }
+        Ok(out)
     }
 
     // @sace-calls enter

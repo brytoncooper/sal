@@ -4,7 +4,7 @@
 use super::generics::Infer;
 use super::traits::StructuralTrait;
 use super::{FnChecker, table};
-use crate::ast::{CallArg, Expr, FnSig, Item, ParamMode, Span, TypeExpr};
+use crate::ast::{CallArg, Expr, FnSig, Item, Param, ParamMode, Span, TypeExpr};
 
 /// Signatures of the pure (or `alloc`) polymorphic helpers, in SAL syntax.
 const POLY_BUILTINS_SRC: &str = "
@@ -177,6 +177,23 @@ impl<'a> FnChecker<'a> {
         let _ = self.check_call_against_sig(sig, args, span, infer.as_mut());
         let ty = self.finish_inference(&sig.name, infer.as_ref(), &sig.ret, span);
         (ty, infer)
+    }
+
+    /// Per argument of a call to the declared function `callee`: why the argument escapes
+    /// when its parameter's declared type mentions an opaque type parameter outside a direct
+    /// `Fn` type (`x: a`, `xs: List<a>`). Generic code may store such a value anywhere, just
+    /// like a borrowed view (`finish_inference`); a callback `f: Fn(a) returns b` is only called.
+    // @sace-calls shadowed_callee
+    pub(super) fn opaque_param_sites(&self, callee: &str, args: usize) -> Vec<Option<String>> {
+        let local_fn = self.locals.get(callee).is_some_and(|b| matches!(b.ty, TypeExpr::Fn { .. }));
+        let declared = self.shadowed_callee(callee).unwrap_or_else(|| callee.to_string());
+        let sig = self.table.functions.get(&declared).filter(|s| !local_fn && !s.type_params.is_empty());
+        let site = |p: &Param| {
+            let opaque = !matches!(p.ty, TypeExpr::Fn { .. }) && p.ty.has_type_param();
+            opaque.then(|| format!("is passed as opaque `{}: {}` to generic `{callee}`, which may store it", p.name, p.ty))
+        };
+        let sites = sig.map(|s| s.params.iter().map(site).collect::<Vec<_>>()).unwrap_or_default();
+        sites.into_iter().chain(std::iter::repeat(None)).take(args).collect()
     }
 
     /// Rejects an instantiation that would silently drop a linear `must` value.

@@ -19,15 +19,29 @@ pub(super) fn check_array_lit(
         Some(TypeExpr::Array { elem, size }) => (Some(elem.as_ref().clone()), Some(*size)),
         _ => (None, None),
     };
+    let hinted = hint.is_some();
     let mut elem_ty = hint;
     let mut ok = true;
     for element in elements {
-        let Some(ty) = checker.check_expr_expected(element, elem_ty.as_ref()) else {
+        // Elements move into the array like record / choice constructor fields, so a fresh
+        // linear rvalue (`[function() returns Unit do consume(take t) end]`) is consumed here.
+        // @sace-calls check_expr_for_sink
+        let Some(ty) = checker.check_expr_for_sink(element, elem_ty.as_ref()) else {
             ok = false;
             continue;
         };
-        match &elem_ty {
-            Some(want) if !checker.table.types_equal(want, &ty) => {
+        // An expected element type only admits assignable elements; otherwise the elements
+        // join to their widest common type (`Fn` and `FnOnce`, or narrower effects).
+        // @sace-calls type_assignable
+        // @sace-calls type_join
+        let joined = match &elem_ty {
+            None => Some(ty.clone()),
+            Some(want) if hinted => checker.table.type_assignable(&ty, want).then(|| want.clone()),
+            Some(prev) => checker.table.type_join(prev, &ty),
+        };
+        match (joined, &elem_ty) {
+            (Some(joined), _) => elem_ty = Some(joined),
+            (None, Some(want)) => {
                 checker.push(
                     element.span(),
                     format!("array literal element has type `{ty}`, expected `{want}`"),
@@ -35,8 +49,7 @@ pub(super) fn check_array_lit(
                 );
                 ok = false;
             }
-            Some(_) => {}
-            None => elem_ty = Some(ty),
+            (None, None) => ok = false,
         }
     }
     let Some(elem) = elem_ty else {
@@ -121,7 +134,7 @@ pub(super) fn check_array_set(checker: &mut FnChecker<'_>, args: &[CallArg], spa
         checker.push(span, format!("`arraySet` cannot overwrite linear `must` elements of type `{elem}`"), None);
     }
     if let Some(val_ty) = checker.check_expr_expected(&value.expr, Some(&elem))
-        && !checker.table.types_equal(&val_ty, &elem)
+        && !checker.table.type_assignable(&val_ty, &elem)
     {
         checker.push(value.span, format!("`arraySet` value expects `{elem}`, got `{val_ty}`"), None);
     }

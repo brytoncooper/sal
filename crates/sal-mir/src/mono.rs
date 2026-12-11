@@ -18,6 +18,14 @@
 //!   `extern function sal_rt_hash_init() returns UInt64` and
 //!   `extern function sal_rt_hash_mix(acc: UInt64, word: Int) returns UInt64` (declared once,
 //!   only when hashing is used; the `UInt64` accumulator is the C ABI's `i64` bit pattern);
+//! * closures lower to plain declarations (`closures`): every closure literal is lifted to a
+//!   top-level `__sal_closure_<n>` taking its captures as leading `read` / `edit` / `take`
+//!   parameters; a call passing a statically known closure to a function with a `Fn`
+//!   parameter calls a specialization `__sal_ho_<n>` with static calls in place of the
+//!   parameter (`closures_spec`), a `let`-bound or immediately invoked literal is called
+//!   statically too (`closures_let`), and every other `Fn` value is defunctionalized into the
+//!   choice `__sal_fn_<S>` (keyed on the erased ABI of `S`) dispatched by `__sal_apply_<S>`
+//!   (`closures_defunc`), so zero `Fn` types, closure literals and indirect calls survive;
 //! * every generic declaration is deleted.
 //!
 //! Non-generic items keep their exact names; synthesized items live at the top level and
@@ -29,12 +37,18 @@
 
 mod build;
 mod calls;
+mod captures;
+mod closures;
+mod closures_defunc;
+mod closures_let;
+mod closures_spec;
 mod derive;
 mod derive_body;
 mod expr;
 mod infer;
 mod mangle;
 mod poly;
+mod scope;
 mod stmt;
 mod types;
 
@@ -87,12 +101,15 @@ pub(crate) enum Work {
     Fn { source: String, args: Vec<TypeExpr>, name: String },
     Type { name: String, shape: Shape },
     Helper { kind: derive::HelperKind, ty: TypeExpr, name: String },
+    /// A lifted closure or higher-order specialization: `decl` rewritten under `subst` with
+    /// its statically bound closure parameters `known`.
+    Body { decl: Box<FnDecl>, subst: BTreeMap<String, TypeExpr>, known: BTreeMap<String, closures::Bound> },
 }
 
 /// Whole-module monomorphization state.
 pub(crate) struct Mono {
     pub(crate) table: SymbolTable,
-    /// Generic function declarations by qualified name.
+    /// Generic and higher-order (`closures::is_template`) function declarations by name.
     fns: BTreeMap<String, FnDecl>,
     /// Every synthesized declaration name (the cycle-safe memo).
     names: BTreeSet<String>,
@@ -100,6 +117,7 @@ pub(crate) struct Mono {
     reserved: BTreeSet<String>,
     queue: VecDeque<Work>,
     generated: Vec<Item>,
+    closures: closures::Closures,
     pub(crate) uses_hash: bool,
     /// A `Decimal` is hashed, so `sal_rt_dec_hash` is declared.
     pub(crate) uses_dec_hash: bool,
@@ -136,6 +154,8 @@ fn reserved_names(items: &[Item]) -> BTreeSet<String> {
 // @sace-calls hash_externs
 // @sace-calls new
 // @sace-calls reserved_names
+// @sace-calls is_template
+// @sace-calls finalize_closures
 pub fn monomorphize_module(module: &Module) -> Result<Module, MonoError> {
     let resolved = resolve_module(module);
     let table = SymbolTable::from_items(resolved.items.iter()).map_err(|e| MonoError::Module(e.to_string()))?;
@@ -143,7 +163,7 @@ pub fn monomorphize_module(module: &Module) -> Result<Module, MonoError> {
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Fn(f) if !f.sig.type_params.is_empty() => Some((f.sig.name.clone(), f.clone())),
+            Item::Fn(f) if !f.sig.type_params.is_empty() || closures::is_template(f) => Some((f.sig.name.clone(), f.clone())),
             _ => None,
         })
         .collect();
@@ -155,6 +175,7 @@ pub fn monomorphize_module(module: &Module) -> Result<Module, MonoError> {
         reserved,
         queue: VecDeque::new(),
         generated: Vec::new(),
+        closures: closures::Closures::default(),
         uses_hash: false,
         uses_dec_hash: false,
     };
@@ -165,6 +186,9 @@ pub fn monomorphize_module(module: &Module) -> Result<Module, MonoError> {
         }
     }
     mono.drain()?;
+    while mono.finalize_closures()? {
+        mono.drain()?;
+    }
     if mono.uses_hash {
         items.extend(mono.hash_externs());
     }
@@ -213,12 +237,14 @@ impl Mono {
     // @sace-calls build_helper
     // @sace-calls instantiate_fn
     // @sace-calls type_item
+    // @sace-calls concrete_fn
     fn drain(&mut self) -> MonoResult<()> {
         while let Some(work) = self.queue.pop_front() {
             let item = match work {
                 Work::Fn { source, args, name } => self.instantiate_fn(&source, &args, &name)?,
                 Work::Type { name, shape } => self.type_item(&name, shape)?,
                 Work::Helper { kind, ty, name } => Item::Fn(self.build_helper(kind, &ty, &name)?),
+                Work::Body { decl, subst, known } => Item::Fn(self.concrete_fn(&decl, &subst, known)?),
             };
             self.generated.push(item);
         }
@@ -232,12 +258,13 @@ impl Mono {
     // @sace-calls lower_ty
     // @sace-calls new
     // @sace-calls ty
+    // @sace-calls is_template
     fn concrete_item(&mut self, item: &Item) -> MonoResult<Option<Item>> {
         Ok(Some(match item {
             Item::Unit(u) => Item::Unit(UnitDecl { base: canon(&u.base), ..u.clone() }),
             Item::Record(r) if !r.type_params.is_empty() => return Ok(None),
             Item::Choice(c) if !c.type_params.is_empty() => return Ok(None),
-            Item::Fn(f) if !f.sig.type_params.is_empty() => return Ok(None),
+            Item::Fn(f) if !f.sig.type_params.is_empty() || closures::is_template(f) => return Ok(None),
             Item::Record(r) => {
                 let mut out = r.clone();
                 for field in &mut out.fields {
@@ -259,13 +286,13 @@ impl Mono {
                 }
                 Item::Interface(out)
             }
-            Item::Fn(f) => Item::Fn(self.concrete_fn(f, &BTreeMap::new())?),
+            Item::Fn(f) => Item::Fn(self.concrete_fn(f, &BTreeMap::new(), BTreeMap::new())?),
             Item::ExternFn(sig) if !sig.type_params.is_empty() => {
                 return Err(MonoError::ty(&sig.name, "`extern` functions cannot be generic"));
             }
             Item::ExternFn(sig) => Item::ExternFn(self.lower_sig(sig)?),
             Item::Test(t) => {
-                let body = self.concrete_fn(&t.as_fn(), &BTreeMap::new())?.body;
+                let body = self.concrete_fn(&t.as_fn(), &BTreeMap::new(), BTreeMap::new())?.body;
                 Item::Test(TestDecl { body, ..t.clone() })
             }
         }))
@@ -294,7 +321,7 @@ impl Mono {
         }
         let subst: BTreeMap<String, TypeExpr> =
             decl.sig.type_params.iter().cloned().zip(args.iter().map(canon)).collect();
-        let mut out = self.concrete_fn(&decl, &subst)?;
+        let mut out = self.concrete_fn(&decl, &subst, BTreeMap::new())?;
         out.sig.name = name.to_string();
         out.sig.namespace = Vec::new();
         Ok(Item::Fn(out))
@@ -302,6 +329,7 @@ impl Mono {
 
     /// Rewrites a function body (and contracts) under the type substitution `subst`.
     // @sace-calls bind
+    // @sace-calls bind_known
     // @sace-calls canon
     // @sace-calls contract
     // @sace-calls lower_ty
@@ -310,9 +338,12 @@ impl Mono {
     // @sace-calls reserved_locals
     // @sace-calls stmts
     // @sace-calls sub
-    fn concrete_fn(&mut self, decl: &FnDecl, subst: &BTreeMap<String, TypeExpr>) -> MonoResult<FnDecl> {
+    fn concrete_fn(&mut self, decl: &FnDecl, subst: &BTreeMap<String, TypeExpr>, known: BTreeMap<String, closures::Bound>) -> MonoResult<FnDecl> {
         let ret = canon(&decl.sig.ret.substitute(subst));
         let mut cx = FnCx::new(self, &decl.sig.name, ret.clone(), subst.clone());
+        for (name, bound) in known {
+            cx.bind_known(&name, bound);
+        }
         cx.reserve(stmt::reserved_locals(decl));
         let mut params = Vec::with_capacity(decl.sig.params.len());
         for param in &decl.sig.params {

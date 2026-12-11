@@ -4,7 +4,7 @@ mod types;
 
 pub use expr::{BinOp, CallArg, Expr, UnaryOp};
 pub use stmt::{ContractClause, MatchArm, Pattern, Stmt};
-pub use types::{EffectSet, Param, ParamMode, Span, TypeExpr, is_lowercase_ident, is_type_param_name};
+pub use types::{EffectSet, FnParamType, Param, ParamMode, Span, TypeExpr, is_lowercase_ident, is_type_param_name};
 
 use serde::{Deserialize, Serialize};
 

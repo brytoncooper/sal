@@ -1,5 +1,6 @@
 //! Importing `.sal` sources/repositories into SACE snapshots and projecting containers back to text.
 
+use crate::refs::returns_fn_value;
 use crate::validate::{resolve_ref_edges, visibility_label};
 use crate::{LANGUAGE, SalAdapter};
 use sace_model::{
@@ -87,9 +88,12 @@ pub fn load_map_snapshot(files: &BTreeMap<String, String>) -> Result<Snapshot, S
     for (variant, owner) in variant_owners {
         name_to_id.entry(variant).or_insert(owner);
     }
+    // @sace-calls returns_fn_value
+    let fn_returning: BTreeSet<SymbolId> =
+        parsed_items.iter().filter(|(_, item)| returns_fn_value(item)).map(|(id, _)| id.clone()).collect();
     for (sym_id, item) in &parsed_items {
         if let Some(sv) = symbols.get_mut(sym_id) {
-            sv.refs = resolve_ref_edges(item, &name_to_id);
+            sv.refs = resolve_ref_edges(item, &name_to_id, &|id| fn_returning.contains(id));
             sv.rehash();
         }
     }

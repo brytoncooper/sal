@@ -180,7 +180,7 @@ impl FnCx<'_> {
         Ok(Some(out))
     }
 
-    /// `isSome` .. `withContext` as one `match` on the first operand.
+    /// `isSome` .. `withContext` as one `match` on the first operand (held in a fresh local).
     // @sace-calls arm
     // @sace-calls boolean
     // @sace-calls ctor1

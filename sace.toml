@@ -14,7 +14,7 @@ command = ["cargo", "test", "-p", "sal-cli"]
 match = ["crates/sal-cli/**"]
 
 [tests.codegen_mono]
-command = ["cargo", "test", "-p", "sal-mir", "--lib", "--test", "p112_mono"]
+command = ["cargo", "test", "-p", "sal-mir", "--lib", "--test", "p112_mono", "--test", "p113_closures_mono", "--test", "p113_closures_mono_fixes"]
 match = ["crates/sal-mir/**"]
 
 [tests.codegen_mir]
@@ -80,16 +80,18 @@ match = ["crates/sal-emit/tests/keyword_collision_matrix.rs"]
 timeout_secs = 180
 
 [tests.codegen_parity]
-command = ["cargo", "test", "-p", "sal-codegen", "--test", "p112_backends_parity"]
+command = ["cargo", "test", "-p", "sal-codegen", "--test", "p112_backends_parity", "--test", "p113_closures_parity"]
 match = ["crates/sal-codegen/**"]
 
 [tests.burnin_interp]
-command = ["cargo", "test", "-p", "sal-burnin", "--test", "p111_interp", "--test", "p112_interp", "--test", "sal_interp_oracle"]
-match = ["crates/sal-burnin/src/sal_interp*.rs", "crates/sal-burnin/tests/p111_interp.rs", "crates/sal-burnin/tests/p112_interp.rs", "crates/sal-burnin/tests/sal_interp_oracle.rs"]
+command = ["cargo", "test", "-p", "sal-burnin", "--test", "p111_interp", "--test", "p112_interp", "--test", "p113_interp", "--test", "sal_interp_oracle"]
+match = ["crates/sal-burnin/src/sal_interp*.rs", "crates/sal-burnin/tests/p111_interp.rs", "crates/sal-burnin/tests/p112_interp.rs", "crates/sal-burnin/tests/p113_interp.rs", "crates/sal-burnin/tests/sal_interp_oracle.rs"]
 
 [tests.burnin_oracles]
-command = ["cargo", "test", "-p", "sal-burnin", "--test", "lean_checker_oracle", "--test", "quint_trace_replay"]
-match = ["crates/sal-burnin/src/lean_oracle.rs", "crates/sal-burnin/tests/lean_checker_oracle.rs", "crates/sal-burnin/tests/quint_trace_replay.rs"]
+# The Phase 1.1.3 Lean oracles run 8,266 + 34,574 live Lean queries, so this suite gets 180s.
+command = ["cargo", "test", "-p", "sal-burnin", "--test", "lean_checker_oracle", "--test", "quint_trace_replay", "--test", "p113_lean_oracle", "--test", "p113_lean_checker_parity"]
+match = ["crates/sal-burnin/src/lean_oracle.rs", "crates/sal-burnin/src/lean_oracle/**", "crates/sal-burnin/tests/lean_checker_oracle.rs", "crates/sal-burnin/tests/quint_trace_replay.rs", "crates/sal-burnin/tests/p113_lean_*.rs"]
+timeout_secs = 180
 
 [tests.proofs_lean]
 command = ["bash", "burnin/lean_verify.sh"]
@@ -98,6 +100,7 @@ match = ["proofs/**"]
 [tests.models_quint]
 command = ["bash", "models/check.sh"]
 match = ["models/**"]
+timeout_secs = 180
 
 [policy]
 protected_paths = ["sace.toml", "AGENTS.md"]

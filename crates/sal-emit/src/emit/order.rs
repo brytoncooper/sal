@@ -65,6 +65,10 @@ fn collect_type_deps<'a>(ty: &'a TypeExpr, out: &mut BTreeSet<&'a str>) {
         }
         TypeExpr::Array { elem, .. } => collect_type_deps(elem, out),
         TypeExpr::Generic { args, .. } => args.iter().for_each(|a| collect_type_deps(a, out)),
+        TypeExpr::Fn { params, ret, .. } => {
+            params.iter().for_each(|p| collect_type_deps(&p.ty, out));
+            collect_type_deps(ret, out);
+        }
     }
 }
 

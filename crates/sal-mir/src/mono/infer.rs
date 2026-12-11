@@ -147,6 +147,11 @@ impl Infer {
             (TypeExpr::Array { elem: pe, size: ps }, TypeExpr::Array { elem: ae, size: asz }) => {
                 ps == asz && self.unify_with(table, pe, ae)
             }
+            (TypeExpr::Fn { params: pp, ret: pr, .. }, TypeExpr::Fn { params: ap, ret: ar, .. }) => {
+                pp.len() == ap.len()
+                    && pp.iter().zip(ap).all(|(p, a)| p.mode == a.mode && self.unify_with(table, &p.ty, &a.ty))
+                    && self.unify_with(table, pr, ar)
+            }
             _ => table.types_equal(pattern, actual),
         }
     }

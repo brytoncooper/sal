@@ -36,6 +36,7 @@ impl Scan<'_> {
                 args.iter().for_each(|arg| self.text_in(arg, seen, out));
             }
             TypeExpr::Named(name) => self.named_text(name, seen, out),
+            TypeExpr::Fn { .. } => {}
         }
     }
 
@@ -85,7 +86,16 @@ impl Scan<'_> {
                     .variants_to_choice
                     .get(c)
                     .map(TypeExpr::named)
-                    .or_else(|| self.table.functions.get(c).map(|f| f.ret.clone())),
+                    .or_else(|| self.table.functions.get(c).map(|f| f.ret.clone()))
+                    .or_else(|| match self.locals.get(c)? {
+                        TypeExpr::Fn { ret, .. } => Some(ret.as_ref().clone()),
+                        _ => None,
+                    }),
+            },
+            // An indirect call yields the return type of its closure value.
+            Expr::CallExpr { callee, .. } => match self.type_of(callee)? {
+                TypeExpr::Fn { ret, .. } => Some(*ret),
+                _ => None,
             },
             Expr::FieldAccess { base, field, .. } => {
                 let (_, fields) = self.table.record_instance(&self.type_of(base)?)?;
@@ -140,7 +150,7 @@ impl Scan<'_> {
                 }
                 args.iter().for_each(|a| self.expr(&a.expr));
             }
-            Expr::MethodCall { receiver, args, .. } => {
+            Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
                 self.expr(receiver);
                 args.iter().for_each(|a| self.expr(&a.expr));
             }
@@ -154,7 +164,20 @@ impl Scan<'_> {
                 self.expr(scrutinee);
                 arms.iter().for_each(|arm| self.stmts(&arm.body));
             }
-            Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) | Expr::Var(..) => {}
+            Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::Var(..) => {}
+            // Closure parameters are typed locals of the body only.
+            Expr::Closure { params, body, .. } => {
+                let outer = self.locals.clone();
+                for param in params {
+                    self.locals.insert(param.name.clone(), param.ty.clone());
+                }
+                self.stmts(body);
+                self.locals = outer;
+            }
         }
     }
 

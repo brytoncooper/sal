@@ -391,3 +391,25 @@ pub fn emit_st_checked_helpers(out: &mut String, used: &BTreeSet<StHelper>) {
         }
     }
 }
+
+/// Escapes a module-scope (`FUNCTION` / `TYPE`) name that MatIEC's bundled standard library
+/// (`ieclib.txt`) also declares: under `iec2c -p` a POU named after a library function block
+/// (`PID`, `RAMP`) or one of its variables (`RUN`, `XIN`, `Q`, `IN1`, `MX`) aborts or crashes
+/// the parse of that block, since IEC identifiers are case-insensitive.
+pub fn st_global_ident(name: &str) -> String {
+    const MATIEC_LIB_NAMES: &[&str] = &[
+        "AUTO", "BUSY", "CD", "CDT", "CD_T", "CLAIM", "CLK", "CTD_DINT", "CTD_LINT", "CTD_UDINT",
+        "CTD_ULINT", "CTUD_DINT", "CTUD_LINT", "CTUD_UDINT", "CTUD_ULINT", "CTU_DINT", "CTU_LINT",
+        "CTU_UDINT", "CTU_ULINT", "CU", "CURRENT_TIME", "CU_T", "CV", "CYCLE", "DERIVATIVE",
+        "DTERM", "EPS", "ERROR", "ET", "G", "HYSTERESIS", "IN", "IN0", "IN1", "IN2", "INTEGRAL",
+        "ITERM", "K", "KP", "L", "LD", "M", "MN", "MX", "N", "OFFSET", "P", "PDT", "PID",
+        "PREV_IN", "PT", "PV", "Q", "Q1", "QD", "QU", "Q_INTERNAL", "R", "R1", "RAMP", "RELEASE",
+        "RTC", "RUN", "S", "S1", "SEMA", "SP", "START_TIME", "STATE", "T", "TD", "TR", "X0", "X1",
+        "X2", "X3", "XI", "XIN", "XIN1", "XIN2", "XOUT",
+    ];
+    if MATIEC_LIB_NAMES.contains(&name.to_ascii_uppercase().as_str()) {
+        format!("sal_{name}")
+    } else {
+        name.to_string()
+    }
+}

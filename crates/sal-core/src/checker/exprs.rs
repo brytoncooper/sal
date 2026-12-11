@@ -3,6 +3,7 @@ use super::binary::check_binary_expr;
 use super::bitwise::check_bit_not;
 use super::branch_expr::{branch_expr_may_exit, check_branch_expr, collect_branch_root_vars};
 use super::builtins::check_builtin_variant_var;
+use super::closures::syntactic_captures;
 use super::const_eval::{
     check_const_int_for_type, check_float_literal, check_int_literal, check_old_expr, check_try_expr,
 };
@@ -25,7 +26,8 @@ pub(super) fn expr_contains_try(expr: &Expr) -> bool {
         | Expr::FloatLit(_, _, _)
         | Expr::BoolLit(_, _)
         | Expr::StrLit(_, _)
-        | Expr::Var(_, _) => false,
+        | Expr::Var(_, _)
+        | Expr::Closure { .. } => false,
         Expr::UnitWrap { expr, .. }
         | Expr::Cast { expr, .. }
         | Expr::Unary { expr, .. }
@@ -33,7 +35,7 @@ pub(super) fn expr_contains_try(expr: &Expr) -> bool {
         | Expr::Old { expr, .. } => expr_contains_try(expr),
         Expr::Binary { lhs, rhs, .. } => expr_contains_try(lhs) || expr_contains_try(rhs),
         Expr::Call { args, .. } => args.iter().any(|a| expr_contains_try(&a.expr)),
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
             expr_contains_try(receiver) || args.iter().any(|a| expr_contains_try(&a.expr))
         }
         // @sace-calls branch_expr_may_exit
@@ -57,12 +59,15 @@ pub(super) fn collect_expr_root_vars(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_root_vars(rhs, out);
         }
         Expr::Call { args, .. } => args.iter().for_each(|a| collect_expr_root_vars(&a.expr, out)),
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
             collect_expr_root_vars(receiver, out);
             args.iter().for_each(|a| collect_expr_root_vars(&a.expr, out));
         }
         // @sace-calls collect_branch_root_vars
         Expr::If { .. } | Expr::Match { .. } | Expr::ArrayLit { .. } => collect_branch_root_vars(expr, out),
+        // A closure mentions every outer place it captures.
+        // @sace-calls syntactic_captures
+        Expr::Closure { params, body, .. } => out.extend(syntactic_captures(params, body).into_keys()),
         Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) => {}
     }
 }
@@ -300,6 +305,12 @@ impl<'a> FnChecker<'a> {
             Expr::If { .. } | Expr::Match { .. } => check_branch_expr(self, expr, expected),
             // @sace-calls check_array_lit
             Expr::ArrayLit { elements, span } => check_array_lit(self, elements, *span, expected),
+            // @sace-calls check_closure
+            Expr::Closure { params, ret_type, effects, body, span } => {
+                self.check_closure(params, ret_type, effects, body, *span)
+            }
+            // @sace-calls check_call_expr
+            Expr::CallExpr { callee, args, span } => self.check_call_expr(callee, args, *span),
         };
         self.depth = self.depth.saturating_sub(1);
         let is_local_place = expr.root_var().is_some_and(|root| self.locals.contains_key(root));

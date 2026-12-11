@@ -10,12 +10,14 @@
 
 pub mod cache;
 mod import;
+mod refs;
 mod rename;
 mod validate;
 
 pub use cache::{
     CacheStats, ContentKey, SalValidationCache, ScopedValidationReport, plan_work_set,
 };
+pub use refs::symbol_refs;
 
 use sace_engine::{CompatClass, InMemoryParseError, LanguageAdapter, ParsedSymbol, SoundnessMode};
 use sace_model::{

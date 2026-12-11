@@ -6,9 +6,9 @@ use sace_model::{
     Contract, DependencyEdge, Diagnostic, EdgeKind, Snapshot, SymbolId, SymbolVersion,
 };
 use sal_core::checker::SymbolTable;
+use crate::refs::{returns_fn_value, symbol_refs, symbol_refs_with};
 use sal_core::{
-    Item, SymbolRefKind, Visibility, check_symbol_against, extract_contract, extract_refs,
-    parse_item, qualify,
+    Item, SymbolRefKind, Visibility, check_symbol_against, extract_contract, parse_item, qualify,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,14 +42,24 @@ pub(crate) fn visibility_label(item: &Item) -> &'static str {
     }
 }
 
-/// Resolve extracted AST symbol references into SACE dependency edges.
+/// Resolve extracted AST symbol references (closure bodies included) into SACE dependency edges.
+/// `returns_fn(id)` tells whether symbol `id` is a function declared to return `Fn` /
+/// `FnOnce`, so a local initialised by calling it shadows same-named callees.
 // @sace-calls ref_candidates
+// @sace-calls symbol_refs_with
 pub fn resolve_ref_edges(
     item: &Item,
     name_to_id: &BTreeMap<String, SymbolId>,
+    returns_fn: &dyn Fn(&SymbolId) -> bool,
 ) -> BTreeSet<DependencyEdge> {
+    let callee_returns_fn = |name: &str| {
+        ref_candidates(item.namespace_path(), name)
+            .iter()
+            .find_map(|candidate| name_to_id.get(candidate))
+            .is_some_and(returns_fn)
+    };
     let mut refs = BTreeSet::new();
-    for r in extract_refs(item) {
+    for r in symbol_refs_with(item, &callee_returns_fn) {
         let target = ref_candidates(item.namespace_path(), &r.name)
             .iter()
             .find_map(|candidate| name_to_id.get(candidate));
@@ -71,6 +81,7 @@ pub fn resolve_ref_edges(
     refs
 }
 
+// @sace-calls symbol_refs
 fn collect_symbol_deps(
     sv: &SymbolVersion,
     item: &Item,
@@ -85,7 +96,7 @@ fn collect_symbol_deps(
             names.insert(edge.to.clone());
         }
     }
-    for r in extract_refs(item) {
+    for r in symbol_refs(item) {
         names.extend(ref_candidates(item.namespace_path(), &r.name));
     }
 }
@@ -245,7 +256,19 @@ pub fn inspect_symbol_edges(
         name_to_id.entry(variant).or_insert(owner);
     }
 
-    let refs = resolve_ref_edges(&item, &name_to_id);
+    // @sace-calls returns_fn_value
+    let returns_fn = |id: &SymbolId| {
+        if *id == symbol.symbol_id {
+            return returns_fn_value(&item);
+        }
+        overlay_snapshot
+            .symbols
+            .get(id)
+            .filter(|sv| sv.alive && sv.language == LANGUAGE)
+            .and_then(|sv| parse_item(&sv.body).ok())
+            .is_some_and(|callee| returns_fn_value(&callee))
+    };
+    let refs = resolve_ref_edges(&item, &name_to_id, &returns_fn);
     Ok((refs, contract))
 }
 

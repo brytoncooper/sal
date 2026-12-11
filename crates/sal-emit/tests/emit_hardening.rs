@@ -349,3 +349,68 @@ function avgAndCheck(s: Sensor, count: Int) returns Int\n  effects none\ndo\n\
         );
     }
 }
+
+/// Validates `wgsl` with Naga when `SAL_NAGA_BIN` or a `naga` on `PATH` is available.
+fn naga_validate_if_available(wgsl: &str) {
+    let bin = std::env::var("SAL_NAGA_BIN").unwrap_or_else(|_| "naga".to_string());
+    if !Command::new(&bin).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let dir = common::TempDir::new("mode_a_naga");
+    let path = dir.path().join("mode_a.wgsl");
+    std::fs::write(&path, wgsl).expect("write WGSL");
+    let out = Command::new(&bin).arg(&path).output().expect("spawn naga");
+    assert!(out.status.success(), "naga rejected Mode A WGSL:\n{wgsl}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Neon Wave 2 P0-5: a pure Core32 Mode A closure (a closure literal passed to a higher-order
+/// function) specializes away before emission, so every emitter, WGSL and PLC ST included,
+/// emits it with no closure `choice` and no bogus heap-runtime error; an `Own<T>` or a view
+/// inside a `Fn(...)` signature still fails closed on ST.
+#[test]
+fn mode_a_closures_emit_on_every_target_without_a_heap_runtime() {
+    let src = "\
+function apply(f: Fn(Int32) returns Int32, x: Int32) returns Int32 do\n  return f(x)\nend\n\
+function entry(k: Int32) returns Int32 do\n  return apply(function(x: Int32) returns Int32 do\n    return x + k\n  end, 3)\nend\n";
+    let module = check_sal(src);
+    for (target, label) in ALL_TARGETS {
+        let code = assert_emits_needles(&module, target, label, &["entry"]);
+        assert!(!code.contains("__sal_fn_"), "{label}: Mode A must not defunctionalize:\n{code}");
+        if matches!(target, EmitTarget::Wgsl) {
+            naga_validate_if_available(&code);
+        }
+    }
+    let own = check_sal("function apply(f: Fn(Own<Int32>) returns Int32, x: Int32) returns Int32 do\n  return x\nend\n");
+    assert_emit_unsupported(&own, EmitTarget::St, "st", "`Own<Int32>`");
+    let view = check_sal("function apply(f: Fn(Slice<Int32>) returns Int32, x: Int32) returns Int32 do\n  return x\nend\n");
+    assert_emit_unsupported(&view, EmitTarget::St, "st", "borrowed Slice views");
+}
+
+/// Neon Wave 2 P0-5: a `Secret<T>` written only inside a closure (its parameters, its return
+/// type, a nested closure, or a `let` / cast in its body) fails closed on every emitter instead
+/// of being silently erased.
+#[test]
+fn secret_types_inside_closures_fail_closed_on_every_target() {
+    let wrap = |sig: &str, inner: &str| {
+        format!("function entry(k: Int) returns Int do\n  let f = function({sig} do\n{inner}    return x\n  end\n  return f(k)\nend\n")
+    };
+    let checked = [
+        "function entry(k: Int) returns Int do\n  let f = function(s: Secret<Int>) returns Int do\n    return 1\n  end\n  return k\nend\n".to_string(),
+        wrap("x: Int) returns Int", "    let g = function(s: Secret<Int>) returns Int do\n      return 1\n    end\n"),
+    ];
+    // `check_module` rejects `Int` -> `Secret<Int>`; the emitters must still not erase it.
+    let unchecked = [
+        wrap("x: Int) returns Int", "    let s: Secret<Int> = x\n"),
+        wrap("x: Int) returns Int", "    let y = x as Secret<Int>\n"),
+        wrap("x: Int) returns Secret<Int>", ""),
+        "function entry(k: Int) returns Int do\n  return (function(x: Int) returns Int do\n    let s: Secret<Int> = x\n    return x\n  end)(k)\nend\n".to_string(),
+    ];
+    let modules = checked.iter().map(|src| check_sal(src)).chain(
+        unchecked.iter().map(|src| sal_core::parse_module(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"))),
+    );
+    for module in modules {
+        for (target, label) in ALL_TARGETS {
+            assert_emit_unsupported(&module, target, label, "Secret");
+        }
+    }
+}

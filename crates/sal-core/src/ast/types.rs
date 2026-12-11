@@ -92,6 +92,16 @@ pub enum TypeExpr {
     Named(String),
     Generic { name: String, args: Vec<TypeExpr> },
     Array { elem: Box<TypeExpr>, size: usize },
+    /// Checked closure / function-value type: `Fn(Int, edit Bool) returns String`.
+    Fn {
+        params: Vec<FnParamType>,
+        ret: Box<TypeExpr>,
+        /// Boxed so `TypeExpr` stays 48 bytes (deep parser recursion is stack-bound).
+        effects: Box<EffectSet>,
+        /// True for a single-use linear closure (captures a `must` value by `take`).
+        #[serde(default)]
+        once: bool,
+    },
 }
 
 impl TypeExpr {
@@ -123,6 +133,12 @@ impl TypeExpr {
                 args: args.iter().map(|arg| arg.substitute(subst)).collect(),
             },
             Self::Array { elem, size } => Self::Array { elem: Box::new(elem.substitute(subst)), size: *size },
+            Self::Fn { params, ret, effects, once } => Self::Fn {
+                params: params.iter().map(|p| FnParamType { mode: p.mode, ty: p.ty.substitute(subst) }).collect(),
+                ret: Box::new(ret.substitute(subst)),
+                effects: effects.clone(),
+                once: *once,
+            },
         }
     }
 
@@ -133,6 +149,10 @@ impl TypeExpr {
             Self::Named(_) => {}
             Self::Generic { args, .. } => args.iter().for_each(|arg| arg.collect_type_params(out)),
             Self::Array { elem, .. } => elem.collect_type_params(out),
+            Self::Fn { params, ret, .. } => {
+                params.iter().for_each(|p| p.ty.collect_type_params(out));
+                ret.collect_type_params(out);
+            }
         }
     }
 
@@ -173,6 +193,30 @@ impl fmt::Display for TypeExpr {
                 write!(f, ">")
             }
             Self::Array { elem, size } => write!(f, "Array<{elem}, {size}>"),
+            Self::Fn { params, ret, effects, once } => {
+                write!(f, "{}(", if *once { "FnOnce" } else { "Fn" })?;
+                for (i, p) in params.iter().enumerate() {
+                    if i != 0 {
+                        write!(f, ", ")?;
+                    }
+                    if p.mode != ParamMode::Read {
+                        write!(f, "{} ", p.mode)?;
+                    }
+                    write!(f, "{}", p.ty)?;
+                }
+                write!(f, ") returns {ret}")?;
+                if !effects.is_pure() {
+                    write!(f, " effects {effects}")?;
+                }
+                Ok(())
+            }
         }
     }
+}
+
+/// One parameter slot of a function type: its passing mode and type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FnParamType {
+    pub mode: ParamMode,
+    pub ty: TypeExpr,
 }

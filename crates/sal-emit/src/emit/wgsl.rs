@@ -70,7 +70,7 @@ fn wgsl_fn_ident(name: &str) -> String {
 /// WGSL name of a user `SAL-MIR` local; `None` for `$` compiler temporaries (they get fresh
 /// `sal_temp<n>` names). Contract snapshots `old` / `old.<n>` become `sal_old_<n>`, `ensures`
 /// result bindings `result` / `result.<n>` become `sal_res` / `sal_res_<n>`, and a shadowing
-/// `x.<n>` becomes `x_sal<n>`.
+/// `x.<n>` becomes `x_sal<n>` (with `x` escaped by `wgsl_ident`).
 // @sace-calls wgsl_ident
 fn wgsl_local_name(name: &str) -> Option<String> {
     if name.starts_with('$') {
@@ -82,7 +82,7 @@ fn wgsl_local_name(name: &str) -> Option<String> {
         ("result", None) => "sal_res".to_string(),
         ("result", Some(n)) => format!("sal_res_{n}"),
         (b, None) => wgsl_ident(b),
-        (b, Some(n)) => format!("{b}_sal{n}"),
+        (b, Some(n)) => format!("{}_sal{n}", wgsl_ident(b)),
     })
 }
 

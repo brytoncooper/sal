@@ -348,6 +348,8 @@ pub fn check_match_stmt(
         }
         // @sace-calls note_pattern_handles
         checker.note_pattern_handles(first_binding, scrutinee);
+        // @sace-calls note_pattern_closures
+        checker.note_pattern_closures(first_binding, scrutinee);
         if !check_branch_body(checker, &arm.body, arm.span, values.as_deref_mut()) {
             check_block_local_must_leaks(checker, &before, arm.span);
             non_returning_arms.push(checker.moved_ids.clone());

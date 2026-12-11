@@ -33,7 +33,7 @@ fn zero_value(module: &Module, ty: &TypeExpr) -> Result<EvalValue, String> {
             },
         },
         TypeExpr::Array { elem, size } => Ok(EvalValue::List(vec![zero_value(module, elem)?; *size])),
-        TypeExpr::Generic { .. } => Err(format!("cannot zero WGSL parameter type {ty}")),
+        TypeExpr::Generic { .. } | TypeExpr::Fn { .. } => Err(format!("cannot zero WGSL parameter type {ty}")),
     }
 }
 

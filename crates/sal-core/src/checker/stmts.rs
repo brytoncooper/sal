@@ -46,8 +46,9 @@ impl<'a> FnChecker<'a> {
                 } else if let Some(why) = self.table.type_wf_violation(declared) {
                     let _ = self.check_expr_for_sink(value, None);
                     self.push(span, format!("invalid type in `let {name}`: {why}"), None);
+                // @sace-calls type_assignable
                 } else if let Some(actual) = self.check_expr_for_sink(value, Some(declared))
-                    && !self.table.types_equal(declared, &actual)
+                    && !self.table.type_assignable(&actual, declared)
                 {
                     self.push(
                         span,
@@ -140,8 +141,9 @@ impl<'a> FnChecker<'a> {
         }
         let lhs_ty = self.check_expr(target);
         let rhs_ty = self.check_expr_expected(value, lhs_ty.as_ref());
+        // @sace-calls type_assignable
         if let (Some(l), Some(r)) = (lhs_ty, rhs_ty)
-            && !self.table.types_equal(&l, &r)
+            && !self.table.type_assignable(&r, &l)
         {
             self.push(span, format!("cannot assign `{r}` to target of type `{l}`"), None);
         }
@@ -255,8 +257,9 @@ impl<'a> FnChecker<'a> {
             Some(expr) => self.check_expr_for_sink(expr, Some(&expected_ret)),
             None => Some(TypeExpr::unit()),
         };
+        // @sace-calls type_assignable
         if let Some(actual) = actual
-            && !self.table.types_equal(&actual, &expected_ret)
+            && !self.table.type_assignable(&actual, &expected_ret)
         {
             self.push(
                 span,
@@ -282,12 +285,19 @@ impl<'a> FnChecker<'a> {
         let mut returned = false;
         for stmt in stmts {
             self.diverged_expr = false;
+            // @sace-calls check_closure_stmt
+            self.check_closure_stmt(stmt);
             match stmt {
+                // @sace-calls note_closure_binding
                 Stmt::Let { mutable, name, ty, value, span } => {
                     self.check_let_stmt(*mutable, name, ty.as_ref(), value, *span);
+                    self.note_closure_binding(name, value);
                 }
                 Stmt::Assign { target, value, span } => {
                     self.check_assign_stmt(target, value, *span);
+                    if let Expr::Var(root, _) = target {
+                        self.note_closure_binding(root, value);
+                    }
                 }
                 Stmt::If { cond, then_body, else_body, span } => {
                     if self.check_if_stmt(cond, then_body, else_body, *span, None) {
@@ -295,12 +305,15 @@ impl<'a> FnChecker<'a> {
                         break;
                     }
                 }
+                // @sace-calls note_loop_rebindings
                 Stmt::While { cond, body, span } => {
+                    self.note_loop_rebindings(body);
                     self.check_while_stmt(cond, body, *span);
                 }
                 // @sace-calls check_for_stmt
                 // @sace-calls check_loop_exit
                 Stmt::ForRange { var, start, end, body, span } => {
+                    self.note_loop_rebindings(body);
                     check_for_stmt(self, var, start, end, body, *span);
                 }
                 Stmt::Break(span) | Stmt::Continue(span) => {

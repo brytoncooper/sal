@@ -9,6 +9,7 @@ use super::infer::{
     float_literal_type, operand_priority, int_literal_type, is_integer, diverges, never_ty, option_payload,
 };
 use super::mangle::canon;
+use super::scope::Slot;
 use super::{MonoError, MonoResult};
 use sal_core::ast::{BinOp, CallArg, ContractClause, Expr, MatchArm, Span, Stmt, TypeExpr, UnaryOp};
 use sal_core::numeric::IntWidth;
@@ -17,30 +18,23 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A rewritten expression and its concrete source type.
 pub(crate) type Typed = (Expr, TypeExpr);
 
-/// Combined statement / expression nesting limit (the checker caps expressions at 128).
-const MAX_DEPTH: usize = 256;
-
 /// Rewriting state of one concrete function body.
 pub(crate) struct FnCx<'m> {
     pub(crate) m: &'m mut Mono,
     pub(crate) symbol: String,
     pub(crate) ret: TypeExpr,
-    scopes: Vec<BTreeMap<String, TypeExpr>>,
-    subst: BTreeMap<String, TypeExpr>,
-    fresh: u32,
+    /// Lexical scopes, innermost last (see `scope`).
+    pub(super) scopes: Vec<BTreeMap<String, Slot>>,
+    pub(crate) subst: BTreeMap<String, TypeExpr>,
+    pub(super) fresh: u32,
     /// `__sal_` identifiers the user wrote in this function (never reused by `fresh`).
-    taken: BTreeSet<String>,
-    depth: usize,
+    pub(super) taken: BTreeSet<String>,
+    pub(super) depth: usize,
 }
 
 impl<'m> FnCx<'m> {
     pub(crate) fn new(m: &'m mut Mono, symbol: &str, ret: TypeExpr, subst: BTreeMap<String, TypeExpr>) -> Self {
         Self { m, symbol: symbol.to_string(), ret, scopes: vec![BTreeMap::new()], subst, fresh: 0, taken: BTreeSet::new(), depth: 0 }
-    }
-
-    /// Never hand out any of `names` (the user's own `__sal_` identifiers) from [`Self::fresh`].
-    pub(crate) fn reserve(&mut self, names: BTreeSet<String>) {
-        self.taken.extend(names);
     }
 
     // @sace-calls ty
@@ -54,52 +48,6 @@ impl<'m> FnCx<'m> {
         canon(&ty.substitute(&self.subst))
     }
 
-    pub(crate) fn bind(&mut self, name: &str, ty: TypeExpr) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), ty);
-        }
-    }
-
-    pub(crate) fn local(&self, name: &str) -> Option<TypeExpr> {
-        self.scopes.iter().rev().find_map(|scope| scope.get(name).cloned())
-    }
-
-    // @sace-calls new
-    pub(crate) fn push_scope(&mut self) {
-        self.scopes.push(BTreeMap::new());
-    }
-
-    pub(crate) fn pop_scope(&mut self) {
-        self.scopes.pop();
-    }
-
-    /// A fresh local name (the `__sal_` prefix is reserved for synthesized code) that is neither
-    /// in scope nor written anywhere in the user's function, so it can never capture a user name.
-    // @sace-calls local
-    pub(crate) fn fresh(&mut self) -> String {
-        loop {
-            self.fresh += 1;
-            let name = format!("__sal_v{}", self.fresh);
-            if !self.taken.contains(&name) && self.local(&name).is_none() {
-                return name;
-            }
-        }
-    }
-
-    /// Enters one nesting level, failing cleanly on pathological depth.
-    // @sace-calls err
-    pub(crate) fn enter(&mut self) -> MonoResult<()> {
-        if self.depth >= MAX_DEPTH {
-            return Err(self.err(format!("nesting deeper than {MAX_DEPTH} levels")));
-        }
-        self.depth += 1;
-        Ok(())
-    }
-
-    pub(crate) fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
-    }
-
     // @sace-calls bind
     // @sace-calls expr
     // @sace-calls pop_scope
@@ -109,7 +57,8 @@ impl<'m> FnCx<'m> {
             ContractClause::Requires(e, span) => ContractClause::Requires(self.expr(e, None)?.0, *span),
             ContractClause::Ensures(e, span) => {
                 self.push_scope();
-                self.bind("result", self.ret.clone());
+                let ret = self.ret.clone();
+                self.bind("result", ret);
                 let out = self.expr(e, None);
                 self.pop_scope();
                 ContractClause::Ensures(out?.0, *span)
@@ -117,7 +66,7 @@ impl<'m> FnCx<'m> {
         })
     }
 
-    /// Rewrites `e` under the contextual type `exp`.
+    /// Rewrites `e` under the contextual type `exp`, one nesting level deeper.
     // @sace-calls enter
     // @sace-calls expr_inner
     // @sace-calls leave
@@ -144,6 +93,8 @@ impl<'m> FnCx<'m> {
     // @sace-calls try_expr
     // @sace-calls unary
     // @sace-calls var
+    // @sace-calls closure_expr
+    // @sace-calls member_call
     fn expr_inner(&mut self, e: &Expr, exp: Option<&TypeExpr>) -> MonoResult<Typed> {
         match e {
             Expr::IntLit(..) => Ok((e.clone(), int_literal_type(exp))),
@@ -161,7 +112,7 @@ impl<'m> FnCx<'m> {
             Expr::Binary { op, lhs, rhs, span } => self.binary(*op, lhs, rhs, *span, exp),
             Expr::FieldAccess { base, field, span } => self.field_access(base, field, *span),
             Expr::Call { callee, args, span, type_args } => self.call(callee, type_args, args, *span, exp),
-            Expr::MethodCall { receiver, method, args, span } => self.method_call(receiver, method, args, *span),
+            Expr::MethodCall { receiver, method, args, span } => self.member_call(receiver, method, args, *span),
             Expr::Old { expr, span } => {
                 let (inner, ty) = self.expr(expr, exp)?;
                 Ok((Expr::Old { expr: Box::new(inner), span: *span }, ty))
@@ -169,6 +120,7 @@ impl<'m> FnCx<'m> {
             Expr::Try { expr, span } => self.try_expr(expr, *span, exp),
             Expr::If { .. } | Expr::Match { .. } => self.branch_expr(e, exp),
             Expr::ArrayLit { elements, span } => self.array_lit(elements, *span, exp),
+            Expr::Closure { .. } | Expr::CallExpr { .. } => self.closure_expr(e, exp),
         }
     }
 
@@ -180,9 +132,14 @@ impl<'m> FnCx<'m> {
     // @sace-calls named
     // @sace-calls option_payload
     // @sace-calls variant_target
+    // @sace-calls closure_var
+    // @sace-calls known_bound
     fn var(&mut self, name: &str, span: Span, exp: Option<&TypeExpr>) -> MonoResult<Typed> {
         if let Some(ty) = self.local(name) {
             return Ok((Expr::Var(name.to_string(), span), ty));
+        }
+        if self.known_bound(name).is_some() {
+            return self.closure_var(name, span, exp);
         }
         if name == "None" {
             let payload = option_payload(exp).ok_or_else(|| self.err("`None` needs an expected `Option<T>` type"))?;
@@ -202,7 +159,7 @@ impl<'m> FnCx<'m> {
         if name == "Unit" {
             return Ok((Expr::Var(name.to_string(), span), TypeExpr::unit()));
         }
-        Err(self.err(format!("unknown identifier `{name}`")))
+        self.closure_var(name, span, exp)
     }
 
     // @sace-calls expr
@@ -311,8 +268,7 @@ impl<'m> FnCx<'m> {
     // @sace-calls expr
     // @sace-calls new
     // @sace-calls sig_args
-    fn method_call(&mut self, receiver: &Expr, method: &str, args: &[CallArg], span: Span) -> MonoResult<Typed> {
-        let (r, rt) = self.expr(receiver, None)?;
+    pub(crate) fn method_call(&mut self, r: Expr, rt: &TypeExpr, method: &str, args: &[CallArg], span: Span) -> MonoResult<Typed> {
         let sig = match &rt {
             TypeExpr::Named(n) => self.m.table.interfaces.get(n).and_then(|i| i.methods.iter().find(|m| m.name == method)).cloned(),
             _ => None,
@@ -323,8 +279,8 @@ impl<'m> FnCx<'m> {
         Ok((Expr::MethodCall { receiver: Box::new(r), method: method.to_string(), args, span }, canon(&sig.ret)))
     }
 
-    /// A block whose tail statement yields the value of an `if` / `match` expression branch;
-    /// the type is `None` when the branch diverges.
+    /// A block (its own scope) whose tail statement yields the value of an `if` / `match`
+    /// expression branch; the type is `None` when the branch diverges.
     // @sace-calls pop_scope
     // @sace-calls push_scope
     // @sace-calls value_tail
@@ -339,12 +295,12 @@ impl<'m> FnCx<'m> {
     // @sace-calls expr
     // @sace-calls new
     // @sace-calls stmt
-    // @sace-calls stmts
+    // @sace-calls stmts_then
     fn value_tail(&mut self, body: &[Stmt], exp: Option<&TypeExpr>) -> MonoResult<(Vec<Stmt>, Option<TypeExpr>)> {
         let Some((tail, init)) = body.split_last() else {
             return Ok((Vec::new(), None));
         };
-        let mut stmts = self.stmts(init)?;
+        let mut stmts = self.stmts_then(init, std::slice::from_ref(tail))?;
         if let Stmt::Expr { expr, span } = tail {
             let (x, ty) = self.expr(expr, exp)?;
             stmts.push(Stmt::Expr { expr: x, span: *span });
@@ -395,8 +351,8 @@ impl<'m> FnCx<'m> {
         Ok((out, first.unwrap_or_else(never_ty)))
     }
 
-    /// One `match` arm: the rewritten pattern binds payload locals for its body. With
-    /// `value = Some(exp)` the body is a value branch.
+    /// One `match` arm: the rewritten pattern binds payload locals for its body (shadowing any
+    /// known closure of the same name). With `value = Some(exp)` the body is a value branch.
     // @sace-calls bind
     // @sace-calls block
     // @sace-calls pattern

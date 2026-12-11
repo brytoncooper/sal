@@ -101,7 +101,8 @@ impl<'a> FnChecker<'a> {
         seen_roots.extend(arg_roots);
         if let Some(actual) = &arg_ty {
             let ok = match (&mut ctor.infer, &expected) {
-                (_, Some(want)) => self.table.types_equal(actual, want),
+                // @sace-calls type_assignable
+                (_, Some(want)) => self.table.type_assignable(actual, want),
                 (Some(infer), None) => infer.unify(self.table, &ef.ty, actual),
                 (None, None) => true,
             };

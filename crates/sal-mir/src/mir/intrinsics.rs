@@ -55,7 +55,13 @@ fn trivially_pure(e: &Expr) -> bool {
         Expr::FieldAccess { base, .. } => trivially_pure(base),
         Expr::Binary { lhs, rhs, .. } => trivially_pure(lhs) && trivially_pure(rhs),
         Expr::ArrayLit { elements, .. } => elements.iter().all(trivially_pure),
-        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Try { .. } | Expr::If { .. } | Expr::Match { .. } => false,
+        Expr::Call { .. }
+        | Expr::MethodCall { .. }
+        | Expr::Try { .. }
+        | Expr::If { .. }
+        | Expr::Match { .. }
+        | Expr::Closure { .. }
+        | Expr::CallExpr { .. } => false,
     }
 }
 

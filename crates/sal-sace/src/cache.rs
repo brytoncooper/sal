@@ -9,8 +9,9 @@
 
 use crate::{LANGUAGE, validate};
 use sace_model::{Diagnostic, EdgeKind, Snapshot, SymbolId, SymbolVersion};
+use crate::refs::symbol_refs;
 use crate::validate::ref_candidates;
-use sal_core::{Item, extract_refs, parse_item};
+use sal_core::{Item, parse_item};
 use std::collections::{BTreeMap, BTreeSet};
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -83,6 +84,7 @@ fn symbol_display_name<'a>(snapshot: &'a Snapshot, id: &SymbolId) -> Option<&'a 
         .map(|sv| sv.display_name.as_str())
 }
 
+// @sace-calls symbol_refs
 fn add_direct_callers(
     snapshot: &Snapshot,
     target_id: &SymbolId,
@@ -112,9 +114,9 @@ fn add_direct_callers(
             || match parse_item(&sv.body) {
                 Ok(Item::Fn(f)) => {
                     let sig = Item::ExternFn(f.sig);
-                    extract_refs(&sig).iter().any(|r| names_target(&sig, &r.name))
+                    symbol_refs(&sig).iter().any(|r| names_target(&sig, &r.name))
                 }
-                Ok(item) => extract_refs(&item).iter().any(|r| names_target(&item, &r.name)),
+                Ok(item) => symbol_refs(&item).iter().any(|r| names_target(&item, &r.name)),
                 Err(_) => sv.refs.iter().any(|e| {
                     (e.kind == EdgeKind::TypeRef && e.to == *target_id)
                         || (e.kind == EdgeKind::Unresolved && target_names.contains(e.to.as_str()))
@@ -197,6 +199,7 @@ impl SalValidationCache {
     /// changes at arbitrary depth invalidate cached validation outcomes deterministically.
     /// Returns `None` if `symbol_id` is absent, deleted (`!alive`), or not a SAL symbol.
     #[must_use]
+    // @sace-calls symbol_refs
     pub fn compute_key(&self, snapshot: &Snapshot, symbol_id: &SymbolId) -> Option<ContentKey> {
         let sv = snapshot.symbols.get(symbol_id).filter(|s| s.alive && s.language == LANGUAGE)?;
 
@@ -207,7 +210,7 @@ impl SalValidationCache {
                     Item::Fn(f) => Item::ExternFn(f.sig),
                     other => other,
                 };
-                extract_refs(&item)
+                symbol_refs(&item)
                     .into_iter()
                     .flat_map(|r| ref_candidates(item.namespace_path(), &r.name))
                     .collect::<BTreeSet<String>>()
@@ -231,7 +234,7 @@ impl SalValidationCache {
             if e.kind == EdgeKind::Unresolved { frontier_names.insert(e.to.clone()); } else { frontier_ids.insert(e.to.clone()); }
         }
         if let Ok(item) = parse_item(&sv.body) {
-            frontier_names.extend(extract_refs(&item).into_iter().flat_map(|r| ref_candidates(item.namespace_path(), &r.name)));
+            frontier_names.extend(symbol_refs(&item).into_iter().flat_map(|r| ref_candidates(item.namespace_path(), &r.name)));
         }
 
         while !frontier_ids.is_empty() || !frontier_names.is_empty() {

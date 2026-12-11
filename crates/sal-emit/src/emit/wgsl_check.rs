@@ -68,7 +68,7 @@ fn wgsl_has_zero_array(ty: &TypeExpr) -> bool {
         TypeExpr::Array { size: 0, .. } => true,
         TypeExpr::Array { elem, .. } => wgsl_has_zero_array(elem),
         TypeExpr::Generic { args, .. } => args.iter().any(wgsl_has_zero_array),
-        TypeExpr::Named(_) => false,
+        TypeExpr::Named(_) | TypeExpr::Fn { .. } => false,
     }
 }
 

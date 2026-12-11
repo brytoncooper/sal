@@ -173,6 +173,16 @@ impl SymbolTable {
                 TypeExpr::Array { elem: ea, size: sa },
                 TypeExpr::Array { elem: eb, size: sb },
             ) => sa == sb && self.types_equal(ea, eb),
+            (
+                TypeExpr::Fn { params: pa, ret: ra, effects: fa, once: oa },
+                TypeExpr::Fn { params: pb, ret: rb, effects: fb, once: ob },
+            ) => {
+                oa == ob
+                    && fa == fb
+                    && pa.len() == pb.len()
+                    && pa.iter().zip(pb).all(|(x, y)| x.mode == y.mode && self.types_equal(&x.ty, &y.ty))
+                    && self.types_equal(ra, rb)
+            }
             _ => false,
         }
     }
@@ -190,6 +200,7 @@ impl SymbolTable {
             },
             TypeExpr::Generic { args, .. } => args.iter().find_map(Self::legacy_type_hint),
             TypeExpr::Array { elem, .. } => Self::legacy_type_hint(elem),
+            TypeExpr::Fn { .. } => None,
         }
     }
 

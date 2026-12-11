@@ -18,6 +18,10 @@ fn check_type(ty: &TypeExpr, generic_decls: &[String]) {
             args.iter().for_each(|a| check_type(a, generic_decls));
         }
         TypeExpr::Array { elem, .. } => check_type(elem, generic_decls),
+        TypeExpr::Fn { params, ret, .. } => {
+            params.iter().for_each(|p| check_type(&p.ty, generic_decls));
+            check_type(ret, generic_decls);
+        }
     }
 }
 
@@ -30,7 +34,7 @@ fn check_expr(expr: &Expr, g: &[String]) {
             type_args.iter().for_each(|t| check_type(t, g));
             args.iter().for_each(|a| check_expr(&a.expr, g));
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
             check_expr(receiver, g);
             args.iter().for_each(|a| check_expr(&a.expr, g));
         }
@@ -59,6 +63,7 @@ fn check_expr(expr: &Expr, g: &[String]) {
         }
         Expr::ArrayLit { elements, .. } => elements.iter().for_each(|e| check_expr(e, g)),
         Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) => {}
+        Expr::Closure { .. } => panic!("closure survived monomorphization"),
     }
 }
 

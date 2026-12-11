@@ -6,7 +6,7 @@
 //! same shapes (choice variants in declaration order, then payload fields; `None < Some`,
 //! `Ok < Err`); a float is ordered only as a top-level scalar, since NaN breaks a total
 //! order inside aggregates. `Hash` is `Eq` without any float. Every trait rejects `Secret`
-//! (constant-time boundary), linear `must` values and opaque type parameters.
+//! (constant-time boundary), linear `must` values, opaque type parameters and function types.
 
 use super::SymbolTable;
 use crate::ast::TypeExpr;
@@ -63,6 +63,9 @@ impl SymbolTable {
                 "Id" if tr != StructuralTrait::Eq => Some(format!("`{cur}` has no structural {}", tr.label())),
                 _ => None,
             },
+            // Function values compare by identity at best; a closure environment has no
+            // structural equality, order or hash (so no `Map<Fn, V>` / `Set<Fn>` keys either).
+            TypeExpr::Fn { .. } => Some(format!("function type `{cur}` has no structural {}", tr.label())),
             _ => None,
         }
     }

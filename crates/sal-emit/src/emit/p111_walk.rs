@@ -2,13 +2,24 @@
 
 #![forbid(unsafe_code)]
 
-use sal_core::ast::{Expr, MatchArm, Stmt};
+use sal_core::ast::{Expr, MatchArm, Stmt, TypeExpr};
 
 /// One node visited by [`walk_stmts`] / [`walk_expr`].
 #[derive(Clone, Copy)]
 pub(super) enum Node<'a> {
     Expr(&'a Expr),
     Stmt(&'a Stmt),
+}
+
+/// The types written at `node`: a `let` annotation, a cast target, explicit call type
+/// arguments, and a closure literal's parameter and return types.
+pub(super) fn node_types<'a>(node: Node<'a>) -> Vec<&'a TypeExpr> {
+    match node {
+        Node::Stmt(Stmt::Let { ty: Some(ty), .. }) | Node::Expr(Expr::Cast { ty, .. }) => vec![ty],
+        Node::Expr(Expr::Call { type_args, .. }) => type_args.iter().collect(),
+        Node::Expr(Expr::Closure { params, ret_type, .. }) => params.iter().map(|p| &p.ty).chain([ret_type.as_ref()]).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Direct child expressions of a non-branch expression.
@@ -22,13 +33,18 @@ fn sub_exprs(expr: &Expr) -> Vec<&Expr> {
         | Expr::FieldAccess { base: expr, .. } => vec![expr],
         Expr::Binary { lhs, rhs, .. } => vec![lhs, rhs],
         Expr::Call { args, .. } => args.iter().map(|arg| &arg.expr).collect(),
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
             std::iter::once(receiver.as_ref()).chain(args.iter().map(|arg| &arg.expr)).collect()
         }
         Expr::ArrayLit { elements, .. } => elements.iter().collect(),
         Expr::If { cond, .. } => vec![cond],
         Expr::Match { scrutinee, .. } => vec![scrutinee],
-        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) | Expr::Var(..) => Vec::new(),
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::Var(..)
+        | Expr::Closure { .. } => Vec::new(),
     }
 }
 
@@ -41,6 +57,9 @@ pub(super) fn walk_expr(expr: &Expr, f: &mut dyn FnMut(Node<'_>)) {
             walk_stmts(else_body, f);
         }
         Expr::Match { arms, .. } => walk_arms(arms, f),
+        // A closure body is lowered into the module (a Mode A specialization or a lifted
+        // function), so every source-level check must see it.
+        Expr::Closure { body, .. } => walk_stmts(body, f),
         _ => {}
     }
 }

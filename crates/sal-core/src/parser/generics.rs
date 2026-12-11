@@ -1,12 +1,58 @@
 //! Gleam-style lowercase opaque generics: declaration type parameters (`record Box<a>`,
 //! `choice Pair<a, b>`, `function f<a>(...)`), Gleam-style inference of function type
-//! parameters, and explicit call type arguments (`f<Int32>(x)`, `ns::Box<Int32>(value: 1)`).
+//! parameters, explicit call type arguments (`f<Int32>(x)`, `ns::Box<Int32>(value: 1)`),
+//! call argument lists, and function-value types (`Fn(Int, edit Bool) returns Int`).
 
 use super::{ParseError, Parser};
-use crate::ast::{FnSig, TypeExpr, is_lowercase_ident};
+use crate::ast::{CallArg, EffectSet, Expr, FnParamType, FnSig, TypeExpr, is_lowercase_ident};
 use crate::lexer::TokenKind;
 
 impl Parser {
+    /// Function-value type after its `Fn` / `FnOnce` name:
+    /// `(A, edit B, take C) returns R [effects none | effects [io, ...]]`.
+    /// Each slot's mode defaults to `read`, `returns` is required, and a same-line `effects`
+    /// clause binds to this (innermost) function type; it is pure when omitted.
+    // @sace-calls take_mode
+    // @sace-calls parse_type
+    // @sace-calls parse_effects
+    pub(super) fn parse_fn_type(&mut self, once: bool) -> Result<TypeExpr, ParseError> {
+        let keyword = if once { "FnOnce" } else { "Fn" };
+        self.consume(&TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        self.skip_newlines();
+        while !matches!(self.peek_kind(), TokenKind::RParen) {
+            let mode = self.take_mode();
+            let ty = self.parse_type()?;
+            params.push(FnParamType { mode, ty });
+            self.skip_newlines();
+            if !matches!(self.peek_kind(), TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+            self.skip_newlines();
+        }
+        self.consume(&TokenKind::RParen, "`)` to close the function type parameters")?;
+        if !matches!(self.peek_kind(), TokenKind::Returns) {
+            return self.err(format!(
+                "expected `returns Type` after `{keyword}(...)`, e.g. `{keyword}(Int) returns Bool`"
+            ));
+        }
+        self.advance();
+        let ret = self.parse_type()?;
+        let effects = if matches!(self.peek_kind(), TokenKind::Effects) {
+            self.advance();
+            self.parse_effects()?
+        } else {
+            EffectSet::none()
+        };
+        Ok(TypeExpr::Fn {
+            params,
+            ret: Box::new(ret),
+            effects: Box::new(effects),
+            once,
+        })
+    }
+
     /// Optional `<a, b>` after a declaration name. Every name must be a distinct lowercase
     /// identifier; uppercase or repeated names are rejected with a parse error.
     pub fn parse_type_params(&mut self) -> Result<Vec<String>, ParseError> {
@@ -57,7 +103,8 @@ impl Parser {
 
     /// True when the cursor starts `<T1, T2>(`: the `<` touches the callee, the list
     /// holds only type tokens, and its closing `>` touches `(`. Spaced comparisons such
-    /// as `x < y` or `a < b and c > (d)` are never call type arguments.
+    /// as `x < y` or `a < b and c > (d)` are never call type arguments. Parentheses, modes
+    /// and `returns` / `effects` clauses count only inside an `Fn(...)` / `FnOnce(...)` type.
     // @sace-calls prev_ident_end
     fn at_call_type_args(&self) -> bool {
         let Some((line, end_col)) = self.prev_ident_end() else {
@@ -67,7 +114,9 @@ impl Parser {
             Some(tok) if tok.kind == TokenKind::Lt && tok.span.line == line && tok.span.col == end_col => {}
             _ => return false,
         }
+        let prev = |i: usize| i.checked_sub(1).and_then(|j| self.tokens.get(j)).map(|t| &t.kind);
         let mut depth: i64 = 0;
+        let mut parens: i64 = 0;
         let mut idx = self.pos;
         while let Some(tok) = self.tokens.get(idx) {
             let width = match tok.kind {
@@ -85,7 +134,18 @@ impl Parser {
                 }
                 TokenKind::Ident(_) | TokenKind::ColonColon | TokenKind::Comma => 0,
                 // Only an `Array<T, N>` size: `x<1>(y)` stays a comparison.
-                TokenKind::Int(_) if idx.checked_sub(1).and_then(|i| self.tokens.get(i)).is_some_and(|t| t.kind == TokenKind::Comma) => 0,
+                TokenKind::Int(_) if matches!(prev(idx), Some(TokenKind::Comma)) => 0,
+                TokenKind::LParen if matches!(prev(idx), Some(TokenKind::Ident(n)) if n == "Fn" || n == "FnOnce") => {
+                    parens += 1;
+                    0
+                }
+                TokenKind::RParen if parens > 0 => {
+                    parens -= 1;
+                    0
+                }
+                TokenKind::Read | TokenKind::Edit | TokenKind::Take if parens > 0 => 0,
+                TokenKind::LBracket if matches!(prev(idx), Some(TokenKind::Effects)) => 0,
+                TokenKind::Returns | TokenKind::Effects | TokenKind::NoneKw | TokenKind::RBracket => 0,
                 _ => return false,
             };
             if depth < 0 {
@@ -101,6 +161,117 @@ impl Parser {
             idx += 1;
         }
         false
+    }
+
+    /// `(arg, mode arg, name: arg, name: mode arg, ...)` call arguments; newlines and a
+    /// trailing comma are allowed inside the parentheses. Each argument list is one nesting
+    /// level, so `f(g(h(...)))` hits the depth limit before it can exhaust the stack.
+    pub(super) fn parse_args(&mut self) -> Result<Vec<CallArg>, ParseError> {
+        self.consume(&TokenKind::LParen, "`(`")?;
+        self.enter_depth()?;
+        self.paren_depth += 1;
+        let mut args = Vec::new();
+        let mut max_h = 0_usize;
+        self.skip_newlines();
+        if !matches!(self.peek_kind(), TokenKind::RParen) {
+            loop {
+                self.skip_newlines();
+                let sp = self.peek().span;
+                let has_prefix_mode = matches!(
+                    self.peek_kind(),
+                    TokenKind::Read | TokenKind::Edit | TokenKind::Take
+                );
+                let mut mode = self.take_mode();
+
+                // Named arg: `field: expr` or `field: take expr`
+                let name = if matches!(self.peek_kind(), TokenKind::Ident(_))
+                    && self
+                        .tokens
+                        .get(self.pos + 1)
+                        .is_some_and(|t| t.kind == TokenKind::Colon)
+                {
+                    let (n, _) = self.expect_ident("argument name")?;
+                    self.advance(); // `:`
+                    self.skip_newlines();
+                    if matches!(
+                        self.peek_kind(),
+                        TokenKind::Read | TokenKind::Edit | TokenKind::Take
+                    ) {
+                        if has_prefix_mode {
+                            return self.err("duplicate parameter mode qualifier in named argument");
+                        }
+                        mode = self.take_mode();
+                    }
+                    Some(n)
+                } else {
+                    None
+                };
+
+                let expr = self.parse_expr()?;
+                max_h = max_h.max(self.last_expr_height);
+                args.push(CallArg {
+                    mode,
+                    name,
+                    expr,
+                    span: sp,
+                });
+                self.skip_newlines();
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.advance();
+                    self.skip_newlines();
+                    if matches!(self.peek_non_newline_kind(), TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.paren_depth = self.paren_depth.saturating_sub(1);
+        self.exit_depth();
+        self.consume(&TokenKind::RParen, "`)`")?;
+        self.last_expr_height = max_h;
+        Ok(args)
+    }
+
+    /// True when a `(` at the cursor calls the closure value `callee` (`Expr::CallExpr`): the
+    /// callee is a closure literal or ends in `)` (a call, a parenthesised expression or
+    /// another indirect call), as in `makeAdder(1)(2)` or `(r.cb)(x)`. `r.cb(x)` stays a
+    /// method call because the postfix `.name(` arm consumes it first.
+    pub(super) fn at_indirect_call(&self, callee: &Expr) -> bool {
+        let after_paren = self
+            .pos
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .is_some_and(|t| t.kind == TokenKind::RParen);
+        matches!(self.peek_kind(), TokenKind::LParen)
+            && (after_paren || matches!(callee, Expr::Closure { .. }))
+    }
+
+    /// `.field` or `.method(args)` after `receiver`, extending the postfix chain `height`.
+    // @sace-calls parse_args
+    pub(super) fn parse_dot_suffix(&mut self, receiver: Expr, height: &mut usize) -> Result<Expr, ParseError> {
+        let span = self.advance().span;
+        let (field, _) = self.expect_ident("field or method name")?;
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            let args = self.parse_args()?;
+            *height = (*height).max(self.last_expr_height).saturating_add(1);
+            self.check_depth(self.depth.saturating_add(*height))?;
+            return Ok(Expr::MethodCall { receiver: Box::new(receiver), method: field, args, span });
+        }
+        *height = height.saturating_add(1);
+        self.check_depth(self.depth.saturating_add(*height))?;
+        Ok(Expr::FieldAccess { base: Box::new(receiver), field, span })
+    }
+
+    /// `callee(args)` through a closure value (`Expr::CallExpr`), extending the chain `height`.
+    // @sace-calls parse_args
+    pub(super) fn parse_indirect_call(&mut self, callee: Expr, height: &mut usize) -> Result<Expr, ParseError> {
+        let span = self.peek().span;
+        let args = self.parse_args()?;
+        *height = (*height).max(self.last_expr_height).saturating_add(1);
+        self.check_depth(self.depth.saturating_add(*height))?;
+        Ok(Expr::CallExpr { callee: Box::new(callee), args, span })
     }
 
     /// Explicit call type arguments right after a callee path, when present.
