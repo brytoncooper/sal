@@ -195,6 +195,8 @@ pub fn emit_dec_cast(emitter: &mut WasmEmitter<'_>, src: WasmScalar, dst: WasmSc
 }
 
 // @sace-calls emit_keep_decimals
+// @sace-calls wasm_tag_bytes
+// @sace-calls wasm_load_mem
 /// Marks every `Decimal128` handle stored in the value of type `ty` at `loc` as surviving.
 fn emit_keep_decimals(emitter: &mut WasmEmitter<'_>, ty: &MirType, loc: &MemLoc) -> Result<(), WasmError> {
     let mir = emitter.mir;
@@ -215,7 +217,8 @@ fn emit_keep_decimals(emitter: &mut WasmEmitter<'_>, ty: &MirType, loc: &MemLoc)
         }
         MirType::Choice(n) => {
             let off = emitter.push_loc_base(loc, 0);
-            emitter.code.load_val(ValType::I64, off);
+            let tag_bytes = emitter.wasm_tag_bytes(ty);
+            emitter.code.wasm_load_mem(ValType::I64, tag_bytes, off);
             let tag = emitter.fresh_local(ValType::I64);
             emitter.code.local_set(tag);
             for v in mir.choices.get(n).into_iter().flat_map(|c| &c.variants) {

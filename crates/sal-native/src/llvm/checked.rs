@@ -1,11 +1,15 @@
 //! Checked arithmetic, comparisons, short-circuit logic, and checked casts in LLVM IR.
 //!
 //! Integer `add`/`sub`/`mul` use `llvm.{s,u}{add,sub,mul}.with.overflow.iN`; division guards
-//! `b == 0` and `MIN / -1`; narrowing and float-to-int casts guard range, NaN, and infinity.
-//! Every failure branches to the shared `@.sal.trap(code)` stub.
+//! `b == 0` (`TRAP_DIV_ZERO`) and signed `MIN / -1` / `MIN % -1` (`TRAP_OVERFLOW`);
+//! narrowing and float-to-int casts guard range, NaN, and infinity.
+//! Every failure branches to the shared `@.sal.trap(code)` stub. A guard is omitted only when
+//! the sound operand ranges of [`super::range`] prove it can never fire (the operation is then
+//! emitted with `nsw` / `nuw`, or as a plain `trunc` / `sext` / `zext` for casts).
 
 use super::expr::{float_const, int_const};
 use super::func::FnEmitter;
+use super::range::{IntRange, binop_range};
 use super::{LlvmError, llvm_ty};
 use crate::jit::checked_cast::{float_to_int_bounds_f32, float_to_int_bounds_f64};
 use sal_mir::mir::{MirExpr, MirType, TRAP_CAST, TRAP_DIV_ZERO, TRAP_OVERFLOW};
@@ -39,6 +43,7 @@ impl FnEmitter<'_> {
         self.assign(&format!("zext i1 {c} to i64"))
     }
 
+    // @sace-calls expr_range
     pub fn unary(&mut self, op: UnaryOp, operand: &MirExpr) -> Result<String, LlvmError> {
         let v = self.scalar(operand)?;
         let ty = llvm_ty(&operand.ty);
@@ -52,6 +57,9 @@ impl FnEmitter<'_> {
             }
             (UnaryOp::Neg, MirType::Float32 | MirType::Float64) => Ok(self.assign(&format!("fneg {ty} {v}"))),
             (UnaryOp::Neg, MirType::Int(w)) if w.is_signed() => {
+                if self.expr_range(operand).is_some_and(|r| r.lo > w.min_val()) {
+                    return Ok(self.assign(&format!("sub nsw {ty} 0, {v}")));
+                }
                 let min = int_const(w.min_val(), &operand.ty);
                 let c = self.assign(&format!("icmp eq {ty} {v}, {min}"));
                 self.trap_if(&c, TRAP_OVERFLOW);
@@ -61,6 +69,7 @@ impl FnEmitter<'_> {
         }
     }
 
+    // @sace-calls expr_range
     // @sace-calls decimal_binop
     // @sace-calls int_binop
     // @sace-calls logical
@@ -93,12 +102,19 @@ impl FnEmitter<'_> {
                 };
                 Ok(self.assign(&format!("{instr} {ty} {l}, {r}")))
             }
-            MirType::Int(w) => self.int_binop(op, *w, &l, &r),
-            _ => self.int_binop(op, IntWidth::Int64, &l, &r),
+            MirType::Int(w) => {
+                let operands = self.expr_range(lhs).zip(self.expr_range(rhs));
+                self.int_binop(op, *w, &l, &r, operands)
+            }
+            _ => self.int_binop(op, IntWidth::Int64, &l, &r, None),
         }
     }
 
-    fn int_binop(&mut self, op: BinOp, w: IntWidth, l: &str, r: &str) -> Result<String, LlvmError> {
+    // @sace-calls contains
+    // @sace-calls fits
+    // @sace-calls binop_range
+    /// Integer `op` on `l` / `r`; `operands` are their proved ranges when known.
+    fn int_binop(&mut self, op: BinOp, w: IntWidth, l: &str, r: &str, operands: Option<(IntRange, IntRange)>) -> Result<String, LlvmError> {
         let ty = int_ty(w);
         let signed = w.is_signed();
         if let Some(pred) = icmp_pred(op, signed) {
@@ -111,6 +127,10 @@ impl FnEmitter<'_> {
                     BinOp::Sub => "sub",
                     _ => "mul",
                 };
+                if operands.and_then(|(a, b)| binop_range(op, a, b)).is_some_and(|out| out.fits(w)) {
+                    let no_wrap = if signed { "nsw" } else { "nuw" };
+                    return Ok(self.assign(&format!("{base} {no_wrap} {ty} {l}, {r}")));
+                }
                 let intrinsic = format!("llvm.{}{base}.with.overflow.{ty}", if signed { 's' } else { 'u' });
                 let pair = format!("{{ {ty}, i1 }}");
                 self.st.declare(&intrinsic, &pair, &format!("{ty}, {ty}"));
@@ -121,14 +141,18 @@ impl FnEmitter<'_> {
                 Ok(value)
             }
             BinOp::Div | BinOp::Rem => {
-                let zero = self.assign(&format!("icmp eq {ty} {r}, 0"));
-                self.trap_if(&zero, TRAP_DIV_ZERO);
-                if signed {
+                let nonzero = operands.is_some_and(|(_, b)| !b.contains(0));
+                let no_min_neg1 = operands.is_some_and(|(a, b)| !a.contains(w.min_val()) || !b.contains(-1));
+                if !nonzero {
+                    let zero = self.assign(&format!("icmp eq {ty} {r}, 0"));
+                    self.trap_if(&zero, TRAP_DIV_ZERO);
+                }
+                if signed && !no_min_neg1 {
                     let min = int_const(w.min_val(), &MirType::Int(w));
                     let is_min = self.assign(&format!("icmp eq {ty} {l}, {min}"));
                     let is_m1 = self.assign(&format!("icmp eq {ty} {r}, -1"));
                     let both = self.assign(&format!("and i1 {is_min}, {is_m1}"));
-                    self.trap_if(&both, TRAP_DIV_ZERO);
+                    self.trap_if(&both, TRAP_OVERFLOW);
                 }
                 let instr = match (op, signed) {
                     (BinOp::Div, true) => "sdiv",
@@ -170,6 +194,9 @@ impl FnEmitter<'_> {
         Ok(out)
     }
 
+    // @sace-calls refine_on_edge
+    /// Short-circuit `and` / `or`: the right operand is emitted under the ranges refined by the
+    /// left operand's outcome on that edge (`true` for `and`, `false` for `or`).
     fn logical(&mut self, op: BinOp, lhs: &MirExpr, rhs: &MirExpr) -> Result<String, LlvmError> {
         let l = self.scalar(lhs)?;
         let lb = self.assign(&format!("icmp ne i64 {l}, 0"));
@@ -183,7 +210,11 @@ impl FnEmitter<'_> {
             "1"
         };
         self.start_block(&rhs_l);
-        let r = self.scalar(rhs)?;
+        let outer = self.ranges.clone();
+        self.rcx.refine_on_edge(lhs, op == BinOp::And, &mut self.ranges);
+        let r = self.scalar(rhs);
+        self.ranges = outer;
+        let r = r?;
         let rb = self.bool_of(&format!("icmp ne i64 {r}, 0"));
         let rhs_end = self.cur.clone();
         self.emit(&format!("br label %{merge}"));
@@ -193,12 +224,13 @@ impl FnEmitter<'_> {
 
     // @sace-calls float_to_int
     // @sace-calls int_cast
-    /// Checked conversion of `v` from `src` to `dst`.
-    pub fn cast(&mut self, v: &str, src: &MirType, dst: &MirType) -> Result<String, LlvmError> {
+    /// Checked conversion of `v` from `src` to `dst` (`in_range`: an integer `v` is proved to
+    /// fit `dst`, so no range guard is needed).
+    pub fn cast(&mut self, v: &str, src: &MirType, dst: &MirType, in_range: bool) -> Result<String, LlvmError> {
         let (st, dt) = (llvm_ty(src), llvm_ty(dst));
         Ok(match (src, dst) {
             _ if src == dst => v.to_string(),
-            (MirType::Int(sw), MirType::Int(dw)) => self.int_cast(v, *sw, *dw),
+            (MirType::Int(sw), MirType::Int(dw)) => self.int_cast(v, *sw, *dw, in_range),
             (MirType::Int(sw), MirType::Float32 | MirType::Float64) => {
                 let instr = if sw.is_signed() { "sitofp" } else { "uitofp" };
                 self.assign(&format!("{instr} {st} {v} to {dt}"))
@@ -220,7 +252,7 @@ impl FnEmitter<'_> {
                     if dw.is_signed() { ("sal_rt_dec_to_int", IntWidth::Int64) } else { ("sal_rt_dec_to_u64", IntWidth::UInt64) };
                 let raw = self.rt_call("i64", sym, &[("i64", v.to_string())]);
                 self.check_rt_error();
-                self.int_cast(&raw, from, *dw)
+                self.int_cast(&raw, from, *dw, false)
             }
             (MirType::Float32 | MirType::Float64, MirType::Decimal) => {
                 let wide = if *src == MirType::Float32 { self.assign(&format!("fpext float {v} to double")) } else { v.to_string() };
@@ -237,14 +269,17 @@ impl FnEmitter<'_> {
         })
     }
 
-    fn int_cast(&mut self, v: &str, sw: IntWidth, dw: IntWidth) -> String {
+    fn int_cast(&mut self, v: &str, sw: IntWidth, dw: IntWidth, in_range: bool) -> String {
         let (st, dt) = (int_ty(sw), int_ty(dw));
-        if sw == dw || (sw.bit_width() == dw.bit_width() && IntWidth::can_widen(sw, dw)) {
+        if sw == dw || (sw.bit_width() == dw.bit_width() && (in_range || IntWidth::can_widen(sw, dw))) {
             return v.to_string();
         }
-        if IntWidth::can_widen(sw, dw) {
+        if IntWidth::can_widen(sw, dw) || (in_range && sw.bit_width() < dw.bit_width()) {
             let ext = if sw.is_signed() { "sext" } else { "zext" };
             return self.assign(&format!("{ext} {st} {v} to {dt}"));
+        }
+        if in_range {
+            return self.assign(&format!("trunc {st} {v} to {dt}"));
         }
         let v64 = self.widen_i64(v, &MirType::Int(sw));
         let max = int_const(dw.max_val(), &MirType::Int(IntWidth::Int64));

@@ -58,6 +58,19 @@ pub(super) struct WasmEmitter<'a> {
     pub(super) loop_stack: Vec<(u32, u32)>,
 }
 
+/// `(offset, width)` chunks covering `0..byte_len`: 8-byte words, then one 4 / 2 / 1-byte tail each.
+fn wasm_span_widths(byte_len: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    for width in [8, 4, 2, 1] {
+        while byte_len - off >= width {
+            out.push((off, width));
+            off += width;
+        }
+    }
+    out
+}
+
 impl WasmEmitter<'_> {
     pub fn fail<T>(&self, msg: impl Into<String>) -> Result<T, WasmError> {
         Err(WasmError::Lower { function: self.f.name.clone(), message: msg.into() })
@@ -93,11 +106,12 @@ impl WasmEmitter<'_> {
         triple
     }
 
-    /// Reserves `bytes` of this function's stack frame (bounded by the 64 KiB shadow stack).
+    /// Reserves `bytes` of this function's stack frame at an 8-aligned offset (bounded by the
+    /// 64 KiB shadow stack).
     pub fn reserve_frame(&mut self, bytes: u32) -> Result<u32, WasmError> {
-        let offset = self.frame_used;
-        let next = offset.checked_add(bytes).filter(|n| *n <= STACK_INIT_BYTES.unsigned_abs());
-        let Some(next) = next else {
+        let offset = self.frame_used.checked_next_multiple_of(8);
+        let next = offset.and_then(|o| o.checked_add(bytes)).filter(|n| *n <= STACK_INIT_BYTES.unsigned_abs());
+        let (Some(offset), Some(next)) = (offset, next) else {
             return self.fail("stack frame exceeds 64 KiB WebAssembly stack capacity");
         };
         self.frame_used = next;
@@ -149,20 +163,27 @@ impl WasmEmitter<'_> {
         }
     }
 
+    // @sace-calls wasm_span_widths
+    // @sace-calls wasm_load_mem
+    // @sace-calls wasm_store_mem
+    /// Copies exactly `byte_len` bytes (8-byte words, then 4 / 2 / 1-byte tails).
     pub fn copy_bytes(&mut self, src: &MemLoc, dst: &MemLoc, byte_len: u32) {
-        for off in (0..byte_len).step_by(8) {
+        for (off, width) in wasm_span_widths(byte_len) {
             let dst_off = self.push_loc_base(dst, off);
             let src_off = self.push_loc_base(src, off);
-            self.code.load_val(ValType::I64, src_off);
-            self.code.store_val(ValType::I64, dst_off);
+            self.code.wasm_load_mem(ValType::I64, width, src_off);
+            self.code.wasm_store_mem(ValType::I64, width, dst_off);
         }
     }
 
+    // @sace-calls wasm_span_widths
+    // @sace-calls wasm_store_mem
+    /// Zeroes exactly `byte_len` bytes (8-byte words, then 4 / 2 / 1-byte tails).
     pub fn zero_bytes(&mut self, dst: &MemLoc, byte_len: u32) {
-        for off in (0..byte_len).step_by(8) {
+        for (off, width) in wasm_span_widths(byte_len) {
             let dst_off = self.push_loc_base(dst, off);
             self.code.i64_const(0);
-            self.code.store_val(ValType::I64, dst_off);
+            self.code.wasm_store_mem(ValType::I64, width, dst_off);
         }
     }
 

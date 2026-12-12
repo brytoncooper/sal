@@ -274,7 +274,7 @@ fn namespaces_mangle_bijectively_and_entry_accepts_both_spellings() {
     if find_clang().is_some() {
         let opts = LlvmBuildOptions { opt: LlvmOptLevel::Oz, entries: Some(vec!["sal_ns_4bank4open".to_string()]) };
         let art = compile_module_llvm_object(&module, &opts).expect("mangled --entry");
-        assert_eq!(art.exports, ["sal_ns_4bank3fee", "sal_ns_4bank4open"]);
+        assert_eq!(art.exports, ["sal_ns_4bank4open"], "only the (mangled) `--entry` root is exported");
     }
 }
 

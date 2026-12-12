@@ -62,13 +62,13 @@ fn compiles_and_executes_plc_interlock_wasm() {
              if (e.pressMotorAllowed(0n, 1n, 1n, 120n, 100n) !== 0n) throw new Error('overpressure');\n\
              if (e.pressMotorAllowed(0n, 1n, 1n, 80n, 100n) !== 1n) throw new Error('safe run');\n\
              if (loaded.pressMotorAllowed(0, 1, 1, 80, 100) !== 1n) throw new Error('js_loader safe');\n\
-             const mem = new BigInt64Array(e.memory.buffer);\n\
-             mem[0] = 0n; mem[1] = 1n; mem[2] = 1n; mem[3] = 80n;\n\
+             const mem = new BigInt64Array(e.memory.buffer), u8mem = new Uint8Array(e.memory.buffer);\n\
+             u8mem[0] = 0; u8mem[1] = 1; u8mem[2] = 1; mem[1] = 80n;\n\
              e.pressScan(0, 100n, 64);\n\
-             if (mem[8] !== 1n || mem[9] !== 0n || mem[10] !== 0n) throw new Error('pressScan safe');\n\
-             mem[0] = 1n;\n\
+             if (u8mem[64] !== 1 || u8mem[65] !== 0 || u8mem[66] !== 0) throw new Error('pressScan safe');\n\
+             u8mem[0] = 1;\n\
              e.pressScan(0, 100n, 64);\n\
-             if (mem[8] !== 0n || mem[9] !== 1n || mem[10] !== 1n) throw new Error('pressScan estop');",
+             if (u8mem[64] !== 0 || u8mem[65] !== 1 || u8mem[66] !== 1) throw new Error('pressScan estop');",
         );
     }
 }

@@ -117,6 +117,7 @@ impl WasmEmitter<'_> {
     // @sace-calls emit_index
     // @sace-calls heap_fail
     // @sace-calls str_view_name
+    // @sace-calls wasm_load_scalar
     // @sace-calls trap_exit
     /// `sliceLength` / `sliceGet` over array-backed slices; `StrSlice` operations fail closed.
     pub fn emit_view_scalar(&mut self, op: ViewOp, args: &[MirExpr], ty: &MirType) -> Result<WasmScalar, WasmError> {
@@ -139,11 +140,11 @@ impl WasmEmitter<'_> {
                 trap_if_top(&mut self.code, exit);
                 self.slice_word(&loc, BASE);
                 self.code.local_get(idx);
-                self.code.i64_const(8);
+                self.code.i64_const(i64::from(self.mir.size_of(ty)));
                 self.code.op(0x7E);
                 self.code.op(0x7C);
                 self.code.op(0xA7);
-                self.code.load_val(wasm_val_type(elem), 0);
+                self.wasm_load_scalar(elem, 0);
                 Ok(elem)
             }
             (ViewOp::AsSlice | ViewOp::SubSlice | ViewOp::SliceGet | ViewOp::SliceLength, _) => {
@@ -181,6 +182,10 @@ impl WasmEmitter<'_> {
                 self.code.local_set(len);
             }
             (ViewOp::SubSlice, [s, lo, hi]) => {
+                let stride = match &s.ty {
+                    MirType::Slice(elem) => self.mir.size_of(elem),
+                    _ => 8,
+                };
                 let loc = self.agg_loc(s)?;
                 for (local, word) in [(base, BASE), (len, LEN)] {
                     self.slice_word(&loc, word);
@@ -199,7 +204,7 @@ impl WasmEmitter<'_> {
                 }
                 self.code.local_get(base);
                 self.code.local_get(lo);
-                self.code.i64_const(8);
+                self.code.i64_const(i64::from(stride));
                 self.code.op(0x7E);
                 self.code.op(0x7C);
                 self.code.local_set(base);

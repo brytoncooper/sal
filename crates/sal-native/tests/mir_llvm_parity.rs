@@ -338,7 +338,7 @@ fn entry_tree_shaking_drops_dead_functions_externs_and_types() {
     if find_clang().is_some() {
         let opts = LlvmBuildOptions { opt: LlvmOptLevel::Oz, entries: Some(vec!["liveMain".to_string()]) };
         let art = compile_module_llvm_object(&module, &opts).expect("Oz tree-shaken object");
-        assert_eq!(art.exports, ["helper", "liveMain"]);
+        assert_eq!(art.exports, ["liveMain"], "`internal` helpers are not exported");
         assert!(!art.needs_sal_runtime() && !art.object_bytes.is_empty());
     }
 }
@@ -395,8 +395,8 @@ fn verify_mir_rejects_malformed_modules_with_clear_diagnostics() {
         ..MirModule::default()
     }, "duplicate callable");
     let mut dup_agg = MirModule::default();
-    dup_agg.records.insert("T".to_string(), MirRecord { name: "T".to_string(), fields: vec![], size: 8 });
-    dup_agg.choices.insert("T".to_string(), MirChoice { name: "T".to_string(), variants: vec![], size: 8 });
+    dup_agg.records.insert("T".to_string(), MirRecord { name: "T".to_string(), fields: vec![], size: 8, align: 8 });
+    dup_agg.choices.insert("T".to_string(), MirChoice { name: "T".to_string(), variants: vec![], size: 8, align: 8, tag_bytes: 8 });
     assert_bad(&dup_agg, "duplicate record");
     assert_bad(&one_fn(mk_fn("badRec", vec![], MirType::Record("Ghost".to_string()), vec![])), "unknown record");
     assert_bad(&one_fn(mk_fn("badCh", vec![], MirType::Choice("Phantom".to_string()), vec![])), "unknown choice");

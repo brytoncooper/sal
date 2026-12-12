@@ -1,33 +1,45 @@
-//! Array-aware slot-based aggregate layout for `SAL-MIR`: the single layout authority.
+//! Naturally aligned aggregate layout for `SAL-MIR`: the single layout authority.
 //!
-//! Records lay their fields out in declaration order and choices put an `i64` tag at offset 0
-//! with each variant's payload after it: every scalar takes one [`SLOT_BYTES`] slot and nested
-//! aggregates are stored inline. Fixed `Array<T, N>` values are stored inline as `N`
-//! consecutive element slots, so arrays nest inside records, choices and other arrays.
-//! `Slice` / `StrSlice` views take three slots. Choice variant tags are numbered here in
-//! declaration order, and value cycles (including through arrays) and aggregates larger than
-//! [`MAX_AGG_BYTES`] are rejected.
+//! Every type has an in-memory `(size, align)`: scalars take their natural [`MirType::mem_repr`]
+//! width (1 / 2 / 4 / 8 bytes), handles one 8-byte slot, `Slice` / `StrSlice` views three slots, and nested
+//! aggregates are stored inline. Records lay their fields out in declaration order, each at the
+//! next offset aligned to its own alignment; a record is aligned to its most-aligned field and
+//! its size is rounded up to that alignment (never zero). Choices put an unsigned
+//! [`MirChoice::tag_bytes`]-wide tag at offset 0 and every variant's payload at one shared offset
+//! aligned for the most-aligned payload field. Fixed `Array<T, N>` values are `N` consecutive
+//! elements (stride `size_of(T)`), so arrays nest inside records, choices and other arrays.
+//! Choice variant tags are numbered here in declaration order, and value cycles (including
+//! through arrays) and aggregates larger than [`MAX_AGG_BYTES`] are rejected.
 
-use super::ty::VIEW_BYTES;
+use super::ty::scalar_layout;
 use super::{MirChoice, MirError, MirModule, MirType};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Bytes of one scalar / pointer / tag slot; every size and offset is a multiple of it. Views
-/// still use the fixed three-slot `VIEW_BYTES`, so per-target slot sizing must adjust both.
-const SLOT_BYTES: u32 = 8;
 
 /// Largest aggregate the native backends lay out (matches the Cranelift limit).
 const MAX_AGG_BYTES: u32 = 16 * 1024 * 1024;
 
+/// Smallest alignment (and so size) of a record or choice: an empty record takes one byte.
+const MIN_AGG_ALIGN: u32 = 1;
+
 /// Aggregate identity: `(is_choice, name)`.
 type AggKey = (bool, String);
+
+/// In-memory `(size, align)` of one value.
+type Layout = (u32, u32);
 
 /// Variant name -> `(owning choice, tag index)`, as numbered by [`layout_module`].
 pub(super) type VariantIndex = BTreeMap<String, (String, usize)>;
 
+/// Field offsets of one aggregate (one list for a record, one per choice variant) and its layout.
+struct AggPlan {
+    offsets: Vec<Vec<u32>>,
+    size: u32,
+    align: u32,
+}
+
 struct Sizer<'m> {
     module: &'m MirModule,
-    sizes: BTreeMap<AggKey, u32>,
+    layouts: BTreeMap<AggKey, Layout>,
     visiting: BTreeSet<AggKey>,
 }
 
@@ -35,66 +47,113 @@ fn too_big(owner: &str) -> MirError {
     MirError::Layout(format!("aggregate `{owner}` exceeds maximum layout size ({MAX_AGG_BYTES} bytes)"))
 }
 
+/// Byte width of the unsigned tag of a choice with `variants` variants: `u8` up to 256
+/// variants, `u16` up to 65 536, else `u32`.
+const fn choice_tag_bytes(variants: usize) -> u32 {
+    if variants <= 1 << 8 {
+        1
+    } else if variants <= 1 << 16 {
+        2
+    } else {
+        4
+    }
+}
+
 // @sace-calls too_big
-/// Advance `cursor` past one inline value of `size` bytes, rounded up to whole slots.
-fn advance(cursor: u32, size: u32, owner: &str) -> Result<u32, MirError> {
-    let padded = size.checked_add(SLOT_BYTES - 1).ok_or_else(|| too_big(owner))? & !(SLOT_BYTES - 1);
-    let next = cursor.checked_add(padded).ok_or_else(|| too_big(owner))?;
-    if next > MAX_AGG_BYTES {
+/// `cursor` rounded up to a multiple of `align` (a power of two), bounded by [`MAX_AGG_BYTES`].
+fn align_up(cursor: u32, align: u32, owner: &str) -> Result<u32, MirError> {
+    let mask = align.saturating_sub(1);
+    let up = cursor.checked_add(mask).ok_or_else(|| too_big(owner))? & !mask;
+    if up > MAX_AGG_BYTES {
         return Err(too_big(owner));
     }
-    Ok(next)
+    Ok(up)
 }
 
 impl Sizer<'_> {
     // @sace-calls aggregate
-    // @sace-calls advance
+    // @sace-calls scalar_layout
     // @sace-calls too_big
-    /// Inline byte size of one value of `ty`.
-    fn size(&mut self, ty: &MirType, owner: &str) -> Result<u32, MirError> {
+    /// In-memory `(size, align)` of one value of `ty`.
+    fn layout(&mut self, ty: &MirType, owner: &str) -> Result<Layout, MirError> {
         match ty {
             MirType::Record(n) => self.aggregate((false, n.clone())),
             MirType::Choice(n) => self.aggregate((true, n.clone())),
             MirType::Array(elem, len) => {
-                let stride = advance(0, self.size(elem, owner)?, owner)?;
+                let (size, align) = self.layout(elem, owner)?;
                 let len = u32::try_from(*len).map_err(|_| too_big(owner))?;
-                let total = stride.checked_mul(len).filter(|t| *t <= MAX_AGG_BYTES).ok_or_else(|| too_big(owner))?;
-                Ok(total.max(SLOT_BYTES))
+                let total = size.checked_mul(len).filter(|t| *t <= MAX_AGG_BYTES).ok_or_else(|| too_big(owner))?;
+                Ok((total.max(align), align))
             }
-            MirType::Slice(_) | MirType::StrSlice => Ok(VIEW_BYTES),
-            _ => Ok(SLOT_BYTES),
+            _ => Ok(scalar_layout(ty)),
         }
     }
 
-    // @sace-calls advance
-    fn aggregate(&mut self, key: AggKey) -> Result<u32, MirError> {
-        if let Some(size) = self.sizes.get(&key) {
-            return Ok(*size);
+    // @sace-calls layout
+    // @sace-calls align_up
+    // @sace-calls too_big
+    /// Lay `tys` out from `start`, each at its own alignment: every offset, the end offset, and
+    /// the largest alignment (`1` without fields).
+    fn place_fields<'t>(
+        &mut self,
+        tys: impl IntoIterator<Item = &'t MirType>,
+        start: u32,
+        owner: &str,
+    ) -> Result<(Vec<u32>, u32, u32), MirError> {
+        let (mut offsets, mut cursor, mut max_align) = (Vec::new(), start, 1);
+        for ty in tys {
+            let (size, align) = self.layout(ty, owner)?;
+            let at = align_up(cursor, align, owner)?;
+            offsets.push(at);
+            cursor = at.checked_add(size).filter(|c| *c <= MAX_AGG_BYTES).ok_or_else(|| too_big(owner))?;
+            max_align = max_align.max(align);
+        }
+        Ok((offsets, cursor, max_align))
+    }
+
+    // @sace-calls layout
+    // @sace-calls place_fields
+    // @sace-calls align_up
+    // @sace-calls choice_tag_bytes
+    /// Field offsets, size and alignment of the record or choice `key`.
+    fn plan(&mut self, key: &AggKey) -> Result<AggPlan, MirError> {
+        let module = self.module;
+        let owner = key.1.as_str();
+        if !key.0 {
+            let fields = module.records.get(owner).map_or(&[][..], |r| r.fields.as_slice());
+            let (offsets, end, align) = self.place_fields(fields.iter().map(|f| &f.ty), 0, owner)?;
+            let align = align.max(MIN_AGG_ALIGN);
+            return Ok(AggPlan { offsets: vec![offsets], size: align_up(end, align, owner)?.max(align), align });
+        }
+        let variants = module.choices.get(owner).map_or(&[][..], |c| c.variants.as_slice());
+        let tag = choice_tag_bytes(variants.len());
+        let mut payload_align = 1;
+        for f in variants.iter().flat_map(|v| &v.fields) {
+            payload_align = payload_align.max(self.layout(&f.ty, owner)?.1);
+        }
+        let start = align_up(tag, payload_align, owner)?;
+        let (mut offsets, mut end) = (Vec::with_capacity(variants.len()), tag);
+        for v in variants {
+            let (offs, stop, _) = self.place_fields(v.fields.iter().map(|f| &f.ty), start, owner)?;
+            offsets.push(offs);
+            end = end.max(stop);
+        }
+        let align = tag.max(payload_align).max(MIN_AGG_ALIGN);
+        Ok(AggPlan { offsets, size: align_up(end, align, owner)?, align })
+    }
+
+    // @sace-calls plan
+    fn aggregate(&mut self, key: AggKey) -> Result<Layout, MirError> {
+        if let Some(layout) = self.layouts.get(&key) {
+            return Ok(*layout);
         }
         if !self.visiting.insert(key.clone()) {
             return Err(MirError::Layout(format!("cyclic value aggregate layout involving `{}`", key.1)));
         }
-        let module = self.module;
-        let size = if key.0 {
-            let mut max = SLOT_BYTES;
-            for v in module.choices.get(&key.1).into_iter().flat_map(|c| &c.variants) {
-                let mut cursor = SLOT_BYTES;
-                for f in &v.fields {
-                    cursor = advance(cursor, self.size(&f.ty, &key.1)?, &key.1)?;
-                }
-                max = max.max(cursor);
-            }
-            max
-        } else {
-            let mut cursor = 0u32;
-            for f in module.records.get(&key.1).into_iter().flat_map(|r| &r.fields) {
-                cursor = advance(cursor, self.size(&f.ty, &key.1)?, &key.1)?;
-            }
-            cursor.max(SLOT_BYTES)
-        };
+        let plan = self.plan(&key)?;
         self.visiting.remove(&key);
-        self.sizes.insert(key, size);
-        Ok(size)
+        self.layouts.insert(key, (plan.size, plan.align));
+        Ok((plan.size, plan.align))
     }
 }
 
@@ -112,29 +171,27 @@ fn number_variants(choices: &mut BTreeMap<String, MirChoice>) -> Result<VariantI
     Ok(index)
 }
 
-/// Recompute every record / choice field offset and size of `module` with inline arrays.
-// @sace-calls size
-// @sace-calls aggregate
+/// Recompute every record / choice field offset, size, alignment and tag width of `module`.
+// @sace-calls plan
+// @sace-calls choice_tag_bytes
 fn relayout(module: &mut MirModule) -> Result<(), MirError> {
     let snapshot = module.clone();
-    let mut sizer = Sizer { module: &snapshot, sizes: BTreeMap::new(), visiting: BTreeSet::new() };
+    let mut sizer = Sizer { module: &snapshot, layouts: BTreeMap::new(), visiting: BTreeSet::new() };
     for (name, rec) in &mut module.records {
-        let mut cursor = 0u32;
-        for f in &mut rec.fields {
-            f.offset = cursor;
-            cursor = advance(cursor, sizer.size(&f.ty, name)?, name)?;
+        let plan = sizer.plan(&(false, name.clone()))?;
+        for (f, offset) in rec.fields.iter_mut().zip(plan.offsets.into_iter().flatten()) {
+            f.offset = offset;
         }
-        rec.size = sizer.aggregate((false, name.clone()))?;
+        (rec.size, rec.align) = (plan.size, plan.align);
     }
     for (name, choice) in &mut module.choices {
-        for v in &mut choice.variants {
-            let mut cursor = SLOT_BYTES;
-            for f in &mut v.fields {
-                f.offset = cursor;
-                cursor = advance(cursor, sizer.size(&f.ty, name)?, name)?;
+        let plan = sizer.plan(&(true, name.clone()))?;
+        for (v, offsets) in choice.variants.iter_mut().zip(plan.offsets) {
+            for (f, offset) in v.fields.iter_mut().zip(offsets) {
+                f.offset = offset;
             }
         }
-        choice.size = sizer.aggregate((true, name.clone()))?;
+        (choice.size, choice.align, choice.tag_bytes) = (plan.size, plan.align, choice_tag_bytes(choice.variants.len()));
     }
     Ok(())
 }
@@ -142,7 +199,8 @@ fn relayout(module: &mut MirModule) -> Result<(), MirError> {
 // @sace-calls number_variants
 // @sace-calls relayout
 /// Number choice variant tags, then lay out every record and choice of `module` (field
-/// offsets and sizes). Returns the variant-name index used by `SAL-MIR` lowering.
+/// offsets, sizes, alignments and tag widths). Returns the variant-name index used by
+/// `SAL-MIR` lowering.
 ///
 /// # Errors
 /// Returns [`MirError::Layout`] for cyclic or oversized aggregates.
@@ -152,8 +210,9 @@ pub(super) fn layout_module(module: &mut MirModule) -> Result<VariantIndex, MirE
     Ok(index)
 }
 
-// @sace-calls size
+// @sace-calls layout
 // @sace-calls checked_type_size
+// @sace-calls scalar_layout
 /// Overflow-checked inline byte size of one value of `ty`, enforcing [`MAX_AGG_BYTES`] through
 /// nested arrays, records and choices. An `Own<T>` box is one slot inline, but its pointee `T`
 /// must fit the same bound, so `Own<Array<T, N>>` cannot smuggle an oversized array either.
@@ -163,10 +222,10 @@ pub(super) fn layout_module(module: &mut MirModule) -> Result<VariantIndex, MirE
 pub fn checked_type_size(module: &MirModule, ty: &MirType, owner: &str) -> Result<u32, MirError> {
     if let MirType::Own(inner) = ty {
         checked_type_size(module, inner, owner)?;
-        return Ok(SLOT_BYTES);
+        return Ok(scalar_layout(ty).0);
     }
-    let mut sizer = Sizer { module, sizes: BTreeMap::new(), visiting: BTreeSet::new() };
-    sizer.size(ty, owner)
+    let mut sizer = Sizer { module, layouts: BTreeMap::new(), visiting: BTreeSet::new() };
+    Ok(sizer.layout(ty, owner)?.0)
 }
 
 #[cfg(test)]
@@ -187,7 +246,7 @@ mod tests {
                 fields: tys.iter().enumerate().map(|(i, ty)| MirField { name: format!("f{i}"), ty: ty.clone(), offset: 0 }).collect(),
             })
             .collect();
-        MirChoice { name: name.to_string(), variants, size: 0 }
+        MirChoice { name: name.to_string(), variants, size: 0, align: 0, tag_bytes: 0 }
     }
 
     // @sace-calls lower_module_to_mir
@@ -228,7 +287,7 @@ mod tests {
         cyclic.choices.insert("Tree".to_string(), choice("Tree", &[("Leaf", &[]), ("Branch", &[MirType::Choice("Tree".to_string())])]));
         assert!(matches!(layout_module(&mut cyclic), Err(MirError::Layout(_))));
         let mut huge = MirModule::default();
-        let big = MirType::Array(Box::new(MirType::Bool), 1 << 22);
+        let big = MirType::Array(Box::new(MirType::Int(IntWidth::Int64)), 1 << 22);
         huge.choices.insert("Huge".to_string(), choice("Huge", &[("H", &[big])]));
         assert!(matches!(layout_module(&mut huge), Err(MirError::Layout(_))));
         Ok(())
@@ -262,6 +321,80 @@ mod tests {
         }
         assert_eq!(checked_type_size(&base, &ints(2_097_152), "f"), Ok(16 * 1024 * 1024));
         assert!(matches!(checked_type_size(&base, &ints(2_097_153), "f"), Err(MirError::Layout(_))));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod compact_layout_tests {
+    use crate::mir::{MirModule, ScalarRepr, lower_module_to_mir};
+    use sal_core::parse_module;
+    use std::fmt::Write as _;
+
+    // @sace-calls lower_module_to_mir
+    fn lower(src: &str) -> Result<MirModule, String> {
+        let module = parse_module(src).map_err(|e| e.to_string())?;
+        lower_module_to_mir(&module, None).map_err(|e| e.to_string())
+    }
+
+    /// `choice <name>` with `n` payload-less variants `<name>0..`.
+    fn plain_choice(name: &str, n: usize) -> String {
+        let mut out = format!("choice {name}\n");
+        for i in 0..n {
+            let _ = writeln!(out, "  {name}{i}");
+        }
+        out + "end\n"
+    }
+
+    // @sace-calls lower
+    // @sace-calls plain_choice
+    /// Choice tags are `u8` up to 256 variants and `u16` beyond; payloads align past the tag.
+    #[test]
+    fn choice_tags_are_one_or_two_bytes_and_payloads_align_after_them() -> Result<(), String> {
+        let src = format!(
+            "{}{}{}choice Opt\n  NoInt\n  SomeInt(v: Int)\nend\nfunction f() returns Int do return 0 end\n",
+            plain_choice("Tri", 3),
+            plain_choice("Full", 256),
+            plain_choice("Wide", 257)
+        );
+        let mir = lower(&src)?;
+        let shape = |n: &str| mir.choices.get(n).map(|c| (c.tag_bytes, c.size, c.align));
+        assert_eq!(shape("Tri"), Some((1, 1, 1)));
+        assert_eq!(shape("Full"), Some((1, 1, 1)), "256 variants still fit a u8 tag");
+        assert_eq!(shape("Wide"), Some((2, 2, 2)), "257 variants need a u16 tag");
+        assert_eq!(mir.choices.get("Wide").map(super::super::MirChoice::tag_repr), Some(ScalarRepr::I16));
+        assert_eq!(shape("Opt"), Some((1, 16, 8)));
+        let opt = mir.choices.get("Opt").ok_or("missing Opt")?;
+        assert_eq!(opt.variants.get(1).and_then(|v| v.fields.first()).map(|f| f.offset), Some(8));
+        Ok(())
+    }
+
+    // @sace-calls lower
+    /// `Bool` is one byte: Bool-only records, `Option<Bool>` and nested policy choices pack
+    /// into a few bytes, and an `Int` after Bools still aligns to 8.
+    #[test]
+    fn bools_take_one_byte_and_pack_records_choices_and_arrays() -> Result<(), String> {
+        let mir = lower(
+            "record Flags\n  a: Bool\n  b: Bool\n  c: Bool\n  n: Int\nend\n\
+             record FieldBits\n  rd: Bool\n  wr: Bool\n  ad: Bool\nend\n\
+             record Empty\nend\n\
+             choice FieldPolicy\n  Unset\n  Fixed(on: Bool)\n  Bits(bits: FieldBits)\nend\n\
+             choice PolicyFold\n  NoFold\n  SomeFold(p: FieldPolicy)\nend\n\
+             choice OptBool\n  NoBool\n  SomeBool(v: Bool)\nend\n\
+             record Opts\n  xs: Array<OptBool, 3>\nend\n\
+             function f() returns Int do return 0 end\n",
+        )?;
+        let rec = |n: &str| mir.records.get(n).map(|r| (r.size, r.align, r.fields.iter().map(|f| f.offset).collect::<Vec<_>>()));
+        let ch = |n: &str| mir.choices.get(n).map(|c| (c.size, c.align));
+        assert_eq!(rec("Flags"), Some((16, 8, vec![0, 1, 2, 8])));
+        assert_eq!(rec("FieldBits"), Some((3, 1, vec![0, 1, 2])));
+        assert_eq!(rec("Empty"), Some((1, 1, vec![])));
+        assert_eq!(ch("OptBool"), Some((2, 1)));
+        assert_eq!(rec("Opts"), Some((6, 1, vec![0])));
+        assert_eq!(ch("FieldPolicy"), Some((4, 1)));
+        assert_eq!(ch("PolicyFold"), Some((5, 1)));
+        let policy = mir.choices.get("FieldPolicy").ok_or("missing FieldPolicy")?;
+        assert!(policy.variants.iter().flat_map(|v| &v.fields).all(|f| f.offset == 1), "payloads follow the 1-byte tag");
         Ok(())
     }
 }

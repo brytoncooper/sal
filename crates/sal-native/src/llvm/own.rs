@@ -1,8 +1,9 @@
 //! `Own<T>` boxes in LLVM IR over the `sal_rt_own_*` runtime: packing a value into a fresh box
 //! word by word, peeking / consuming `unbox`, deep clones, and drops.
 //!
-//! A `T` occupies `word_count(T)` 64-bit words (its 8-byte-slot layout; scalars are one
-//! extended / bit-cast word). Every inline `Own` slot of a value is visited by
+//! A `T` occupies `word_count(T)` 64-bit words (its in-memory layout zero-padded to whole
+//! words; scalars are one extended / bit-cast word). Aggregates are staged through a zeroed
+//! padded buffer, so a box never reads or writes past the value's exact `size_of(T)` bytes. Every inline `Own` slot of a value is visited by
 //! [`FnEmitter::walk_own`] — records field by field, arrays element by element, and choices
 //! only through the *active* variant — so a box marks exactly the slots holding child handles
 //! (a `None` payload is never marked; zero child handles are skipped by the runtime).
@@ -58,6 +59,7 @@ impl FnEmitter<'_> {
     // @sace-calls word_plus
     // @sace-calls visit_own_slot
     // @sace-calls counted_loop
+    // @sace-calls ll_load_tag
     /// Apply `op` to every inline `Own` slot of the `ty` value at `addr`, whose first word is
     /// word `word` of its box.
     fn walk_own(&mut self, ty: &MirType, addr: &str, word: &str, op: OwnVisit<'_>) {
@@ -77,7 +79,7 @@ impl FnEmitter<'_> {
                 if owning.is_empty() {
                     return;
                 }
-                let tag = self.load(&I64, addr);
+                let tag = self.ll_load_tag(ty, addr);
                 for v in owning {
                     let hit = self.assign(&format!("icmp eq i64 {tag}, {}", v.tag));
                     let (yes, next) = (self.label("own_arm"), self.label("own_next"));
@@ -137,14 +139,16 @@ impl FnEmitter<'_> {
 
     // @sace-calls counted_loop
     // @sace-calls walk_own
+    // @sace-calls ll_byte_slot
+    // @sace-calls ll_zero_bytes
     /// `own(v)`: evaluate `v`, allocate a `word_count` box, store every word, mark children.
     pub(super) fn own_new(&mut self, inner: &MirExpr) -> Result<String, LlvmError> {
         let mir = self.mir;
         let ty = &inner.ty;
         let words = mir.word_count(ty);
         let staged = if ty.is_aggregate() {
-            let tmp = self.alloca(ty);
-            self.zero_into(&tmp, mir.size_of(ty));
+            let tmp = self.ll_byte_slot(words * 8);
+            self.ll_zero_bytes(&tmp, words * 8, 8);
             self.agg_into(inner, &tmp)?;
             tmp
         } else {
@@ -173,17 +177,26 @@ impl FnEmitter<'_> {
 
     // @sace-calls counted_loop
     // @sace-calls walk_own
-    /// `unbox(b)` into `dst` (aggregate `T`): copy every word; a consumed box (`take`) hands
-    /// its children over to `dst` and is freed.
+    // @sace-calls ll_byte_slot
+    // @sace-calls ll_memcpy_bytes
+    /// `unbox(b)` into `dst` (aggregate `T`): copy every word (through a padded buffer unless
+    /// `T` is whole 8-aligned words); a consumed box (`take`) hands its children over to `dst`
+    /// and is freed.
     fn unbox_into(&mut self, boxed: &MirExpr, take: bool, ty: &MirType, dst: &str) -> Result<(), LlvmError> {
         let h = self.scalar(boxed)?;
-        let words = self.mir.word_count(ty);
+        let mir = self.mir;
+        let (words, size, align) = (mir.word_count(ty), mir.size_of(ty), mir.align_of(ty));
+        let direct = size == words * 8 && align == 8;
+        let buf = if direct { dst.to_string() } else { self.ll_byte_slot(words * 8) };
         self.counted_loop(&words.to_string(), |e, i| {
             let w = e.rt_call("i64", "sal_rt_own_get_word", &[("i64", h.clone()), ("i64", i.to_string())]);
-            let at = e.assign(&format!("getelementptr inbounds [8 x i8], ptr {dst}, i64 {i}"));
+            let at = e.assign(&format!("getelementptr inbounds [8 x i8], ptr {buf}, i64 {i}"));
             e.store(&I64, &w, &at);
         });
         self.check_rt_error();
+        if !direct {
+            self.ll_memcpy_bytes(dst, &buf, size, align);
+        }
         if take {
             self.walk_own(ty, dst, "0", OwnVisit::Detach(&h));
             self.check_rt_error();

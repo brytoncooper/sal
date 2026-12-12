@@ -113,11 +113,12 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
 
     // @sace-calls bind_payload
     // @sace-calls branch
+    // @sace-calls clif_load_tag
     /// `match scrutinee` over variant tags, integer literals, booleans, and `_`.
     pub fn emit_match(&mut self, scrutinee: &MirExpr, arms: &[MirArm]) -> Result<(), JitError> {
         let (disc, base) = if scrutinee.ty.is_aggregate() {
             let base = self.agg_ptr(scrutinee)?;
-            (self.load_word(base, 0), Some(base))
+            (self.clif_load_tag(&scrutinee.ty, base), Some(base))
         } else {
             (self.scalar(scrutinee)?, None)
         };

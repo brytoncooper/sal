@@ -75,7 +75,7 @@ impl<'a> ModuleCtx<'a> {
         let mut tys = MirModule::default();
         for (name, decl) in &ctx.record_decls {
             let fields = decl.fields.iter().map(|f| field(&f.name, &f.ty)).collect();
-            tys.records.insert(name.clone(), MirRecord { name: name.clone(), fields, size: 0 });
+            tys.records.insert(name.clone(), MirRecord { name: name.clone(), fields, size: 0, align: 0 });
         }
         for (name, decl) in &ctx.choice_decls {
             let variants = decl
@@ -83,7 +83,7 @@ impl<'a> ModuleCtx<'a> {
                 .iter()
                 .map(|v| MirVariant { name: v.name.clone(), tag: 0, fields: v.fields.iter().map(|f| field(&f.name, &f.ty)).collect() })
                 .collect();
-            tys.choices.insert(name.clone(), MirChoice { name: name.clone(), variants, size: 0 });
+            tys.choices.insert(name.clone(), MirChoice { name: name.clone(), variants, size: 0, align: 0, tag_bytes: 0 });
         }
         for (name, base) in &ctx.units {
             tys.units.insert(name.clone(), ctx.resolve(base));

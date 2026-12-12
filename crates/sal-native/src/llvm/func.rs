@@ -1,11 +1,15 @@
 //! Per-function LLVM IR emission: entry allocas, structured control flow, `Match` dispatch,
-//! returns through `sret`, shared trap blocks, and frame-scoped `Decimal128` release.
+//! returns through `sret` (or, for small plain aggregates of `internal` helpers, through a
+//! zeroed 8- / 16-byte entry slot loaded lane by lane into an SSA return value), shared trap blocks, and
+//! frame-scoped `Decimal128` release. Scalars are loaded / stored in their in-memory width
+//! (a `Bool` is one byte, zero-extended to its `i64` value).
 
-use super::{LlvmError, ModState, by_pointer, callable_symbol, global, llvm_ty, param_list, ret_llvm, ret_sig_llvm, scalar_bytes};
+use super::range::{IntRange, RangeCx, RangeEnv};
+use super::range_loop::zero_store_is_dead;
+use super::small_ret::LlSmallRet;
+use super::{LlvmError, ModState, by_pointer, callable_symbol, global, ll_mem_ty, llvm_ty, param_list, ret_llvm, ret_sig_llvm, scalar_bytes};
 use sal_core::ast::ParamMode;
-use sal_mir::mir::{
-    MirArm, MirDecFrame, MirExpr, MirFunction, MirModule, MirPattern, MirStmt, MirType,
-};
+use sal_mir::mir::{MirDecFrame, MirExpr, MirExprKind, MirFunction, MirModule, MirStmt, MirType};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -20,18 +24,47 @@ pub(super) struct FnEmitter<'a> {
     next_label: u32,
     pub cur: String,
     pub locals: BTreeMap<String, (String, MirType)>,
+    /// Where an aggregate result is built: the `%sret` parameter, or the local return slot.
     sret: Option<String>,
+    /// SSA return shape when this `internal` function returns a small plain aggregate by value.
+    small_ret: Option<LlSmallRet>,
     dec_mark: Option<String>,
     trap_blocks: BTreeMap<u8, String>,
     pub terminated: bool,
     /// Innermost-last `(break target, continue target)` labels of enclosing loops.
     pub loop_stack: Vec<(String, String)>,
+    /// Callee return ranges and escaping locals of this function.
+    pub(super) rcx: RangeCx<'a>,
+    /// Integer ranges of locals at the current emission point.
+    pub(super) ranges: RangeEnv,
+    /// `(index, view, length word)` of enclosing `for index in 0..len(view)` loops (`0 <= index < len`).
+    pub(super) view_bounds: Vec<(String, String, u32)>,
 }
 
+/// Linkage / inlining attributes of one emitted function.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LlFnAttrs {
+    /// `define internal` (never exported).
+    pub internal: bool,
+    /// `alwaysinline`: an `internal` helper with exactly one call site.
+    pub inline_once: bool,
+}
+
+// @sace-calls new
 // @sace-calls callable_symbol
 // @sace-calls body_slices_arrays
-/// Emit `define ... { ... }` for one `SAL-MIR` function.
-pub(super) fn emit_function(mir: &MirModule, st: &mut ModState, f: &MirFunction) -> Result<String, LlvmError> {
+// @sace-calls ll_byte_slot
+// @sace-calls ll_zero_bytes
+/// Emit `define [internal] ... { ... }` for one `SAL-MIR` function (`fn_ranges`: sound
+/// return ranges of integer functions, used to elide provably impossible traps).
+pub(super) fn emit_function(
+    mir: &MirModule,
+    st: &mut ModState,
+    f: &MirFunction,
+    attrs: LlFnAttrs,
+    fn_ranges: &RangeEnv,
+) -> Result<String, LlvmError> {
+    let small_ret = st.small_ret.get(&f.name).cloned();
     let mut e = FnEmitter {
         mir,
         st,
@@ -43,17 +76,27 @@ pub(super) fn emit_function(mir: &MirModule, st: &mut ModState, f: &MirFunction)
         cur: "entry".to_string(),
         locals: BTreeMap::new(),
         sret: f.ret.is_aggregate().then(|| "%sret".to_string()),
+        small_ret,
         dec_mark: None,
         trap_blocks: BTreeMap::new(),
         terminated: false,
         loop_stack: Vec::new(),
+        rcx: RangeCx::new(fn_ranges, &f.body),
+        ranges: RangeEnv::new(),
+        view_bounds: Vec::new(),
     };
+    if let Some(bytes) = e.small_ret.as_ref().map(|r| r.slot) {
+        // Padding and dead variant payload bytes are deterministic zeros (constant lanes after SROA).
+        let slot = e.ll_byte_slot(bytes);
+        e.ll_zero_bytes(&slot, bytes, 8);
+        e.sret = Some(slot);
+    }
     for (idx, p) in f.params.iter().enumerate() {
         let incoming = format!("%p{idx}");
         if by_pointer(p) {
             if p.mode == ParamMode::Take {
                 let slot = e.alloca(&p.ty);
-                e.memcpy(&slot, &incoming, mir.size_of(&p.ty));
+                e.memcpy(&slot, &incoming, &p.ty);
                 e.locals.insert(p.name.clone(), (slot, p.ty.clone()));
             } else {
                 e.locals.insert(p.name.clone(), (incoming, p.ty.clone()));
@@ -71,13 +114,15 @@ pub(super) fn emit_function(mir: &MirModule, st: &mut ModState, f: &MirFunction)
     if !e.terminated {
         e.emit_return(None)?;
     }
+    let linkage = if attrs.internal { "internal " } else { "" };
+    let inline = if attrs.inline_once { "alwaysinline " } else { "" };
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "define {} {}({}) #0 {{\nentry:",
-        ret_sig_llvm(&f.ret, false),
+        "define {linkage}{} {}({}) {inline}#0 {{\nentry:",
+        e.small_ret.as_ref().map_or_else(|| ret_sig_llvm(&f.ret, false), |r| r.ty.clone()),
         global(&callable_symbol(&f.name, false)),
-        param_list(mir, &f.params, &f.ret, true, sal_mir::mir::body_slices_arrays(&f.body))
+        param_list(mir, &f.params, if e.small_ret.is_some() { &MirType::Unit } else { &f.ret }, true, sal_mir::mir::body_slices_arrays(&f.body))
     );
     out.push_str(&e.allocas);
     out.push_str(&e.code);
@@ -117,22 +162,44 @@ impl FnEmitter<'_> {
         self.terminated = false;
     }
 
+    // @sace-calls eval
+    /// Conservative integer range of `e` at the current emission point.
+    pub fn expr_range(&self, e: &MirExpr) -> Option<IntRange> {
+        self.rcx.eval(e, &self.ranges)
+    }
+
+    // @sace-calls ll_mem_ty
     /// Entry-block stack slot for a local of type `ty`.
     pub fn alloca(&mut self, ty: &MirType) -> String {
         self.next_tmp += 1;
         let name = format!("%t{}", self.next_tmp);
-        let slot = if ty.is_aggregate() { format!("[{} x i8]", self.mir.size_of(ty)) } else { llvm_ty(ty).to_string() };
+        let slot = if ty.is_aggregate() { format!("[{} x i8]", self.mir.size_of(ty)) } else { ll_mem_ty(ty).to_string() };
         let _ = writeln!(self.allocas, "  {name} = alloca {slot}, align 8");
         name
     }
 
-    pub fn store(&mut self, ty: &MirType, value: &str, addr: &str) {
-        let line = format!("store {} {value}, ptr {addr}, align {}", llvm_ty(ty), scalar_bytes(ty));
-        self.emit(&line);
+    /// Entry-block 8-aligned stack slot of `bytes` raw bytes (a zero-padded staging buffer).
+    pub fn ll_byte_slot(&mut self, bytes: u32) -> String {
+        self.next_tmp += 1;
+        let name = format!("%t{}", self.next_tmp);
+        let _ = writeln!(self.allocas, "  {name} = alloca [{bytes} x i8], align 8");
+        name
     }
 
+    // @sace-calls ll_mem_ty
+    /// Store scalar `value` of type `ty` in its in-memory width (a `Bool` is truncated to `i8`).
+    pub fn store(&mut self, ty: &MirType, value: &str, addr: &str) {
+        let (val, mem) = (llvm_ty(ty), ll_mem_ty(ty));
+        let v = if val == mem { value.to_string() } else { self.assign(&format!("trunc {val} {value} to {mem}")) };
+        self.emit(&format!("store {mem} {v}, ptr {addr}, align {}", scalar_bytes(ty)));
+    }
+
+    // @sace-calls ll_mem_ty
+    /// Load a scalar of type `ty` from its in-memory width (a `Bool` byte is zero-extended).
     pub fn load(&mut self, ty: &MirType, addr: &str) -> String {
-        self.assign(&format!("load {}, ptr {addr}, align {}", llvm_ty(ty), scalar_bytes(ty)))
+        let (val, mem) = (llvm_ty(ty), ll_mem_ty(ty));
+        let v = self.assign(&format!("load {mem}, ptr {addr}, align {}", scalar_bytes(ty)));
+        if val == mem { v } else { self.assign(&format!("zext {mem} {v} to {val}")) }
     }
 
     /// Branch to the shared `@.sal.trap(code)` block when the `i1` value `cond` is true.
@@ -158,16 +225,39 @@ impl FnEmitter<'_> {
     }
 
     // @sace-calls stmt
+    // @sace-calls dead_zero_store
     pub fn stmts(&mut self, stmts: &[MirStmt]) -> Result<(), LlvmError> {
-        for stmt in stmts {
+        for (idx, stmt) in stmts.iter().enumerate() {
             if self.terminated {
                 break;
+            }
+            let rest = stmts.get(idx + 1..).unwrap_or_default();
+            if let MirStmt::Let { name, ty, value } = stmt
+                && self.dead_zero_store(name, ty, value, rest)
+            {
+                let slot = self.alloca(ty);
+                self.ranges.remove(name);
+                self.locals.insert(name.clone(), (slot, ty.clone()));
+                continue;
             }
             self.stmt(stmt)?;
         }
         Ok(())
     }
 
+    // @sace-calls zero_store_is_dead
+    /// `true` for a `let $br = Zero` branch temporary (no `Decimal` / `Own` inside) whose every
+    /// path through `rest` overwrites it before any read: its zeroing store is skipped.
+    fn dead_zero_store(&self, name: &str, ty: &MirType, value: &MirExpr, rest: &[MirStmt]) -> bool {
+        name.starts_with("$br")
+            && matches!(value.kind, MirExprKind::Zero)
+            && !self.mir.contains_decimal(ty)
+            && !self.mir.needs_drop(ty)
+            && zero_store_is_dead(self.mir, name, rest)
+    }
+
+    // @sace-calls bind
+    // @sace-calls assign
     // @sace-calls emit_loop_exit
     // @sace-calls emit_match
     // @sace-calls store_value
@@ -176,11 +266,13 @@ impl FnEmitter<'_> {
     // @sace-calls emit_for_range
     // @sace-calls emit_array_set
     // @sace-calls emit_drop
+    // @sace-calls refine_on_edge
     fn stmt(&mut self, stmt: &MirStmt) -> Result<(), LlvmError> {
         match stmt {
             MirStmt::Let { name, ty, value } => {
                 let slot = self.alloca(ty);
                 self.store_value(ty, value, &slot)?;
+                self.rcx.bind(&mut self.ranges, name, ty, Some(value));
                 self.locals.insert(name.clone(), (slot, ty.clone()));
             }
             MirStmt::Assign { place, value } => {
@@ -188,11 +280,12 @@ impl FnEmitter<'_> {
                 if ty.is_aggregate() {
                     let tmp = self.alloca(&ty);
                     self.agg_into(value, &tmp)?;
-                    self.memcpy(&addr, &tmp, self.mir.size_of(&ty));
+                    self.memcpy(&addr, &tmp, &ty);
                 } else {
                     let v = self.scalar(value)?;
                     self.store(&ty, &v, &addr);
                 }
+                self.rcx.assign(&mut self.ranges, place, value);
             }
             MirStmt::If { cond, then_body, else_body } => self.emit_if(cond, then_body, else_body)?,
             MirStmt::While { cond, body } => self.emit_while(cond, body)?,
@@ -204,6 +297,7 @@ impl FnEmitter<'_> {
             MirStmt::TrapIf { cond, code } => {
                 let c = self.cond_i1(cond)?;
                 self.trap_if(&c, *code);
+                self.rcx.refine_on_edge(cond, false, &mut self.ranges);
             }
             MirStmt::Return(value) => self.emit_return(value.as_ref())?,
             MirStmt::Expr(e) if e.ty.is_aggregate() => {
@@ -238,72 +332,10 @@ impl FnEmitter<'_> {
         Ok(())
     }
 
-    fn emit_match(&mut self, scrutinee: &MirExpr, arms: &[MirArm]) -> Result<(), LlvmError> {
-        let (disc, disc_ty, base) = if scrutinee.ty.is_aggregate() {
-            let base = self.agg_ptr(scrutinee)?;
-            (self.load(&MirType::Int(sal_core::numeric::IntWidth::Int64), &base), "i64", Some(base))
-        } else {
-            (self.scalar(scrutinee)?, llvm_ty(&scrutinee.ty), None)
-        };
-        let merge = self.label("endmatch");
-        let mut falls = false;
-        let mut wildcard = false;
-        for arm in arms {
-            let expected = match &arm.pattern {
-                MirPattern::Wildcard => {
-                    wildcard = true;
-                    let arm_l = self.label("arm");
-                    self.emit(&format!("br label %{arm_l}"));
-                    falls |= !self.branch(&arm_l, &arm.body, &merge)?;
-                    break;
-                }
-                MirPattern::Variant { tag, .. } => i128::from(*tag),
-                MirPattern::Int(n) => *n,
-                MirPattern::Bool(b) => i128::from(*b),
-            };
-            let k = super::expr::int_const(expected, &scrutinee.ty);
-            let c = self.assign(&format!("icmp eq {disc_ty} {disc}, {k}"));
-            let (arm_l, next) = (self.label("arm"), self.label("next"));
-            self.emit(&format!("br i1 {c}, label %{arm_l}, label %{next}"));
-            self.start_block(&arm_l);
-            if let (MirPattern::Variant { tag, bindings, .. }, Some(base), MirType::Choice(choice)) =
-                (&arm.pattern, &base, &scrutinee.ty)
-            {
-                let mir = self.mir;
-                let variant = mir.choices.get(choice).and_then(|c| c.variants.iter().find(|v| v.tag == *tag));
-                for b in bindings {
-                    let Some(field) = variant.and_then(|v| v.fields.iter().find(|f| f.name == b.field)) else {
-                        return self.err(format!("unknown payload field `{}`", b.field));
-                    };
-                    let src = self.gep(base, field.offset);
-                    let slot = self.alloca(&b.ty);
-                    self.copy_value(&b.ty, &src, &slot);
-                    self.locals.insert(b.local.clone(), (slot, b.ty.clone()));
-                }
-            }
-            self.stmts(&arm.body)?;
-            if !self.terminated {
-                self.emit(&format!("br label %{merge}"));
-                falls = true;
-            }
-            self.start_block(&next);
-        }
-        if !wildcard {
-            self.emit(&format!("br label %{merge}"));
-            falls = true;
-        }
-        if falls {
-            self.start_block(&merge);
-        } else {
-            self.terminated = true;
-        }
-        Ok(())
-    }
-
     /// Copy one value of type `ty` from address `src` to address `dst`.
     pub fn copy_value(&mut self, ty: &MirType, src: &str, dst: &str) {
         if ty.is_aggregate() {
-            self.memcpy(dst, src, self.mir.size_of(ty));
+            self.memcpy(dst, src, ty);
         } else {
             let v = self.load(ty, src);
             self.store(ty, &v, dst);
@@ -311,6 +343,7 @@ impl FnEmitter<'_> {
     }
 
     // @sace-calls keep_decimals
+    // @sace-calls ll_ret_small
     pub fn emit_return(&mut self, value: Option<&MirExpr>) -> Result<(), LlvmError> {
         let f = self.f;
         let ret_val = if f.ret.is_aggregate() {
@@ -336,7 +369,10 @@ impl FnEmitter<'_> {
             let keep = if f.dec_frame == MirDecFrame::KeepReturn && value.is_some() { ret_val.clone() } else { "-1".to_string() };
             self.rt_call("i64", "sal_rt_dec_release_from", &[("i64", mark), ("i64", keep)]);
         }
-        self.emit(&format!("ret {} {ret_val}", ret_llvm(&f.ret, false)));
+        match (self.small_ret.clone(), self.sret.clone()) {
+            (Some(shape), Some(slot)) => self.ll_ret_small(&shape, &slot),
+            _ => self.emit(&format!("ret {} {ret_val}", ret_llvm(&f.ret, false))),
+        }
         self.terminated = true;
         Ok(())
     }
@@ -344,6 +380,7 @@ impl FnEmitter<'_> {
     /// Mark every `Decimal128` handle stored at `addr` (of type `ty`) as surviving this frame.
     // @sace-calls keep_array_decimals
     // @sace-calls contains_decimal
+    // @sace-calls ll_load_tag
     pub fn keep_decimals(&mut self, addr: &str, ty: &MirType) {
         let mir = self.mir;
         match ty {
@@ -366,7 +403,7 @@ impl FnEmitter<'_> {
                 if with_dec.is_empty() {
                     return;
                 }
-                let tag = self.load(&MirType::Int(sal_core::numeric::IntWidth::Int64), addr);
+                let tag = self.ll_load_tag(ty, addr);
                 for v in with_dec {
                     let c = self.assign(&format!("icmp eq i64 {tag}, {}", v.tag));
                     let (keep_l, next) = (self.label("keep"), self.label("kept"));

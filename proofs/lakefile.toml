@@ -1,5 +1,5 @@
 name = "sal-proofs"
-defaultTargets = ["SAL", "sal-oracle", "sal-lean-oracle"]
+defaultTargets = ["SAL", "sal-oracle", "sal-lean-oracle", "sal-axiom-audit"]
 
 [[lean_lib]]
 name = "SAL"
@@ -11,3 +11,7 @@ root = "SAL.OracleMain"
 [[lean_exe]]
 name = "sal-lean-oracle"
 root = "SAL.BatchOracleMain"
+
+[[lean_exe]]
+name = "sal-axiom-audit"
+root = "SAL.AxiomAudit"

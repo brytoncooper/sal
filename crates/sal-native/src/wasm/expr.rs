@@ -30,6 +30,7 @@ impl WasmEmitter<'_> {
     // @sace-calls emit_call
     // @sace-calls heap_fail
     // @sace-calls lower_msg
+    // @sace-calls wasm_load_scalar
     /// Pushes the value of scalar expression `e` and returns its scalar class (literals are
     /// range-checked by `SAL-MIR`, so narrowing them to their storage width is exact).
     #[allow(clippy::cast_possible_truncation)]
@@ -62,7 +63,7 @@ impl WasmEmitter<'_> {
                     _ => self.agg_loc(e)?,
                 };
                 let off = self.push_loc_base(&loc, 0);
-                self.code.load_val(vty, off);
+                self.wasm_load_scalar(scalar, off);
             }
             MirExprKind::Unary { op, operand } => return self.emit_unary(*op, operand),
             MirExprKind::Binary { op, lhs, rhs } => return self.emit_binary(*op, lhs, rhs),
@@ -81,12 +82,13 @@ impl WasmEmitter<'_> {
         Ok(scalar)
     }
 
+    // @sace-calls wasm_load_scalar
     fn emit_local(&mut self, name: &str) -> Result<(), WasmError> {
         match self.locals.get(name).cloned() {
             Some(Binding::Scalar { idx, .. }) => self.code.local_get(idx),
             Some(Binding::EditScalar { addr_local, scalar }) => {
                 self.code.local_get(addr_local);
-                self.code.load_val(wasm_val_type(scalar), 0);
+                self.wasm_load_scalar(scalar, 0);
                 if let WasmScalar::Int(w) = scalar {
                     emit_narrow_mask(&mut self.code, w);
                 }

@@ -40,6 +40,7 @@ mod poly;
 mod reach;
 mod refs;
 mod scope;
+pub mod sites;
 mod stmt;
 mod ty;
 mod verify_expr;
@@ -47,6 +48,7 @@ mod verify_own;
 
 pub use opt::{fold_constants, optimize_mir};
 pub use refs::body_slices_arrays;
+pub use sites::{ObligationSite, SiteId, SiteKind, SitePart, obligation_sites};
 pub use reach::{NS_PREFIX, demangle_symbol, extern_symbol, mangle_symbol, retain_reachable_items};
 pub use ty::ViewOp;
 pub use verify::verify_mir;
@@ -55,10 +57,12 @@ use sal_core::ast::{BinOp, Item, Module, ParamMode, UnaryOp};
 use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
 
-/// Trap code for checked integer overflow and runtime (`sal_rt_*`) arithmetic errors.
+/// Trap code for checked integer overflow (including signed `MIN / -1` and `MIN % -1`) and
+/// runtime (`sal_rt_*`) arithmetic errors, matching `sal_core::numeric::ArithError::Overflow`.
 pub const TRAP_OVERFLOW: u8 = 1;
 
-/// Trap code for integer division or remainder by zero (and `MIN / -1`).
+/// Trap code for integer division or remainder by zero (only `b == 0`; `MIN / -1` is
+/// [`TRAP_OVERFLOW`]).
 pub const TRAP_DIV_ZERO: u8 = 2;
 
 /// Trap code for out-of-range, NaN, or infinite checked casts.
@@ -280,7 +284,7 @@ pub struct MirExtern {
     pub ret: MirType,
 }
 
-/// Field with its byte offset in the shared 8-byte-slot aggregate layout.
+/// Field with its byte offset in the shared naturally aligned aggregate layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirField {
     pub name: String,
@@ -293,6 +297,8 @@ pub struct MirRecord {
     pub name: String,
     pub fields: Vec<MirField>,
     pub size: u32,
+    /// Byte alignment (the largest field alignment); `size` is a non-zero multiple of it.
+    pub align: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,12 +308,28 @@ pub struct MirVariant {
     pub fields: Vec<MirField>,
 }
 
-/// Tagged union: `i64` tag at offset 0, payload fields after it.
+/// Tagged union: an unsigned `tag_bytes`-wide tag at offset 0, payload fields after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirChoice {
     pub name: String,
     pub variants: Vec<MirVariant>,
     pub size: u32,
+    pub align: u32,
+    /// Width of the in-memory tag (1, 2, 4 or 8); tag values zero-extend to `i64` on load.
+    pub tag_bytes: u32,
+}
+
+impl MirChoice {
+    /// Integer storage class of the in-memory tag.
+    #[must_use]
+    pub const fn tag_repr(&self) -> ScalarRepr {
+        match self.tag_bytes {
+            1 => ScalarRepr::I8,
+            2 => ScalarRepr::I16,
+            4 => ScalarRepr::I32,
+            _ => ScalarRepr::I64,
+        }
+    }
 }
 
 /// A whole lowered SAL module.

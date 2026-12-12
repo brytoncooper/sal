@@ -1,8 +1,9 @@
 //! `Own<T>` boxes in Cranelift IR over the `sal_rt_own_*` runtime: packing a value into a fresh
 //! box word by word, peeking / consuming `unbox`, deep clones, and `Drop`.
 //!
-//! A `T` occupies `word_count(T)` 64-bit words (its 8-byte-slot layout; scalars are one
-//! extended / bit-cast word). Every inline `Own` slot of a value is visited by
+//! A `T` occupies `word_count(T)` 64-bit words (its in-memory layout zero-padded to whole
+//! words; scalars are one extended / bit-cast word). Aggregates are staged through a zeroed
+//! padded slot, so a box never reads or writes past the value's exact `size_of(T)` bytes. Every inline `Own` slot of a value is visited by
 //! [`FnLowerer::walk_own`] — records field by field, arrays element by element, and choices
 //! only through the *active* variant — so a box marks exactly the slots holding child handles
 //! (zero child handles are skipped by the runtime). `MIR` already made every clone, move and
@@ -12,7 +13,7 @@ use super::JitError;
 use super::lower::{FnLowerer, PlaceRef};
 use sal_mir::mir::{MirExpr, MirExprKind, MirPlace, MirType, TRAP_OVERFLOW};
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_codegen::ir::{InstBuilder, StackSlotData, StackSlotKind, Value, types};
 use cranelift_module::Module as ClifModule;
 
 /// What [`FnLowerer::walk_own`] does with each inline `Own` slot.
@@ -50,7 +51,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
                 if owning.is_empty() {
                     return Ok(());
                 }
-                let tag = self.load_word(addr, 0);
+                let tag = self.clif_load_tag(ty, addr);
                 for v in owning {
                     let hit = self.b.ins().icmp_imm_s(IntCC::Equal, tag, v.tag);
                     let (yes, next) = (self.b.create_block(), self.b.create_block());
@@ -123,14 +124,25 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
         Ok(())
     }
 
+    // @sace-calls zero_bytes
+    /// Address of a fresh zeroed 8-aligned stack slot of `words` 64-bit words.
+    fn clif_word_buffer(&mut self, words: u32) -> Value {
+        let bytes = words.saturating_mul(8);
+        let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
+        let addr = self.b.ins().stack_addr(self.env.ptr_ty, slot, 0);
+        self.zero_bytes(addr, bytes);
+        addr
+    }
+
     // @sace-calls for_each_index
     // @sace-calls walk_own
+    // @sace-calls clif_word_buffer
     /// `own(v)`: evaluate `v`, allocate a `word_count` box, store every word, mark children.
     fn own_new(&mut self, inner: &MirExpr) -> Result<Value, JitError> {
         let ty = &inner.ty;
         let words = i64::from(self.mir().word_count(ty));
         let staged = if ty.is_aggregate() {
-            let tmp = self.temp(ty);
+            let tmp = self.clif_word_buffer(self.mir().word_count(ty));
             self.write_agg(inner, tmp)?;
             tmp
         } else {
@@ -161,19 +173,27 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
 
     // @sace-calls for_each_index
     // @sace-calls walk_own
-    /// `unbox(b)` into `dst` (aggregate `T`): copy every word; a consumed box (`take`) hands
-    /// its children over to `dst` and is freed.
+    // @sace-calls clif_word_buffer
+    /// `unbox(b)` into `dst` (aggregate `T`): copy every word (through a padded slot unless `T`
+    /// is whole 8-aligned words); a consumed box (`take`) hands its children over to `dst` and
+    /// is freed.
     fn unbox_into(&mut self, boxed: &MirExpr, take: bool, ty: &MirType, dst: Value) -> Result<(), JitError> {
         let h = self.scalar(boxed)?;
-        let words = i64::from(self.mir().word_count(ty));
-        let n = self.b.ins().iconst(types::I64, words);
+        let mir = self.mir();
+        let (words, size) = (mir.word_count(ty), mir.size_of(ty));
+        let direct = size == words * 8 && mir.align_of(ty) == 8;
+        let buf = if direct { dst } else { self.clif_word_buffer(words) };
+        let n = self.b.ins().iconst(types::I64, i64::from(words));
         self.for_each_index(n, |l, i| {
             let w = l.rt("sal_rt_own_get_word", &[h, i])?;
-            let at = l.index_addr(dst, i, 8);
+            let at = l.index_addr(buf, i, 8);
             l.store(w, at, 0);
             Ok(())
         })?;
         self.check_rt_error()?;
+        if !direct {
+            self.copy_bytes(buf, dst, size);
+        }
         if take {
             let zero = self.b.ins().iconst(types::I64, 0);
             self.walk_own(ty, dst, zero, OwnVisit::Detach(h))?;

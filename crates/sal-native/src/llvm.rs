@@ -3,8 +3,8 @@
 //!
 //! `sal` links no C++ `libLLVM`: this module emits plain LLVM IR text which an external
 //! `clang` compiles into a relocatable object that is ABI-compatible with the Cranelift AOT
-//! backend (same 8-byte-slot aggregate layouts, aggregates by pointer, trailing `sret`
-//! pointer, `Bool` as `i64`). MVS provenance is encoded as `noalias` / `readonly` /
+//! backend (same naturally aligned `SAL-MIR` aggregate layouts, aggregates by pointer,
+//! trailing `sret` pointer, `Bool` as an `i64` value stored in one byte). MVS provenance is encoded as `noalias` / `readonly` /
 //! `nocapture` / `nonnull` / `dereferenceable` parameter attributes, checked arithmetic
 //! lowers to `llvm.*.with.overflow.*` intrinsics, and every trap branches to one shared
 //! `cold noreturn` `@.sal.trap(i32 code)` stub that calls `abort()`. Namespaced functions are
@@ -12,6 +12,12 @@
 //! [`sal_mir::mir::mangle_symbol`]); top-level names are emitted unchanged. `Own<T>` boxes,
 //! typed containers and `Slice` / `StrSlice` views run on the `sal_rt_*` runtime with no
 //! heap allocation for views.
+//!
+//! Only `internal` helpers (never exported, never address-taken: `SAL-MIR` has no function
+//! pointers, closures are defunctionalized into direct calls) may return a small plain
+//! record / choice (1..=16 bytes, no `Decimal` / `Own` / view) as an SSA value instead of
+//! through `sret` (a typed lane struct such as `{ i8, i32 }`, see `small_ret`); exported
+//! functions keep the C ABI above.
 
 mod array;
 mod bitwise;
@@ -21,14 +27,18 @@ mod control;
 mod expr;
 mod func;
 mod own;
+mod range;
+mod range_loop;
+mod range_refine;
+mod small_ret;
 mod view;
 
 pub use compile::{compile_mir_llvm_object, find_clang};
 
-use sal_mir::mir::{MirError, MirModule, MirParam, MirType, ScalarRepr, extern_symbol, lower_module_to_mir, mangle_symbol};
+use sal_mir::mir::{MirError, MirExpr, MirExprKind, MirModule, MirParam, MirStmt, MirType, ScalarRepr, extern_symbol, lower_module_to_mir, mangle_symbol};
 use sal_core::ast::{Module, ParamMode};
 use sal_core::numeric::IntWidth;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use thiserror::Error;
 
@@ -97,14 +107,14 @@ impl LlvmArtifact {
 /// Lower a checked module to `SAL-MIR` (tree-shaken to `entries`) and emit LLVM IR text.
 pub fn emit_module_llvm_ir(module: &Module, entries: Option<&[&str]>) -> Result<String, LlvmError> {
     let mir = lower_module_to_mir(module, entries)?;
-    emit_mir_llvm_ir(&mir, LlvmOptLevel::O3)
+    emit_mir_llvm_ir_for_entries(&mir, LlvmOptLevel::O3, entries)
 }
 
 /// Lower, emit, and compile a checked module into a native object with `clang`.
 pub fn compile_module_llvm_object(module: &Module, options: &LlvmBuildOptions) -> Result<LlvmArtifact, LlvmError> {
     let entries: Option<Vec<&str>> = options.entries.as_ref().map(|v| v.iter().map(String::as_str).collect());
     let mir = lower_module_to_mir(module, entries.as_deref())?;
-    compile_mir_llvm_object(&mir, options.opt)
+    compile::compile_mir_llvm_object_for_entries(&mir, options.opt, entries.as_deref())
 }
 
 /// Module-wide IR state shared by every function: string constants and declarations.
@@ -112,6 +122,10 @@ pub fn compile_module_llvm_object(module: &Module, options: &LlvmBuildOptions) -
 pub(crate) struct ModState {
     strings: BTreeMap<Vec<u8>, usize>,
     decls: BTreeMap<String, String>,
+    /// SSA return shape of each `internal` function returning a small plain aggregate.
+    pub small_ret: BTreeMap<String, small_ret::LlSmallRet>,
+    pub(super) unroll_fast_loops: bool,
+    pub(super) used_unroll4: bool,
 }
 
 impl ModState {
@@ -182,14 +196,15 @@ pub(crate) fn llvm_ty(ty: &MirType) -> &'static str {
     ty.scalar_repr().map_or("ptr", scalar_llvm)
 }
 
-/// Natural byte size / alignment of a scalar slot (aggregates use the 8-byte layout).
+/// Natural byte size / alignment of a scalar in memory (its [`MirType::mem_repr`] width).
 pub(crate) fn scalar_bytes(ty: &MirType) -> u32 {
-    match ty.scalar_repr() {
-        Some(ScalarRepr::I8) => 1,
-        Some(ScalarRepr::I16) => 2,
-        Some(ScalarRepr::I32 | ScalarRepr::F32) => 4,
-        _ => 8,
-    }
+    ty.mem_repr().map_or(8, ScalarRepr::bytes)
+}
+
+// @sace-calls scalar_llvm
+/// LLVM in-memory type of a scalar MIR type (`i8` for a `Bool`; `ptr` for aggregates).
+pub(crate) fn ll_mem_ty(ty: &MirType) -> &'static str {
+    ty.mem_repr().map_or("ptr", scalar_llvm)
 }
 
 /// C ABI extension attribute for narrow integers (`Int8`/`Int16` -> `signext`,
@@ -263,19 +278,107 @@ pub(crate) fn param_list(mir: &MirModule, params: &[MirParam], ret: &MirType, na
     parts.join(", ")
 }
 
+/// `true` if `stmts` contain a `for` or `while` loop at any depth.
+fn ll_has_loop(stmts: &[MirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        MirStmt::ForRange { .. } | MirStmt::While { .. } => true,
+        MirStmt::If { then_body, else_body, .. } => ll_has_loop(then_body) || ll_has_loop(else_body),
+        MirStmt::Match { arms, .. } => arms.iter().any(|a| ll_has_loop(&a.body)),
+        _ => false,
+    })
+}
+
+// @sace-calls range_visit_stmts
+// @sace-calls ll_has_loop
+/// `internal` loop-carrying functions with exactly one call site in `mir` that cannot reach
+/// themselves through calls. At `-O3` they are `alwaysinline`: inlined into their only caller
+/// before either side is simplified on its own (like GCC's `-finline-functions-called-once`),
+/// so the loop is specialized to the caller's arguments (constant trip counts unroll, invariant
+/// folds hoist). LLVM would grant such a helper its single-call-site bonus anyway, but when
+/// `range_loop` versioning emits the caller's loop body twice the call has two sites, and a
+/// simplified loop is too costly to inline at either. Loop-free helpers stay under LLVM's own
+/// cost model, which inlines small ones regardless. Inlining never changes behaviour.
+fn ll_inline_once(mir: &MirModule, is_internal: &dyn Fn(&str) -> bool) -> BTreeSet<String> {
+    let mut sites: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for f in &mir.functions {
+        range::range_visit_stmts(&f.body, &mut |t| {
+            if let range::Touch::Read(MirExpr { kind: MirExprKind::Call { callee, .. }, .. }) = t {
+                *sites.entry(callee.as_str()).or_default() += 1;
+                edges.entry(f.name.as_str()).or_default().insert(callee.as_str());
+            }
+        });
+    }
+    let reaches_itself = |root: &str| {
+        let (mut seen, mut stack) = (BTreeSet::new(), vec![root]);
+        while let Some(at) = stack.pop() {
+            for &next in edges.get(at).into_iter().flatten() {
+                if next == root {
+                    return true;
+                }
+                if seen.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    };
+    mir.functions
+        .iter()
+        .filter(|f| is_internal(&f.name) && sites.get(f.name.as_str()) == Some(&1) && ll_has_loop(&f.body))
+        .map(|f| f.name.as_str())
+        .filter(|n| !reaches_itself(n))
+        .map(str::to_string)
+        .collect()
+}
+
+// @sace-calls emit_mir_llvm_ir_for_entries
+/// Emit a complete LLVM IR module for `mir`; `opt = Oz` adds `optsize minsize` to every function.
+pub fn emit_mir_llvm_ir(mir: &MirModule, opt: LlvmOptLevel) -> Result<String, LlvmError> {
+    emit_mir_llvm_ir_for_entries(mir, opt, None)
+}
+
 // @sace-calls callable_symbol
 // @sace-calls emit_function
 // @sace-calls ret_sig_llvm
-/// Emit a complete LLVM IR module for `mir`; `opt = Oz` adds `optsize minsize` to every function.
-pub fn emit_mir_llvm_ir(mir: &MirModule, opt: LlvmOptLevel) -> Result<String, LlvmError> {
-    let mut st = ModState::default();
+// @sace-calls mangle_symbol
+// @sace-calls module_fn_ranges
+// @sace-calls small_agg_ret
+// @sace-calls ll_inline_once
+/// Emit a complete LLVM IR module for `mir`, marking non-entry helpers `internal` when `entries`
+/// is `Some` (small plain aggregates returned by `internal` helpers travel as SSA values, and at
+/// `-O3` loop-carrying helpers called exactly once are `alwaysinline`).
+pub fn emit_mir_llvm_ir_for_entries(
+    mir: &MirModule,
+    opt: LlvmOptLevel,
+    entries: Option<&[&str]>,
+) -> Result<String, LlvmError> {
+    let exported: Option<BTreeSet<String>> = entries.map(|roots| {
+        roots
+            .iter()
+            .flat_map(|r| [(*r).to_string(), mangle_symbol(r)])
+            .collect()
+    });
+    let fn_ranges = range::module_fn_ranges(mir);
+    let mut st = ModState { unroll_fast_loops: opt == LlvmOptLevel::O3, ..ModState::default() };
     for ext in &mir.externs {
         let rsig = ret_sig_llvm(&ext.ret, true);
         st.declare(&callable_symbol(&ext.name, true), &rsig, &param_list(mir, &ext.params, &ext.ret, false, false));
     }
+    let is_internal = |name: &str| {
+        let sym = callable_symbol(name, false);
+        exported.as_ref().is_some_and(|set| !set.contains(name) && !set.contains(&sym))
+    };
+    for f in mir.functions.iter().filter(|f| is_internal(&f.name)) {
+        if let Some(shape) = small_ret::small_agg_ret(mir, &f.ret) {
+            st.small_ret.insert(f.name.clone(), shape);
+        }
+    }
+    let inline_once = if opt == LlvmOptLevel::O3 { ll_inline_once(mir, &is_internal) } else { BTreeSet::new() };
     let mut bodies = String::new();
     for f in &mir.functions {
-        bodies.push_str(&func::emit_function(mir, &mut st, f)?);
+        let attrs = func::LlFnAttrs { internal: is_internal(&f.name), inline_once: inline_once.contains(&f.name) };
+        bodies.push_str(&func::emit_function(mir, &mut st, f, attrs, &fn_ranges)?);
         bodies.push('\n');
     }
     let mut out = String::from("; SAL-MIR -> LLVM IR (sal-codegen)\nsource_filename = \"sal\"\n\n");
@@ -297,5 +400,8 @@ pub fn emit_mir_llvm_ir(mir: &MirModule, opt: LlvmOptLevel) -> Result<String, Ll
     out.push_str(TRAP_STUB);
     let size_attrs = if opt == LlvmOptLevel::Oz { " optsize minsize" } else { "" };
     let _ = writeln!(out, "\nattributes #0 = {{ nounwind{size_attrs} }}");
+    if st.used_unroll4 {
+        out.push_str("\n!1 = distinct !{!1, !2}\n!2 = !{!\"llvm.loop.unroll.count\", i32 4}\n");
+    }
     Ok(out)
 }

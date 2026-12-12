@@ -3,7 +3,7 @@
 //! JIT error propagation), and `sal_rt_*` runtime builtins over 64-bit words.
 
 use super::JitError;
-use super::driver::{ClifTargetMode, abi_type, scalar_type};
+use super::driver::{ClifTargetMode, scalar_type};
 use super::lower::{Addr, FnLowerer, Local, PlaceRef};
 use sal_mir::mir::{MirArg, MirExpr, MirExprKind, MirType, ScalarRepr, ViewOp};
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, Value, types};
@@ -169,6 +169,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     // @sace-calls copy_bytes
     // @sace-calls own_agg_into
     // @sace-calls view_agg_into
+    // @sace-calls clif_store_tag
     /// Materialize aggregate expression `e` into the memory at `dst`.
     pub fn write_agg(&mut self, e: &MirExpr, dst: Value) -> Result<(), JitError> {
         let mir = self.mir();
@@ -184,8 +185,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
                 Ok(())
             }
             MirExprKind::Variant { choice, tag, fields } => {
-                let t = self.b.ins().iconst(types::I64, *tag);
-                self.store(t, dst, 0);
+                self.clif_store_tag(&e.ty, *tag, dst);
                 let variant = mir.choices.get(choice).and_then(|c| c.variants.iter().find(|v| v.tag == *tag));
                 for (fname, value) in fields {
                     let Some(f) = variant.and_then(|v| v.fields.iter().find(|f| f.name == *fname)) else {
@@ -216,6 +216,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     // @sace-calls place_ref
     // @sace-calls agg_ptr
     // @sace-calls check_rt_error
+    // @sace-calls clif_store_scalar
     /// Call a SAL function or extern; aggregate results are written to `sret` (or a temporary).
     pub fn call(&mut self, callee: &str, args: &[MirArg], sret: Option<Value>) -> Result<Value, JitError> {
         let mir = self.mir();
@@ -239,7 +240,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
                         let slot = self.new_slot(&ty);
                         let addr = self.addr(Addr::Slot(slot));
                         let cur = self.b.use_var(var);
-                        self.store(cur, addr, 0);
+                        self.clif_store_scalar(&ty, cur, addr);
                         writebacks.push((var, addr, ty));
                         addr
                     }
@@ -265,7 +266,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
             self.check_rt_error()?;
         }
         for (var, addr, ty) in writebacks {
-            let v = self.b.ins().load(abi_type(&ty, self.env.ptr_ty), MemFlagsData::trusted(), addr, 0);
+            let v = self.load(&ty, addr);
             self.b.def_var(var, v);
         }
         Ok(match result {

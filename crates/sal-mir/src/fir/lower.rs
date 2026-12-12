@@ -1,0 +1,322 @@
+//! `SAL-MIR` statements -> `FIR` expressions: SSA renaming of mutable locals, join points for
+//! branches that assign outer locals, `for` folds, and continuation-passing for branches that
+//! `return`.
+
+use super::expr::{Builder, Env, fir_type};
+use super::{FirBind, FirChoice, FirClause, FirError, FirExpr, FirFn, FirLit, FirParam, FirPattern, FirPrim, FirRecord, FirType, FirVariant, FirVar};
+use crate::mir::sites::{SiteKind, SiteNumbering, SitePart, site_addr};
+use crate::mir::{MirFunction, MirStmt, MirType, TRAP_ASSERT, TRAP_BOUNDS, TRAP_CAST, TRAP_CONTRACT, TRAP_DIV_ZERO};
+use crate::spec::SpecModule;
+use sal_core::ast::ParamMode;
+use std::collections::BTreeMap;
+
+/// Per-function lowering state.
+pub(super) struct FnCx<'s> {
+    pub spec: &'s SpecModule,
+    pub fn_name: String,
+    pub sites: SiteNumbering,
+    next_var: u32,
+    /// `> 0` while lowering a conditionally evaluated operand (`and` / `or` right side).
+    pub cond_depth: u32,
+    /// `edit` parameters of the function or clause being lowered (returned after the result).
+    edits: Vec<String>,
+}
+
+/// What a statement sequence yields when it falls off its end.
+pub(super) enum Tail<'t> {
+    /// Function end (only `Unit` functions fall through; MIR adds the explicit `return`).
+    Ret,
+    /// Branch / loop-body join: the current values of these outer locals.
+    Join(&'t [String]),
+}
+
+pub(super) fn unsupported(fn_name: &str, feature: impl Into<String>) -> FirError {
+    FirError::Unsupported { feature: feature.into(), fn_name: fn_name.to_string() }
+}
+
+pub(super) fn internal(fn_name: &str, message: impl Into<String>) -> FirError {
+    FirError::Internal { fn_name: fn_name.to_string(), message: message.into() }
+}
+
+/// One value for one binder, `Unit` for none, a `Tuple` otherwise.
+pub(super) fn fir_pack(mut values: Vec<FirExpr>) -> FirExpr {
+    match values.len() {
+        0 => FirExpr::Lit(FirLit::Unit),
+        1 => values.remove(0),
+        _ => FirExpr::Tuple(values),
+    }
+}
+
+// @sace-calls site_addr
+// @sace-calls site_kind_of_trap
+// @sace-calls walk_fn
+// @sace-calls ensures_site
+/// Contract-aware site numbering of `name` (see [`super::fn_obligation_sites`]).
+pub(super) fn fir_number_sites(spec: &SpecModule, name: &str) -> Result<SiteNumbering, FirError> {
+    let f = spec.mir.function(name).ok_or_else(|| FirError::UnknownFunction(name.to_string()))?;
+    let requires_of = |callee: &str| spec.requires_count(callee);
+    let mut n = SiteNumbering::default();
+    let contract = spec.contract(name);
+    for (i, pred) in contract.iter().flat_map(|c| c.requires.iter()).enumerate() {
+        let pred = spec.mir.function(pred).ok_or_else(|| FirError::UnknownFunction(pred.clone()))?;
+        n.walk_fn(pred, SitePart::Requires(fir_u32(i)), &requires_of);
+    }
+    n.walk_fn(f, SitePart::Body, &requires_of);
+    for (i, pred) in contract.iter().flat_map(|c| c.ensures.iter()).enumerate() {
+        let pred = spec.mir.function(pred).ok_or_else(|| FirError::UnknownFunction(pred.clone()))?;
+        n.walk_fn(pred, SitePart::Ensures(fir_u32(i)), &requires_of);
+        n.ensures_site(site_addr(pred), fir_u32(i));
+    }
+    Ok(n)
+}
+
+pub(super) fn fir_u32(i: usize) -> u32 {
+    u32::try_from(i).unwrap_or(u32::MAX)
+}
+
+// @sace-calls fir_type
+// @sace-calls lookup
+// @sace-calls site_addr
+// @sace-calls fir_number_sites
+// @sace-calls fir_clause
+// @sace-calls fir_bind_params
+// @sace-calls fir_seq
+/// Lower function `name` with its contract clauses.
+pub(super) fn fir_lower_fn(spec: &SpecModule, name: &str) -> Result<FirFn, FirError> {
+    let f = spec.mir.function(name).ok_or_else(|| FirError::UnknownFunction(name.to_string()))?;
+    if !f.pure {
+        return Err(unsupported(name, "an effectful function (FIR v1 is pure)"));
+    }
+    let sites = fir_number_sites(spec, name)?;
+    let mut cx = FnCx { spec, fn_name: name.to_string(), sites, next_var: 0, cond_depth: 0, edits: Vec::new() };
+    let (params, env) = cx.fir_bind_params(f)?;
+    let ret = fir_type(&f.ret).map_err(|feature| unsupported(name, feature))?;
+    let mut requires = Vec::new();
+    let mut ensures = Vec::new();
+    if let Some(c) = spec.contract(name) {
+        for (i, pred) in c.requires.iter().enumerate() {
+            requires.push(cx.fir_clause(pred, fir_u32(i), None)?);
+        }
+        for (i, pred) in c.ensures.iter().enumerate() {
+            let anchor = spec.mir.function(pred).map(site_addr).unwrap_or_default();
+            let site = cx.sites.lookup((anchor, SiteKind::Ensures, fir_u32(i)));
+            ensures.push(cx.fir_clause(pred, fir_u32(i), site)?);
+        }
+    }
+    cx.edits = f.params.iter().filter(|p| p.mode == ParamMode::Edit).map(|p| p.name.clone()).collect();
+    let body = cx.fir_seq(&[&f.body], env, &Tail::Ret)?;
+    Ok(FirFn { name: name.to_string(), params, ret, requires, ensures, body, sites: cx.sites.sites })
+}
+
+impl FnCx<'_> {
+    // @sace-calls ty
+    pub(super) fn fresh(&mut self, ty: FirType, hint: &str) -> FirBind {
+        let var = FirVar(self.next_var);
+        self.next_var += 1;
+        FirBind { var, ty, hint: hint.to_string() }
+    }
+
+    // @sace-calls fir_type
+    pub(super) fn ty(&self, ty: &MirType) -> Result<FirType, FirError> {
+        fir_type(ty).map_err(|feature| unsupported(&self.fn_name, feature))
+    }
+
+    // @sace-calls ty
+    // @sace-calls fresh
+    fn fir_bind_params(&mut self, f: &MirFunction) -> Result<(Vec<FirParam>, Env), FirError> {
+        let mut env = Env::new();
+        let mut params = Vec::new();
+        for p in &f.params {
+            let bind = self.fresh(self.ty(&p.ty)?, &p.name);
+            env.insert(p.name.clone(), (bind.var, bind.ty.clone()));
+            params.push(FirParam { bind, edit: p.mode == ParamMode::Edit });
+        }
+        Ok((params, env))
+    }
+
+    // @sace-calls fir_bind_params
+    // @sace-calls fir_seq
+    /// One clause predicate as a closed [`FirClause`].
+    fn fir_clause(&mut self, pred: &str, index: u32, site: Option<super::SiteId>) -> Result<FirClause, FirError> {
+        let f = self.spec.mir.function(pred).ok_or_else(|| FirError::UnknownFunction(pred.to_string()))?;
+        let (params, env) = self.fir_bind_params(f)?;
+        let body = self.fir_seq(&[&f.body], env, &Tail::Ret)?;
+        Ok(FirClause { index, site, params: params.into_iter().map(|p| p.bind).collect(), body })
+    }
+
+    /// `Ret` of `value`, with the current `edit` parameter values appended.
+    fn fir_ret(&self, value: FirExpr, env: &Env) -> Result<FirExpr, FirError> {
+        if self.edits.is_empty() {
+            return Ok(FirExpr::Ret(Box::new(value)));
+        }
+        let mut parts = vec![value];
+        for p in &self.edits {
+            let (var, _) = env.get(p).ok_or_else(|| internal(&self.fn_name, format!("edit parameter `{p}` unbound")))?;
+            parts.push(FirExpr::Var(*var));
+        }
+        Ok(FirExpr::Ret(Box::new(FirExpr::Tuple(parts))))
+    }
+
+    // @sace-calls fir_join_value
+    // @sace-calls fir_ret
+    // @sace-calls fir_stmt
+    /// Lower the statement sequence `seq` (current block first, then enclosing continuations).
+    pub(super) fn fir_seq(&mut self, seq: &[&[MirStmt]], env: Env, tail: &Tail<'_>) -> Result<FirExpr, FirError> {
+        let Some(pos) = seq.iter().position(|b| !b.is_empty()) else {
+            return match tail {
+                Tail::Ret if self.spec.mir.function(&self.fn_name).is_some_and(|f| f.ret == MirType::Unit) => {
+                    self.fir_ret(FirExpr::Lit(FirLit::Unit), &env)
+                }
+                Tail::Ret => Err(internal(&self.fn_name, "control falls off the end of a non-`Unit` body")),
+                Tail::Join(names) => self.fir_join_value(names, &env),
+            };
+        };
+        let (stmt, rest_block) = seq[pos].split_first().ok_or_else(|| internal(&self.fn_name, "empty block"))?;
+        let mut rest: Vec<&[MirStmt]> = Vec::with_capacity(seq.len() - pos);
+        rest.push(rest_block);
+        rest.extend_from_slice(&seq[pos + 1..]);
+        self.fir_stmt(stmt, &rest, env, tail)
+    }
+
+    fn fir_join_value(&self, names: &[String], env: &Env) -> Result<FirExpr, FirError> {
+        let mut values = Vec::new();
+        for n in names {
+            let (var, _) = env.get(n).ok_or_else(|| internal(&self.fn_name, format!("local `{n}` is not assigned on every path")))?;
+            values.push(FirExpr::Var(*var));
+        }
+        Ok(fir_pack(values))
+    }
+
+    // @sace-calls fir_arm_patterns
+    // @sace-calls push_let
+    // @sace-calls site_addr
+    // @sace-calls ty
+    // @sace-calls fir_lower_expr
+    // @sace-calls fir_assign_place
+    // @sace-calls fir_branches
+    // @sace-calls fir_for
+    // @sace-calls fir_seq
+    // @sace-calls fir_ret
+    // @sace-calls fresh
+    // @sace-calls fir_check
+    // @sace-calls fir_read_place
+    // @sace-calls wrap
+    fn fir_stmt(&mut self, stmt: &MirStmt, rest: &[&[MirStmt]], mut env: Env, tail: &Tail<'_>) -> Result<FirExpr, FirError> {
+        let mut b = Builder::default();
+        let out = match stmt {
+            MirStmt::Let { name, ty, value } => {
+                let v = self.fir_lower_expr(value, &mut b, &mut env)?;
+                let bind = self.fresh(self.ty(ty)?, name);
+                env.insert(name.clone(), (bind.var, bind.ty.clone()));
+                let body = self.fir_seq(rest, env, tail)?;
+                FirExpr::Let { binds: vec![bind], value: Box::new(v), body: Box::new(body) }
+            }
+            MirStmt::Assign { place, value } => {
+                let v = self.fir_lower_expr(value, &mut b, &mut env)?;
+                self.fir_assign_place(place, v, &mut b, &mut env)?;
+                self.fir_seq(rest, env, tail)?
+            }
+            MirStmt::Expr(e) => {
+                let v = self.fir_lower_expr(e, &mut b, &mut env)?;
+                b.push_let(Vec::new(), v);
+                self.fir_seq(rest, env, tail)?
+            }
+            MirStmt::Return(value) => {
+                let v = match value {
+                    Some(e) => self.fir_lower_expr(e, &mut b, &mut env)?,
+                    None => FirExpr::Lit(FirLit::Unit),
+                };
+                self.fir_ret(v, &env)?
+            }
+            MirStmt::TrapIf { cond, code } => {
+                let c = self.fir_lower_expr(cond, &mut b, &mut env)?;
+                let not_c = FirExpr::Prim { op: FirPrim::Not, args: vec![c] };
+                self.fir_check(&mut b, site_addr(stmt), site_kind_of_trap(*code), 0, not_c)?;
+                self.fir_seq(rest, env, tail)?
+            }
+            MirStmt::If { cond, then_body, else_body } => {
+                let c = self.fir_lower_expr(cond, &mut b, &mut env)?;
+                let arms = vec![(FirPattern::Bool(true), then_body.as_slice(), Vec::new()), (FirPattern::Bool(false), else_body.as_slice(), Vec::new())];
+                self.fir_branches(Some(c), None, arms, rest, env, tail)?
+            }
+            MirStmt::Match { scrutinee, arms } => {
+                let s = self.fir_lower_expr(scrutinee, &mut b, &mut env)?;
+                let s = b.atom(self, s, self.ty(&scrutinee.ty)?, "$scrut");
+                let arms = self.fir_arm_patterns(&scrutinee.ty, arms)?;
+                self.fir_branches(None, Some(s), arms, rest, env, tail)?
+            }
+            MirStmt::ForRange { var, ty, start, end, body } => self.fir_for((var, ty), start, end, body, &mut b, rest, env, tail)?,
+            MirStmt::ArraySet { place, index, value } => {
+                let i = self.fir_lower_expr(index, &mut b, &mut env)?;
+                let i = b.atom(self, i, self.ty(&index.ty)?, "$idx");
+                let v = self.fir_lower_expr(value, &mut b, &mut env)?;
+                let v = b.atom(self, v, self.ty(&value.ty)?, "$val");
+                let MirType::Array(_, len) = &place.ty else { return Err(internal(&self.fn_name, "`arraySet` on a non-array place")) };
+                let ok = FirExpr::Prim { op: FirPrim::IndexOk(*len), args: vec![i.clone()] };
+                self.fir_check(&mut b, site_addr(stmt), SiteKind::ArrayBounds, 0, ok)?;
+                let arr = self.fir_read_place(place, &env)?;
+                let updated = FirExpr::Prim { op: FirPrim::ArraySet, args: vec![arr, i, v] };
+                self.fir_assign_place(place, updated, &mut b, &mut env)?;
+                self.fir_seq(rest, env, tail)?
+            }
+            MirStmt::While { .. } => return Err(unsupported(&self.fn_name, "`while` loops")),
+            MirStmt::Break | MirStmt::Continue => return Err(unsupported(&self.fn_name, "`break` / `continue`")),
+            MirStmt::Drop(_) => return Err(unsupported(&self.fn_name, "`Own` boxes")),
+        };
+        Ok(b.wrap(out))
+    }
+}
+
+/// The site kind of a `TrapIf` (contract-free spec MIR has only `assert` traps).
+const fn site_kind_of_trap(code: u8) -> SiteKind {
+    match code {
+        TRAP_ASSERT => SiteKind::Assert,
+        TRAP_CONTRACT => SiteKind::Contract,
+        TRAP_DIV_ZERO => SiteKind::DivZero,
+        TRAP_CAST => SiteKind::CastOverflow,
+        TRAP_BOUNDS => SiteKind::ArrayBounds,
+        _ => SiteKind::Runtime,
+    }
+}
+
+// @sace-calls fir_collect_types
+// @sace-calls fir_type
+/// Every record / choice reachable from the types used by `fns`, converted to `FIR`.
+#[allow(clippy::type_complexity)]
+pub(super) fn fir_reachable_types<'f>(
+    spec: &SpecModule,
+    fns: impl Iterator<Item = &'f FirFn>,
+) -> Result<(BTreeMap<String, FirRecord>, BTreeMap<String, FirChoice>), FirError> {
+    let mut work: Vec<FirType> = Vec::new();
+    for f in fns {
+        work.push(f.ret.clone());
+        work.extend(f.params.iter().map(|p| p.bind.ty.clone()));
+        super::print::fir_collect_types(f, &mut work);
+    }
+    let mut records = BTreeMap::new();
+    let mut choices = BTreeMap::new();
+    while let Some(t) = work.pop() {
+        match t {
+            FirType::Record(n) if !records.contains_key(&n) => {
+                let r = spec.mir.records.get(&n).ok_or_else(|| internal("<types>", format!("unknown record `{n}`")))?;
+                let fields = r.fields.iter().map(|f| Ok((f.name.clone(), fir_type(&f.ty).map_err(|e| unsupported(&n, e))?))).collect::<Result<Vec<_>, FirError>>()?;
+                work.extend(fields.iter().map(|(_, t)| t.clone()));
+                records.insert(n.clone(), FirRecord { name: n, fields });
+            }
+            FirType::Choice(n) if !choices.contains_key(&n) => {
+                let c = spec.mir.choices.get(&n).ok_or_else(|| internal("<types>", format!("unknown choice `{n}`")))?;
+                let mut variants = Vec::new();
+                for v in &c.variants {
+                    let fields = v.fields.iter().map(|f| Ok((f.name.clone(), fir_type(&f.ty).map_err(|e| unsupported(&n, e))?))).collect::<Result<Vec<_>, FirError>>()?;
+                    work.extend(fields.iter().map(|(_, t)| t.clone()));
+                    variants.push(FirVariant { name: v.name.clone(), tag: v.tag, fields });
+                }
+                choices.insert(n.clone(), FirChoice { name: n, variants });
+            }
+            FirType::Array(e, _) | FirType::Slice(e) => work.push(*e),
+            FirType::Tuple(ts) => work.extend(ts),
+            _ => {}
+        }
+    }
+    Ok((records, choices))
+}

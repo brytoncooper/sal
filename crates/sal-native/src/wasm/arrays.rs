@@ -80,6 +80,7 @@ impl WasmEmitter<'_> {
     // @sace-calls emit_index
     // @sace-calls checked_elem_loc
     // @sace-calls agg_into
+    // @sace-calls wasm_store_scalar
     /// `arraySet(edit place, index, value)`: evaluates the index and value left to right, then
     /// bounds-checks and stores in place (through `edit` pointers and record fields too).
     pub fn emit_array_set(&mut self, place: &MirPlace, index: &MirExpr, value: &MirExpr) -> Result<(), WasmError> {
@@ -94,13 +95,13 @@ impl WasmEmitter<'_> {
             self.copy_bytes(&tmp, &loc, self.mir.size_of(&elem));
             return Ok(());
         }
-        let vty = wasm_val_type(self.emit_scalar(value)?);
-        let tmp = self.fresh_local(vty);
+        let scalar = self.emit_scalar(value)?;
+        let tmp = self.fresh_local(wasm_val_type(scalar));
         self.code.local_set(tmp);
         let loc = self.checked_elem_loc(&base, &elem, len, idx);
         let off = self.push_loc_base(&loc, 0);
         self.code.local_get(tmp);
-        self.code.store_val(vty, off);
+        self.wasm_store_scalar(scalar, off);
         Ok(())
     }
 }

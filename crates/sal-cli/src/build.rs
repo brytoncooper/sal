@@ -4,7 +4,6 @@
 
 use crate::load_and_check;
 use sal_codegen::aot::{RuntimeLinkInfo, ensure_runtime_staticlib_for_object};
-use sal_codegen::llvm::emit_mir_llvm_ir;
 use sal_codegen::mir::retain_reachable_items;
 use sal_codegen::{
     LlvmBuildOptions, LlvmOptLevel, compile_module_llvm_object, compile_module_object,
@@ -283,9 +282,10 @@ pub fn cmd_emit_llvm(args: &[String]) -> ExitCode {
     };
     let roots: Vec<&str> = entries.iter().map(String::as_str).collect();
     let opt = if size { LlvmOptLevel::Oz } else { LlvmOptLevel::O3 };
-    let emitted = lower_module_to_mir(&module, (!roots.is_empty()).then_some(roots.as_slice()))
+    let entry_slice = (!roots.is_empty()).then_some(roots.as_slice());
+    let emitted = lower_module_to_mir(&module, entry_slice)
         .map_err(sal_codegen::LlvmError::from)
-        .and_then(|mir| emit_mir_llvm_ir(&mir, opt));
+        .and_then(|mir| sal_codegen::llvm::emit_mir_llvm_ir_for_entries(&mir, opt, entry_slice));
     match emitted {
         Ok(ir) => {
             print!("{ir}");

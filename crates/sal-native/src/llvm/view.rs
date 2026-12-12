@@ -41,16 +41,25 @@ impl FnEmitter<'_> {
         self.trap_if(&bad, TRAP_OVERFLOW);
     }
 
+    /// `true` when an enclosing `for i in 0..len(s)` proves `0 <= i < len(s)` for `sliceGet(s, i)`.
+    fn view_index_proved(&self, s: &MirExpr, i: &MirExpr, len_word: u32) -> bool {
+        let (MirExprKind::Local(view), MirExprKind::Local(index)) = (&s.kind, &i.kind) else { return false };
+        self.view_bounds.iter().any(|(k, v, w)| k == index && v == view && *w == len_word)
+    }
+
+    // @sace-calls view_index_proved
     /// View operand `s` (its address) and the widened index `i`, trapping unless `i` is below
-    /// the view's length word `len_word`.
+    /// the view's length word `len_word` (unless an enclosing loop bound already proves it).
     fn view_index(&mut self, s: &MirExpr, i: &MirExpr, len_word: u32) -> Result<(String, String), LlvmError> {
         let addr = self.agg_ptr(s)?;
         let raw = self.scalar(i)?;
         let idx = self.widen_i64(&raw, &i.ty);
-        let at = self.gep(&addr, len_word * 8);
-        let len = self.load(&I64, &at);
-        let oob = self.assign(&format!("icmp uge i64 {idx}, {len}"));
-        self.trap_if(&oob, TRAP_OVERFLOW);
+        if !self.view_index_proved(s, i, len_word) {
+            let at = self.gep(&addr, len_word * 8);
+            let len = self.load(&I64, &at);
+            let oob = self.assign(&format!("icmp uge i64 {idx}, {len}"));
+            self.trap_if(&oob, TRAP_OVERFLOW);
+        }
         Ok((addr, idx))
     }
 
@@ -154,7 +163,7 @@ impl FnEmitter<'_> {
             }
             (ViewOp::SliceGet, _) => {
                 let src = self.slice_get_addr(e)?;
-                self.memcpy(dst, &src, self.mir.size_of(&e.ty));
+                self.memcpy(dst, &src, &e.ty);
             }
             _ => return self.err(format!("view `{op:?}` does not produce {:?}", e.ty)),
         }

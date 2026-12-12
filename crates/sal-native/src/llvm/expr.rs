@@ -2,8 +2,8 @@
 //! user / extern calls (with `sret`), and `sal_rt_*` runtime builtins.
 
 use super::func::FnEmitter;
-use super::{LlvmError, by_pointer, callable_symbol, global, llvm_ty, ret_llvm, ret_sig_llvm, scalar_param_llvm};
-use sal_mir::mir::{MirArg, MirExpr, MirExprKind, MirPlace, MirType, ScalarRepr, TRAP_OVERFLOW, ViewOp};
+use super::{LlvmError, by_pointer, callable_symbol, global, llvm_ty, ret_llvm, ret_sig_llvm, scalar_llvm, scalar_param_llvm};
+use sal_mir::mir::{MirArg, MirChoice, MirExpr, MirExprKind, MirPlace, MirType, ScalarRepr, TRAP_OVERFLOW, ViewOp};
 
 /// Integer constant text for `n` in the storage width of `ty` (two's-complement wrapped).
 #[allow(clippy::cast_possible_truncation)]
@@ -29,6 +29,8 @@ pub(super) fn zero_const(ty: &MirType) -> &'static str {
 }
 
 impl FnEmitter<'_> {
+    // @sace-calls expr_range
+    // @sace-calls fits
     // @sace-calls rotate
     // @sace-calls array_get_addr
     // @sace-calls bytes_literal
@@ -71,8 +73,9 @@ impl FnEmitter<'_> {
             }
             MirExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs),
             MirExprKind::Cast(inner) => {
+                let in_range = e.ty.int_width().zip(self.expr_range(inner)).is_some_and(|(dw, r)| r.fits(dw));
                 let v = self.scalar(inner)?;
-                self.cast(&v, &inner.ty, &e.ty)
+                self.cast(&v, &inner.ty, &e.ty, in_range)
             }
             MirExprKind::Call { callee, args } => self.call(callee, args, None),
             MirExprKind::Runtime { symbol, args, check_error } => {
@@ -152,11 +155,44 @@ impl FnEmitter<'_> {
         self.assign(&format!("getelementptr inbounds i8, ptr {base}, i64 {offset}"))
     }
 
-    pub fn memcpy(&mut self, dst: &str, src: &str, size: u32) {
+    // @sace-calls ll_memcpy_bytes
+    /// Copy one in-memory value of aggregate type `ty` (its exact size and alignment).
+    pub fn memcpy(&mut self, dst: &str, src: &str, ty: &MirType) {
+        let (size, align) = (self.mir.size_of(ty), self.mir.align_of(ty));
+        self.ll_memcpy_bytes(dst, src, size, align);
+    }
+
+    /// Copy `size` bytes between two `align`-aligned addresses.
+    pub fn ll_memcpy_bytes(&mut self, dst: &str, src: &str, size: u32, align: u32) {
         self.st.declare("llvm.memcpy.p0.p0.i64", "void", "ptr, ptr, i64, i1");
         self.emit(&format!(
-            "call void @\"llvm.memcpy.p0.p0.i64\"(ptr align 8 {dst}, ptr align 8 {src}, i64 {size}, i1 false)"
+            "call void @\"llvm.memcpy.p0.p0.i64\"(ptr align {align} {dst}, ptr align {align} {src}, i64 {size}, i1 false)"
         ));
+    }
+
+    // @sace-calls scalar_llvm
+    /// Tag storage class of the choice type `ty` (`i64` for anything else).
+    fn ll_tag_repr(&self, ty: &MirType) -> ScalarRepr {
+        match ty {
+            MirType::Choice(n) => self.mir.choices.get(n).map_or(ScalarRepr::I64, MirChoice::tag_repr),
+            _ => ScalarRepr::I64,
+        }
+    }
+
+    // @sace-calls ll_tag_repr
+    /// Load the tag of the choice of type `ty` at `addr`, zero-extended to `i64`.
+    pub fn ll_load_tag(&mut self, ty: &MirType, addr: &str) -> String {
+        let repr = self.ll_tag_repr(ty);
+        let t = scalar_llvm(repr);
+        let v = self.assign(&format!("load {t}, ptr {addr}, align {}", repr.bytes()));
+        if repr == ScalarRepr::I64 { v } else { self.assign(&format!("zext {t} {v} to i64")) }
+    }
+
+    // @sace-calls ll_tag_repr
+    /// Store variant tag `tag` into the choice of type `ty` at `addr` in its tag width.
+    pub fn ll_store_tag(&mut self, ty: &MirType, tag: i64, addr: &str) {
+        let repr = self.ll_tag_repr(ty);
+        self.emit(&format!("store {} {tag}, ptr {addr}, align {}", scalar_llvm(repr), repr.bytes()));
     }
 
     /// Address and type of an assignable place.
@@ -208,6 +244,7 @@ impl FnEmitter<'_> {
     // @sace-calls zero_into
     // @sace-calls own_agg_into
     // @sace-calls view_agg_into
+    // @sace-calls ll_store_tag
     /// Materialize aggregate expression `e` into the memory at `dst`.
     pub fn agg_into(&mut self, e: &MirExpr, dst: &str) -> Result<(), LlvmError> {
         let mir = self.mir;
@@ -223,7 +260,7 @@ impl FnEmitter<'_> {
                 Ok(())
             }
             MirExprKind::Variant { choice, tag, fields } => {
-                self.emit(&format!("store i64 {tag}, ptr {dst}, align 8"));
+                self.ll_store_tag(&e.ty, *tag, dst);
                 let variant = mir.choices.get(choice).and_then(|c| c.variants.iter().find(|v| v.tag == *tag));
                 for (fname, value) in fields {
                     let Some(f) = variant.and_then(|v| v.fields.iter().find(|f| f.name == *fname)) else {
@@ -237,12 +274,12 @@ impl FnEmitter<'_> {
             MirExprKind::Call { callee, args } => self.call(callee, args, Some(dst)).map(drop),
             MirExprKind::ArrayLit(elems) => self.array_lit_into(elems, &e.ty, dst),
             MirExprKind::Zero => {
-                self.zero_into(dst, mir.size_of(&e.ty));
+                self.zero_into(dst, &e.ty);
                 Ok(())
             }
             MirExprKind::Local(_) | MirExprKind::Field { .. } | MirExprKind::ArrayGet { .. } => {
                 let src = self.agg_ptr(e)?;
-                self.memcpy(dst, &src, mir.size_of(&e.ty));
+                self.memcpy(dst, &src, &e.ty);
                 Ok(())
             }
             MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => self.own_agg_into(e, dst),
@@ -252,7 +289,10 @@ impl FnEmitter<'_> {
     }
 
     // @sace-calls callable_symbol
-    /// Call a SAL function or extern; aggregate results are written to `sret` (or a temporary).
+    // @sace-calls ll_store_small
+    /// Call a SAL function or extern; aggregate results are written to `sret` (or a temporary),
+    /// either by the callee or, for an `internal` small-aggregate helper, by storing each lane
+    /// of its SSA result at its offset in the destination (see `small_ret`).
     pub fn call(&mut self, callee: &str, args: &[MirArg], sret: Option<&str>) -> Result<String, LlvmError> {
         let mir = self.mir;
         let (params, ret, is_extern) = if let Some(f) = mir.function(callee) {
@@ -272,12 +312,22 @@ impl FnEmitter<'_> {
             let ty = if by_pointer(p) { "ptr".to_string() } else { scalar_param_llvm(&p.ty) };
             vals.push(format!("{ty} {v}"));
         }
+        let small = if is_extern { None } else { self.st.small_ret.get(callee).cloned() };
+        let mut ret_dst = None;
         if ret.is_aggregate() {
             let dst = match sret {
                 Some(d) => d.to_string(),
                 None => self.alloca(ret),
             };
-            vals.push(format!("ptr {dst}"));
+            if small.is_none() {
+                vals.push(format!("ptr {dst}"));
+            }
+            ret_dst = Some(dst);
+        }
+        if let (Some(shape), Some(dst)) = (small, ret_dst) {
+            let v = self.assign(&format!("call {} {}({})", shape.ty, global(&callable_symbol(callee, false)), vals.join(", ")));
+            self.ll_store_small(&shape, &v, &dst, mir.size_of(ret), mir.align_of(ret));
+            return Ok("0".to_string());
         }
         let rty = ret_llvm(ret, is_extern);
         let rsig = ret_sig_llvm(ret, is_extern);

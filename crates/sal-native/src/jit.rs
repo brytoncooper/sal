@@ -42,6 +42,9 @@ mod own;
 #[forbid(unsafe_code)]
 mod slices;
 
+#[cfg(test)]
+mod trap_code_tests;
+
 pub use entry::{TestOutcomes, run_module_tests_native};
 use sal_mir::mir::{MirModule, MirType, lower_module_to_mir};
 use cranelift_codegen::ir::{Type, types};

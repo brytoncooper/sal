@@ -209,7 +209,8 @@ fn cli_release_size_entry_builds_and_emit_llvm() {
         let rel = run_sal(&["build", flag, "--entry", "liveMain"], &[&reach_sal, std::path::Path::new("-o"), &obj]);
         assert!(rel.status.success(), "sal build {flag}: {}", String::from_utf8_lossy(&rel.stderr));
         let rel_out = String::from_utf8_lossy(&rel.stdout);
-        assert!(rel_out.contains(&format!("LLVM {opt}")) && rel_out.contains("helper, liveMain"), "{rel_out}");
+        assert!(rel_out.contains(&format!("LLVM {opt}")), "{rel_out}");
+        assert!(rel_out.lines().any(|l| l.trim() == "exports (C-ABI): liveMain"), "only `--entry` roots are exported:\n{rel_out}");
         assert!(fs::read(&obj).expect("read release object").len() >= 16);
     }
     let bank_sal = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/bank.sal");
@@ -297,4 +298,59 @@ fn cli_emit_source_targets_support_entry_tree_shaking() {
     assert!(!missing.status.success(), "unknown --entry must fail");
     let missing_err = String::from_utf8_lossy(&missing.stderr);
     assert!(missing_err.contains("doesNotExist"), "expected clear error naming missing entry, got: {missing_err}");
+}
+
+/// Global symbols defined in `obj` (`nm -g`, Mach-O leading `_` stripped); `None` without `nm`.
+fn cli_defined_globals(obj: &std::path::Path) -> Option<Vec<String>> {
+    let out = Command::new("nm").arg("-g").arg(obj).output().ok().filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut names: Vec<String> = text
+        .lines()
+        .filter_map(|l| match l.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [_, kind, name] if *kind != "U" => Some(name.strip_prefix('_').unwrap_or(name).to_string()),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+#[test]
+fn cli_release_entry_internalizes_non_entry_helpers() {
+    if sal_codegen::llvm::find_clang().is_none() {
+        eprintln!("skipping `sal build --release --entry` internalization: no clang found");
+        return;
+    }
+    let tmp = new_cli_temp_dir("internal");
+    let src = tmp.0.join("helpers.sal");
+    fs::write(
+        &src,
+        "function scale(x: Int) returns Int do return x * 3 end\n\
+         function bump(x: Int) returns Int do return x + 1 end\n\
+         function liveMain(x: Int) returns Int do return scale(x) + bump(x) + bump(x + 2) end\n\
+         function otherRoot(x: Int) returns Int do return bump(x) end\n",
+    )
+    .expect("write helpers.sal");
+    let ir = run_sal(&["emit", "llvm", "--entry", "liveMain"], &[&src]);
+    let ir = String::from_utf8_lossy(&ir.stdout);
+    assert!(ir.contains("define internal i64 @\"scale\"") && ir.contains("define internal i64 @\"bump\""), "{ir}");
+    for (flag, tag) in [("--release", "o3"), ("--size", "oz")] {
+        let obj = tmp.0.join(format!("helpers_{tag}.o"));
+        let built = run_sal(&["build", flag, "--entry", "liveMain"], &[&src, std::path::Path::new("-o"), &obj]);
+        assert!(built.status.success(), "sal build {flag}: {}", String::from_utf8_lossy(&built.stderr));
+        let stdout = String::from_utf8_lossy(&built.stdout);
+        assert!(stdout.lines().any(|l| l.trim() == "exports (C-ABI): liveMain"), "{stdout}");
+        let Some(globals) = cli_defined_globals(&obj) else {
+            eprintln!("skipping symbol-table check: no `nm`");
+            continue;
+        };
+        assert_eq!(globals, ["liveMain"], "{flag}: helpers must not be exported");
+    }
+    let both = tmp.0.join("both.o");
+    let built = run_sal(&["build", "--release", "--entry", "liveMain", "--entry=otherRoot"], &[&src, std::path::Path::new("-o"), &both]);
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(String::from_utf8_lossy(&built.stdout).contains("exports (C-ABI): liveMain, otherRoot"));
+    if let Some(globals) = cli_defined_globals(&both) {
+        assert_eq!(globals, ["liveMain", "otherRoot"]);
+    }
 }

@@ -8,7 +8,8 @@
 //! `llvm.fshl.iN(v, v, c)` / `llvm.fshr.iN(v, v, c)` funnel-shift intrinsics.
 //!
 //! Shifted-out bits are discarded (no overflow trap), matching the interpreter and
-//! `SAL-MIR` constant folding, which never folds an out-of-range count.
+//! `SAL-MIR` constant folding, which never folds an out-of-range count. The count guard is
+//! omitted when the count's proved range (see [`super::range`]) already lies in `0..bits`.
 
 use super::func::FnEmitter;
 use super::{LlvmError, llvm_ty};
@@ -36,18 +37,23 @@ impl FnEmitter<'_> {
             BinOp::Shr => "lshr",
             _ => return self.err(format!("`{op}` is not a bitwise operator")),
         };
-        let r = if matches!(op, BinOp::Shl | BinOp::Shr) { self.checked_count(&r, &rhs.ty, w)? } else { r };
+        let r = if matches!(op, BinOp::Shl | BinOp::Shr) { self.checked_count(&r, rhs, w)? } else { r };
         Ok(self.assign(&format!("{instr} {lt} {l}, {r}")))
     }
 
+    // @sace-calls expr_range
     /// Trap unless `0 <= count < bits(w)`, then return the count in the value's width.
-    fn checked_count(&mut self, count: &str, count_ty: &MirType, w: IntWidth) -> Result<String, LlvmError> {
+    fn checked_count(&mut self, count: &str, count_expr: &MirExpr, w: IntWidth) -> Result<String, LlvmError> {
+        let count_ty = &count_expr.ty;
         let MirType::Int(cw) = count_ty else {
             return self.err(format!("shift / rotate count of type {count_ty:?}"));
         };
         let (ct, vt) = (llvm_ty(count_ty), llvm_ty(&MirType::Int(w)));
-        let bad = self.assign(&format!("icmp uge {ct} {count}, {}", w.bit_width()));
-        self.trap_if(&bad, TRAP_OVERFLOW);
+        let bits = i128::from(w.bit_width());
+        if !self.expr_range(count_expr).is_some_and(|r| r.lo >= 0 && r.hi < bits) {
+            let bad = self.assign(&format!("icmp uge {ct} {count}, {}", w.bit_width()));
+            self.trap_if(&bad, TRAP_OVERFLOW);
+        }
         Ok(match cw.bit_width().cmp(&w.bit_width()) {
             Ordering::Equal => count.to_string(),
             Ordering::Less => self.assign(&format!("zext {ct} {count} to {vt}")),
@@ -63,7 +69,7 @@ impl FnEmitter<'_> {
         };
         let v = self.scalar(value)?;
         let c = self.scalar(count)?;
-        let c = self.checked_count(&c, &count.ty, w)?;
+        let c = self.checked_count(&c, count, w)?;
         let vt = llvm_ty(&value.ty);
         let intrinsic = format!("llvm.{}.{vt}", if left { "fshl" } else { "fshr" });
         self.st.declare(&intrinsic, vt, &format!("{vt}, {vt}, {vt}"));

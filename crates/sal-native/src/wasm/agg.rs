@@ -1,5 +1,5 @@
 //! Value-semantic `SAL-MIR` aggregates in WebAssembly 1.0 linear memory (records, choices,
-//! `Array<T, N>` and scalar `Slice<T>` views, laid out by `SAL-MIR` in 8-byte slots), and user /
+//! `Array<T, N>` and scalar `Slice<T>` views, laid out by `SAL-MIR` at natural scalar widths), and user /
 //! extern calls: aggregates and `edit` places pass by `i32` address, aggregate results come back
 //! through a caller-provided `sret` slot, extern `Bool`s use the `i32` C ABI, and `edit` scalar
 //! locals round-trip through a frame slot.
@@ -9,16 +9,46 @@ use super::encode::ValType;
 use super::layout::{RetShape, is_mem, type_name};
 use super::lower::{MemLoc, WasmEmitter};
 use super::lower_ctrl::PlaceRef;
-use super::numeric::{WasmScalar, emit_narrow_mask, wasm_val_type};
+use super::numeric::{WasmScalar, emit_narrow_mask, wasm_mem_bytes, wasm_val_type};
 use super::WasmError;
 use sal_mir::mir::{MirArg, MirExpr, MirExprKind, MirParam, MirType, ViewOp};
 use sal_core::ast::ParamMode;
+use sal_core::numeric::IntWidth;
 
 /// A scalar local passed as an `edit` argument through a frame slot: `(local, slot, scalar)`.
 type Writeback = (u32, u32, WasmScalar);
 
 impl WasmEmitter<'_> {
+    // @sace-calls wasm_load_mem
+    // @sace-calls wasm_load_sext
+    // @sace-calls wasm_mem_bytes
+    /// Loads a `scalar` from `base + off` in its in-memory width: `Int8` / `Int16` sign-extend
+    /// (`i32.load8_s` / `i32.load16_s`), `Bool`s and unsigned narrow integers zero-extend.
+    pub fn wasm_load_scalar(&mut self, scalar: WasmScalar, off: u32) {
+        let bytes = wasm_mem_bytes(scalar);
+        match scalar {
+            WasmScalar::Int(IntWidth::Int8 | IntWidth::Int16) => self.code.wasm_load_sext(bytes, off),
+            _ => self.code.wasm_load_mem(wasm_val_type(scalar), bytes, off),
+        }
+    }
+
+    // @sace-calls wasm_store_mem
+    // @sace-calls wasm_mem_bytes
+    /// Stores a `scalar` to `base + off` in its in-memory width (a `Bool` is one byte).
+    pub fn wasm_store_scalar(&mut self, scalar: WasmScalar, off: u32) {
+        self.code.wasm_store_mem(wasm_val_type(scalar), wasm_mem_bytes(scalar), off);
+    }
+
+    /// Tag width in bytes of the choice type `ty` (8 for anything else).
+    pub fn wasm_tag_bytes(&self, ty: &MirType) -> u32 {
+        match ty {
+            MirType::Choice(n) => self.mir.choices.get(n).map_or(8, |c| c.tag_repr().bytes()),
+            _ => 8,
+        }
+    }
+
     // @sace-calls agg_into
+    // @sace-calls wasm_store_scalar
     /// Stores `value` (of type `ty`) into the slot at `loc`.
     pub fn store_value(&mut self, ty: &MirType, value: &MirExpr, loc: &MemLoc) -> Result<(), WasmError> {
         if is_mem(ty) {
@@ -26,7 +56,7 @@ impl WasmEmitter<'_> {
         }
         let off = self.push_loc_base(loc, 0);
         let scalar = self.emit_scalar(value)?;
-        self.code.store_val(wasm_val_type(scalar), off);
+        self.wasm_store_scalar(scalar, off);
         Ok(())
     }
 
@@ -59,6 +89,8 @@ impl WasmEmitter<'_> {
     // @sace-calls emit_view_into
     // @sace-calls reject_heap_value
     // @sace-calls zero_bytes
+    // @sace-calls wasm_tag_bytes
+    // @sace-calls wasm_store_mem
     /// Materializes aggregate expression `e` into the memory at `dst`.
     pub fn agg_into(&mut self, e: &MirExpr, dst: &MemLoc) -> Result<(), WasmError> {
         let mir = self.mir;
@@ -75,7 +107,8 @@ impl WasmEmitter<'_> {
             MirExprKind::Variant { choice, tag, fields } => {
                 let off = self.push_loc_base(dst, 0);
                 self.code.i64_const(*tag);
-                self.code.store_val(ValType::I64, off);
+                let tag_bytes = self.wasm_tag_bytes(&e.ty);
+                self.code.wasm_store_mem(ValType::I64, tag_bytes, off);
                 let variant = mir.choices.get(choice).and_then(|c| c.variants.iter().find(|v| v.tag == *tag));
                 for (fname, value) in fields {
                     let Some(f) = variant.and_then(|v| v.fields.iter().find(|f| f.name == *fname)) else {
@@ -169,6 +202,7 @@ impl WasmEmitter<'_> {
 
     // @sace-calls place_ref
     // @sace-calls agg_loc
+    // @sace-calls wasm_store_scalar
     /// Pushes every argument left to right; returns the scalar `edit` locals to write back.
     fn push_args(&mut self, params: &[MirParam], args: &[MirArg], extern_abi: bool) -> Result<Vec<Writeback>, WasmError> {
         let mut writebacks = Vec::new();
@@ -179,7 +213,7 @@ impl WasmEmitter<'_> {
                         let slot = self.reserve_frame(8)?;
                         let off = self.push_loc_base(&MemLoc::Frame(slot), 0);
                         self.code.local_get(idx);
-                        self.code.store_val(wasm_val_type(scalar), off);
+                        self.wasm_store_scalar(scalar, off);
                         self.push_mem_addr(&MemLoc::Frame(slot));
                         writebacks.push((idx, slot, scalar));
                     }
@@ -201,11 +235,12 @@ impl WasmEmitter<'_> {
         Ok(writebacks)
     }
 
+    // @sace-calls wasm_load_scalar
     /// Reloads scalar `edit` locals from the frame slots the callee wrote.
     fn apply_writebacks(&mut self, writebacks: &[Writeback]) {
         for &(local_idx, frame_off, scalar) in writebacks {
             let off = self.push_loc_base(&MemLoc::Frame(frame_off), 0);
-            self.code.load_val(wasm_val_type(scalar), off);
+            self.wasm_load_scalar(scalar, off);
             if let WasmScalar::Int(w) = scalar {
                 emit_narrow_mask(&mut self.code, w);
             }

@@ -50,6 +50,48 @@ if ! (lake clean && lake build) >"${OUT}/lean_build.log" 2>&1; then
 fi
 emit_lean_status "BUILD_OK lake build passed"
 
+# Real kernel-level axiom gate: walk every declaration in the SAL modules and reject any axiom
+# outside {propext, Classical.choice, Quot.sound} (sorryAx, Lean.ofReduceBool, and the native
+# axioms that native_decide / bv_decide add, which the text grep above cannot see).
+emit_lean_status "AXIOMS running lake exe sal-axiom-audit"
+if ! lake exe sal-axiom-audit >"${OUT}/lean_axiom_audit.log" 2>&1 \
+  || ! grep -q '^AXIOM_AUDIT PASS .* violations=0$' "${OUT}/lean_axiom_audit.log"; then
+  emit_lean_status "AXIOMS_FAIL non-standard axiom dependency (see ${OUT}/lean_axiom_audit.log)"
+  cat "${OUT}/lean_axiom_audit.log" >&2
+  exit 1
+fi
+emit_lean_status "AXIOMS_OK $(grep '^AXIOM_AUDIT ' "${OUT}/lean_axiom_audit.log" | tail -n 1)"
+
+# Negative self-check: the audit must reject each planted probe (compiled outside the SAL tree).
+PROBE_DIR="${OUT}/axiom_probe"
+rm -rf "${PROBE_DIR}"
+mkdir -p "${PROBE_DIR}/SALAxiomProbe"
+write_axiom_probe() {
+  printf '%s\nnamespace SALAxiomProbe\n%s\nend SALAxiomProbe\n' "$2" "$3" >"${PROBE_DIR}/SALAxiomProbe/$1.lean"
+}
+write_axiom_probe NativeDecide '' 'theorem probe : 2 ^ 10 = 1024 := by native_decide'
+write_axiom_probe BvDecide 'import Std.Tactic.BVDecide' \
+  'theorem probe (x y : BitVec 8) : (x * y) * 3 = (y * 3) * x := by bv_decide'
+write_axiom_probe Sorry '' 'theorem probe : 1 = 2 := by sorry'
+write_axiom_probe CustomAxiom '' 'axiom probe : False'
+PROBE_LEAN_PATH="${PROBE_DIR}:$(lake env printenv LEAN_PATH)"
+for probe in NativeDecide BvDecide Sorry CustomAxiom; do
+  log="${PROBE_DIR}/${probe}.log"
+  if ! lake env lean --root="${PROBE_DIR}" -o "${PROBE_DIR}/SALAxiomProbe/${probe}.olean" \
+    "${PROBE_DIR}/SALAxiomProbe/${probe}.lean" >"${log}" 2>&1; then
+    emit_lean_status "AXIOMS_PROBE_FAIL probe ${probe} did not compile (see ${log})"
+    cat "${log}" >&2
+    exit 1
+  fi
+  if LEAN_PATH="${PROBE_LEAN_PATH}" lake exe sal-axiom-audit "SALAxiomProbe.${probe}" >>"${log}" 2>&1 \
+    || ! grep -q '^AXIOM_AUDIT FAIL ' "${log}" || ! grep -q '^VIOLATION SALAxiomProbe.probe ' "${log}"; then
+    emit_lean_status "AXIOMS_PROBE_FAIL sal-axiom-audit accepted planted ${probe} (see ${log})"
+    cat "${log}" >&2
+    exit 1
+  fi
+done
+emit_lean_status "AXIOMS_PROBE_OK native_decide, bv_decide, sorry and axiom probes rejected"
+
 emit_lean_status "ORACLE running lake exe sal-oracle"
 if ! lake exe sal-oracle >"${OUT}/lean_oracle.log" 2>&1; then
   emit_lean_status "ORACLE_FAIL sal-oracle exited non-zero"

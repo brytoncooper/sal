@@ -10,6 +10,7 @@
 use super::builtins::BuiltinCache;
 use super::driver::{ClifTargetMode, abi_type, scalar_type};
 use super::JitError;
+use super::arrays::clif_mem_bytes;
 use sal_mir::mir::{MirDecFrame, MirExpr, MirFunction, MirModule, MirPlace, MirStmt, MirType};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, Function, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, TrapCode, Type, Value, types};
@@ -180,8 +181,11 @@ impl<'a, M: ClifModule> FnLowerer<'a, '_, '_, M> {
         if offset == 0 { base } else { self.b.ins().iadd_imm_s(base, i64::from(offset)) }
     }
 
+    // @sace-calls clif_uload
+    // @sace-calls clif_mem_bytes
+    /// Load a scalar of type `ty` from its in-memory width (a `Bool` byte is zero-extended).
     pub fn load(&mut self, ty: &MirType, ptr: Value) -> Value {
-        self.b.ins().load(scalar_type(ty), MemFlagsData::trusted(), ptr, 0)
+        self.clif_uload(scalar_type(ty), clif_mem_bytes(ty), ptr, 0)
     }
 
     pub fn load_word(&mut self, ptr: Value, offset: i32) -> Value {
@@ -352,10 +356,11 @@ impl<'a, M: ClifModule> FnLowerer<'a, '_, '_, M> {
         }
     }
 
-    pub fn write_place(&mut self, pref: PlaceRef, v: Value) {
+    // @sace-calls clif_store_scalar
+    pub fn write_place(&mut self, pref: PlaceRef, ty: &MirType, v: Value) {
         match pref {
             PlaceRef::Var(var) => self.b.def_var(var, v),
-            PlaceRef::Mem(addr) => self.store(v, addr, 0),
+            PlaceRef::Mem(addr) => self.clif_store_scalar(ty, v, addr),
         }
     }
 
@@ -370,19 +375,20 @@ impl<'a, M: ClifModule> FnLowerer<'a, '_, '_, M> {
             }
             _ => {
                 let v = self.scalar(value)?;
-                self.write_place(pref, v);
+                self.write_place(pref, &ty, v);
             }
         }
         Ok(())
     }
 
+    // @sace-calls clif_store_scalar
     /// Store `value` (of type `ty`) at `addr`.
     pub fn store_value(&mut self, ty: &MirType, value: &MirExpr, addr: Value) -> Result<(), JitError> {
         if ty.is_aggregate() {
             return self.write_agg(value, addr);
         }
         let v = self.scalar(value)?;
-        self.store(v, addr, 0);
+        self.clif_store_scalar(ty, v, addr);
         Ok(())
     }
 

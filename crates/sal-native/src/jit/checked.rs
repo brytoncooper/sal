@@ -179,7 +179,8 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
         out
     }
 
-    /// `l / r` or `l % r`, trapping on `r == 0` and on signed `MIN / -1`.
+    /// `l / r` or `l % r`, trapping on `r == 0` (`TRAP_DIV_ZERO`) and on signed `MIN / -1` or
+    /// `MIN % -1` (`TRAP_OVERFLOW`, matching `sal_core::numeric` and Lean `SAL.Numeric`).
     fn checked_div_rem(&mut self, op: BinOp, w: IntWidth, l: Value, r: Value) -> Value {
         let signed = w.is_signed();
         let ty = scalar_type(&MirType::Int(w));
@@ -189,7 +190,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
             let is_min = self.b.ins().icmp_imm_s(IntCC::Equal, l, int_imm(w.min_val(), ty));
             let is_m1 = self.b.ins().icmp_imm_s(IntCC::Equal, r, int_imm(-1, ty));
             let both = self.b.ins().band(is_min, is_m1);
-            self.trap_if(both, TRAP_DIV_ZERO);
+            self.trap_if(both, TRAP_OVERFLOW);
         }
         let narrow = w.bit_width() < 32;
         let (wl, wr) = match (narrow, signed) {

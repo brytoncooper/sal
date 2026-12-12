@@ -198,6 +198,51 @@ impl CodeBuf {
         push_uleb32(&mut self.bytes, offset);
     }
 
+    /// Load a `bytes`-wide (1 / 2 / 4) unsigned integer at `offset`, zero-extended to `ty`; a
+    /// full-width access (or a float) is a plain [`Self::load_val`].
+    pub fn wasm_load_mem(&mut self, ty: ValType, bytes: u32, offset: u32) {
+        let (opcode, align) = match (ty, bytes) {
+            (ValType::I64, 1) => (0x31, 0),
+            (ValType::I64, 2) => (0x33, 1),
+            (ValType::I64, 4) => (0x35, 2),
+            (ValType::I32, 1) => (0x2D, 0),
+            (ValType::I32, 2) => (0x2F, 1),
+            _ => return self.load_val(ty, offset),
+        };
+        self.bytes.push(opcode);
+        push_uleb32(&mut self.bytes, align);
+        push_uleb32(&mut self.bytes, offset);
+    }
+
+    /// Load a `bytes`-wide (1 / 2) signed integer at `offset`, sign-extended to an `i32`
+    /// (`i32.load8_s` / `i32.load16_s`); any other width is a plain `i32.load`.
+    pub fn wasm_load_sext(&mut self, bytes: u32, offset: u32) {
+        let (opcode, align) = match bytes {
+            1 => (0x2C, 0),
+            2 => (0x2E, 1),
+            _ => return self.load_val(ValType::I32, offset),
+        };
+        self.bytes.push(opcode);
+        push_uleb32(&mut self.bytes, align);
+        push_uleb32(&mut self.bytes, offset);
+    }
+
+    /// Store the low `bytes` (1 / 2 / 4) of the `ty` value at `offset`; a full-width access (or
+    /// a float) is a plain [`Self::store_val`].
+    pub fn wasm_store_mem(&mut self, ty: ValType, bytes: u32, offset: u32) {
+        let (opcode, align) = match (ty, bytes) {
+            (ValType::I64, 1) => (0x3C, 0),
+            (ValType::I64, 2) => (0x3D, 1),
+            (ValType::I64, 4) => (0x3E, 2),
+            (ValType::I32, 1) => (0x3A, 0),
+            (ValType::I32, 2) => (0x3B, 1),
+            _ => return self.store_val(ty, offset),
+        };
+        self.bytes.push(opcode);
+        push_uleb32(&mut self.bytes, align);
+        push_uleb32(&mut self.bytes, offset);
+    }
+
     pub fn i32_const(&mut self, val: i32) {
         self.bytes.push(0x41);
         push_sleb32(&mut self.bytes, val);

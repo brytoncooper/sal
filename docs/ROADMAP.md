@@ -78,8 +78,8 @@ Profile the flagship workload. Add optimizations selectively where measurements 
 
 ## Longer-term research
 
-- Discharge selected `requires` and `ensures` contracts with SMT and cache evidence by body and callee-contract hashes. Use proved bounds to remove redundant checks where refinement supports it.
-- Extract pure SAL symbols mechanically into Lean 4 and attach proof relationships in SACE. Keep executable examples, differential checks, and tests at OS boundaries.
+- Discharge selected `requires` and `ensures` contracts via a first-class standalone `sal prove` (tiered in-process solver + persistent Bitwuzla/Z3 workers + standalone content-addressed proof cache by body and callee-contract hashes, with zero SACE dependency; optional SACE adapter). Use proved bounds to remove redundant checks where refinement supports it, paired with built-in `property` tests in `sal test`.
+- Compile pure SAL mechanically into Lean 4 as a first-class standalone target (`sal emit --target lean`, zero SACE dependency; optional SACE proof-edge attachment), discharging contract and overflow obligations with Lean 4 kernel-checked `bv_decide`/`omega`/`grind` tactics and supporting custom inductive proofs directly against extracted functions. Keep executable examples, differential checks, and tests at OS boundaries.
 - Bootstrap a SAL compiler stored as symbols. Compare successive compiler stages for a fixed point before retiring the Rust bootstrap compiler.
 
 [Documentation hub](README.md) · [Architecture decisions](explanation/ARCHITECTURE_DECISIONS.md)

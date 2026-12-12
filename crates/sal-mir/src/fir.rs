@@ -1,0 +1,352 @@
+//! Functional IR (`FIR`): the shared verification view of post-mono, post-opt `SAL-MIR`.
+//!
+//! `FIR` is a small pure expression language that `sal emit lean`, `law` property tests, the
+//! SMT encoders and the proof cache all consume, so they agree on one exact semantics:
+//!
+//! * every operation that can fault is an explicit [`FirExpr::Check`] with a deterministic
+//!   [`SiteId`] (see [`crate::mir::sites`]) and the [`FaultKind`] the native backends trap with;
+//!   every other operation ([`FirPrim`]) is total;
+//! * mutable locals become fresh immutable bindings: branches that assign outer locals join
+//!   through a multi-binding [`FirExpr::Let`], and a `for` loop is a [`FirExpr::ForRange`] fold
+//!   over its explicit state variables;
+//! * short-circuit `a and b` is `Ite(a, b, false)` and `a or b` is `Ite(a, true, b)`, so every
+//!   check inside `b` is guarded by `a`;
+//! * contracts come from the [`crate::spec`] side-table: each function carries its `requires`
+//!   clauses (assumptions) and `ensures` clauses (obligations, one site each), and every call
+//!   to a function with `requires` checks each clause first ([`FirExpr::Requires`]);
+//! * an `edit` parameter is passed by value and returned updated: with `edit` parameters, a
+//!   function's [`FirExpr::Ret`] carries `Tuple([result, edit_1, ..])`.
+//!
+//! Anything v1 cannot represent exactly (`while`, `break`, `Own`, floats, `Decimal`, strings,
+//! runtime containers, effectful or `extern` calls) fails with [`FirError::Unsupported`]
+//! instead of being approximated. [`print_fir_fn`] is the canonical, alpha-normalized printer
+//! whose output is the input of proof-cache hashes.
+
+mod control;
+mod expr;
+mod lower;
+mod print;
+
+pub use crate::mir::sites::{ObligationSite, SiteId, SiteKind, SitePart};
+pub use print::{print_fir_fn, print_fir_module};
+
+use crate::mir::{MirError, TRAP_ASSERT, TRAP_BOUNDS, TRAP_CAST, TRAP_CONTRACT, TRAP_DIV_ZERO, TRAP_OVERFLOW};
+use crate::spec::{SpecModule, is_spec_predicate, lower_module_to_spec_mir};
+use sal_core::ast::Module;
+use sal_core::numeric::IntWidth;
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Why a function cannot be lowered to `FIR`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum FirError {
+    #[error("FIR v1 does not support {feature} (in `{fn_name}`)")]
+    Unsupported { feature: String, fn_name: String },
+    #[error("no function `{0}` in the spec module")]
+    UnknownFunction(String),
+    #[error("FIR lowering invariant violated in `{fn_name}`: {message}")]
+    Internal { fn_name: String, message: String },
+    #[error(transparent)]
+    Mir(#[from] MirError),
+}
+
+/// The fault a failed check raises (the `TRAP_*` code of the native backends).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FaultKind {
+    /// Integer overflow, signed `MIN / -1`, shift / rotate count, runtime arithmetic.
+    Overflow,
+    DivZero,
+    Cast,
+    Bounds,
+    Contract,
+    Assert,
+}
+
+impl FaultKind {
+    /// The fault of a site of `kind`.
+    #[must_use]
+    pub const fn of_site(kind: SiteKind) -> Self {
+        match kind {
+            SiteKind::DivZero | SiteKind::RemZero => Self::DivZero,
+            SiteKind::CastOverflow => Self::Cast,
+            SiteKind::ArrayBounds | SiteKind::SliceBounds => Self::Bounds,
+            SiteKind::Requires | SiteKind::Ensures | SiteKind::Contract => Self::Contract,
+            SiteKind::Assert => Self::Assert,
+            _ => Self::Overflow,
+        }
+    }
+
+    /// The `TRAP_*` code of this fault.
+    #[must_use]
+    pub const fn trap_code(self) -> u8 {
+        match self {
+            Self::Overflow => TRAP_OVERFLOW,
+            Self::DivZero => TRAP_DIV_ZERO,
+            Self::Cast => TRAP_CAST,
+            Self::Bounds => TRAP_BOUNDS,
+            Self::Contract => TRAP_CONTRACT,
+            Self::Assert => TRAP_ASSERT,
+        }
+    }
+}
+
+/// `FIR` value types (nominal records and choices are defined in [`FirModule`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FirType {
+    Unit,
+    Bool,
+    Int(IntWidth),
+    Record(String),
+    Choice(String),
+    Array(Box<FirType>, usize),
+    Slice(Box<FirType>),
+    /// Multi-value join / loop state / `edit` return (`Tuple([])` is never built; see `Unit`).
+    Tuple(Vec<FirType>),
+}
+
+/// A local variable (unique per function; printed alpha-normalized).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FirVar(pub u32);
+
+/// A binder: variable, type, and the MIR name it came from (a hint, never printed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirBind {
+    pub var: FirVar,
+    pub ty: FirType,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirParam {
+    pub bind: FirBind,
+    /// `edit` parameter: its final value is returned after the result.
+    pub edit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirLit {
+    Unit,
+    Bool(bool),
+    Int(i128, IntWidth),
+}
+
+/// Comparison operators (operands of one integer width, or `Bool` when the width is `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Total primitive operations. Integer arithmetic wraps (two's complement) and division
+/// truncates toward zero, but every partial use sits under the [`FirExpr::Check`] of its
+/// side-condition predicate (`AddOk`, `NonZero`, `DivOk`, `CountOk`, `CastOk`, `IndexOk`, ...),
+/// so a wrapped value is never observed. `Shr` is arithmetic on signed widths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirPrim {
+    Add(IntWidth),
+    Sub(IntWidth),
+    Mul(IntWidth),
+    Div(IntWidth),
+    Rem(IntWidth),
+    Neg(IntWidth),
+    BitAnd(IntWidth),
+    BitOr(IntWidth),
+    BitXor(IntWidth),
+    BitNot(IntWidth),
+    Shl(IntWidth),
+    Shr(IntWidth),
+    RotL(IntWidth),
+    RotR(IntWidth),
+    Cast { from: IntWidth, to: IntWidth },
+    Cmp(FirCmp, Option<IntWidth>),
+    Not,
+    /// `a op b` is in range of the width.
+    AddOk(IntWidth),
+    SubOk(IntWidth),
+    MulOk(IntWidth),
+    NegOk(IntWidth),
+    /// `b != 0`.
+    NonZero(IntWidth),
+    /// `not (a == MIN and b == -1)`.
+    DivOk(IntWidth),
+    /// `0 <= count < bit_width(w)` (the count has its own integer type).
+    CountOk(IntWidth),
+    /// The value fits the target width.
+    CastOk { from: IntWidth, to: IntWidth },
+    /// `0 <= index < len` for a fixed array of `len` elements.
+    IndexOk(usize),
+    ArrayGet,
+    ArraySet,
+    AsSlice,
+    SliceLen,
+    /// `0 <= index < sliceLength(s)`.
+    SliceIndexOk,
+    SliceGet,
+    /// `0 <= start <= stop <= sliceLength(s)`.
+    SubSliceOk,
+    SubSlice,
+}
+
+/// A `FIR` expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FirExpr {
+    Lit(FirLit),
+    Var(FirVar),
+    /// The all-zero value of a type (`SAL-MIR` `Zero`; tag 0 for a choice).
+    Default(FirType),
+    /// One binder: `value` itself; none: evaluate `value` for its checks and discard it;
+    /// several: destructure a `Tuple`.
+    Let { binds: Vec<FirBind>, value: Box<FirExpr>, body: Box<FirExpr> },
+    Ite { cond: Box<FirExpr>, then_e: Box<FirExpr>, else_e: Box<FirExpr> },
+    Match { scrutinee: Box<FirExpr>, arms: Vec<FirArm> },
+    /// Pure user function call (returns `Tuple([result, edits..])` with `edit` parameters).
+    Call { callee: String, args: Vec<FirExpr> },
+    /// `requires` clause `clause` of `callee` applied to the call's arguments.
+    Requires { callee: String, clause: u32, args: Vec<FirExpr> },
+    /// Record (`variant: None`) or choice variant constructor.
+    Ctor { ty: FirType, variant: Option<(String, i64)>, fields: Vec<(String, FirExpr)> },
+    Field { base: Box<FirExpr>, field: String },
+    /// Functional record update `{ base with field := value }`.
+    With { base: Box<FirExpr>, field: String, value: Box<FirExpr> },
+    Tuple(Vec<FirExpr>),
+    Array(Vec<FirExpr>),
+    Prim { op: FirPrim, args: Vec<FirExpr> },
+    /// Continue with `then` if `cond` holds, else fault with `fault` at `site`.
+    Check { site: SiteId, cond: Box<FirExpr>, fault: FaultKind, then: Box<FirExpr> },
+    /// Fold `body` over `var in start..end` (`start >= end`: no iteration) from `init`; `body`
+    /// sees the current `state` and yields the next one; the whole yields the final state
+    /// (one value, `Unit` for none, or a `Tuple`).
+    ForRange {
+        var: FirBind,
+        start: Box<FirExpr>,
+        end: Box<FirExpr>,
+        state: Vec<FirBind>,
+        init: Vec<FirExpr>,
+        body: Box<FirExpr>,
+    },
+    /// Return from the function (or clause).
+    Ret(Box<FirExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirArm {
+    pub pattern: FirPattern,
+    pub body: FirExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirPattern {
+    Wildcard,
+    Int(i128),
+    Bool(bool),
+    /// Variant `name` (tag `tag`) binding payload fields.
+    Variant { name: String, tag: i64, binds: Vec<(String, FirBind)> },
+}
+
+/// One contract clause as a closed predicate over `params`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirClause {
+    pub index: u32,
+    /// The obligation site of an `ensures` clause (`requires` clauses are assumptions).
+    pub site: Option<SiteId>,
+    pub params: Vec<FirBind>,
+    pub body: FirExpr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirFn {
+    pub name: String,
+    pub params: Vec<FirParam>,
+    pub ret: FirType,
+    pub requires: Vec<FirClause>,
+    pub ensures: Vec<FirClause>,
+    pub body: FirExpr,
+    /// Every obligation site, in [`SiteId`] order.
+    pub sites: Vec<ObligationSite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirRecord {
+    pub name: String,
+    pub fields: Vec<(String, FirType)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirVariant {
+    pub name: String,
+    pub tag: i64,
+    pub fields: Vec<(String, FirType)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirChoice {
+    pub name: String,
+    pub variants: Vec<FirVariant>,
+}
+
+/// Lowered functions plus every record / choice they reach.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FirModule {
+    pub records: BTreeMap<String, FirRecord>,
+    pub choices: BTreeMap<String, FirChoice>,
+    pub functions: Vec<FirFn>,
+}
+
+impl FirModule {
+    #[must_use]
+    pub fn function(&self, name: &str) -> Option<&FirFn> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+}
+
+// @sace-calls lower_module_to_spec_mir
+// @sace-calls lower_spec_to_fir
+/// Lower `module` (optionally tree-shaken to `entries`) to `FIR`.
+///
+/// # Errors
+/// [`FirError::Unsupported`] for the first function using a v1-unsupported feature, or the
+/// underlying [`MirError`].
+pub fn lower_module_to_fir(module: &Module, entries: Option<&[&str]>) -> Result<FirModule, FirError> {
+    lower_spec_to_fir(&lower_module_to_spec_mir(module, entries)?)
+}
+
+// @sace-calls lower_fir_fn
+// @sace-calls fir_reachable_types
+/// Lower every function of `spec` (clause predicates are attached to their functions).
+///
+/// # Errors
+/// [`FirError`] from the first function that cannot be lowered.
+pub fn lower_spec_to_fir(spec: &SpecModule) -> Result<FirModule, FirError> {
+    let mut out = FirModule::default();
+    for f in spec.mir.functions.iter().filter(|f| !is_spec_predicate(&f.name)) {
+        out.functions.push(lower_fir_fn(spec, &f.name)?);
+    }
+    let (records, choices) = lower::fir_reachable_types(spec, out.functions.iter())?;
+    out.records = records;
+    out.choices = choices;
+    Ok(out)
+}
+
+// @sace-calls fir_lower_fn
+/// Lower one function of `spec` (with its contract) to `FIR`.
+///
+/// # Errors
+/// [`FirError::UnknownFunction`], [`FirError::Unsupported`], or [`FirError::Internal`].
+pub fn lower_fir_fn(spec: &SpecModule, name: &str) -> Result<FirFn, FirError> {
+    lower::fir_lower_fn(spec, name)
+}
+
+// @sace-calls fir_number_sites
+/// The contract-aware obligation sites of function `name` (the ids its `FIR` checks use):
+/// own `requires` clauses, then the body (with a `Requires` site per callee `requires` clause
+/// at each call), then own `ensures` clauses (their inner sites, then the clause's `Ensures`).
+///
+/// # Errors
+/// [`FirError::UnknownFunction`] if `spec` has no function `name`.
+pub fn fn_obligation_sites(spec: &SpecModule, name: &str) -> Result<Vec<ObligationSite>, FirError> {
+    Ok(lower::fir_number_sites(spec, name)?.sites)
+}

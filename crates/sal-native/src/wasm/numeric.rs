@@ -5,7 +5,7 @@ use super::checked::trap_if_top;
 use super::decimal::emit_dec_cast;
 use super::encode::{CodeBuf, ValType};
 use super::lower::WasmEmitter;
-use sal_mir::mir::MirType;
+use sal_mir::mir::{MirType, ScalarRepr};
 use sal_core::ast::BinOp;
 use sal_core::numeric::IntWidth;
 
@@ -30,6 +30,18 @@ pub const fn scalar_of(ty: &MirType) -> Option<WasmScalar> {
         MirType::Decimal => Some(WasmScalar::Decimal),
         _ => None,
     }
+}
+
+/// In-memory byte width of a scalar: its natural [`MirType::mem_repr`] width (`Bool` / `Int8`
+/// / `UInt8` one byte, `Int16` / `UInt16` two, `Int32` / `UInt32` / `Float32` four, else eight).
+pub fn wasm_mem_bytes(s: WasmScalar) -> u32 {
+    let ty = match s {
+        WasmScalar::Bool => MirType::Bool,
+        WasmScalar::Int(w) => MirType::Int(w),
+        WasmScalar::F32 => MirType::Float32,
+        WasmScalar::F64 | WasmScalar::Decimal => return 8,
+    };
+    ty.mem_repr().map_or(8, ScalarRepr::bytes)
 }
 
 pub const fn wasm_val_type(s: WasmScalar) -> ValType {

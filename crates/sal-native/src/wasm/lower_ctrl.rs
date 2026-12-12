@@ -220,6 +220,8 @@ impl WasmEmitter<'_> {
     }
 
     // @sace-calls bind_payload
+    // @sace-calls wasm_tag_bytes
+    // @sace-calls wasm_load_mem
     /// Scalar (`Int` / `Bool` patterns) or `Choice` (tag + payload bindings) dispatch; arms are
     /// tested in order and the first `_` arm ends the chain (patterns outside the scrutinee
     /// width never match; the rest narrow exactly).
@@ -228,7 +230,8 @@ impl WasmEmitter<'_> {
         let (disc, scalar, base) = if let MirType::Choice(_) = &scrutinee.ty {
             let loc = self.agg_loc(scrutinee)?;
             let off = self.push_loc_base(&loc, 0);
-            self.code.load_val(ValType::I64, off);
+            let tag_bytes = self.wasm_tag_bytes(&scrutinee.ty);
+            self.code.wasm_load_mem(ValType::I64, tag_bytes, off);
             (self.fresh_local(ValType::I64), WasmScalar::Int(sal_core::numeric::IntWidth::Int64), Some(loc))
         } else {
             let scalar = self.emit_scalar(scrutinee)?;
@@ -276,6 +279,7 @@ impl WasmEmitter<'_> {
         Ok(())
     }
 
+    // @sace-calls wasm_load_scalar
     /// Copies each bound payload field of variant `tag` out of the scrutinee at `base`.
     fn bind_payload(&mut self, ty: &MirType, tag: i64, bindings: &[sal_mir::mir::MirBinding], base: &MemLoc) -> Result<(), WasmError> {
         let mir = self.mir;
@@ -293,7 +297,7 @@ impl WasmEmitter<'_> {
             } else {
                 let Some(scalar) = scalar_of(&b.ty) else { return self.fail("unsupported payload binding type") };
                 let off = self.push_loc_base(&src, 0);
-                self.code.load_val(wasm_val_type(scalar), off);
+                self.wasm_load_scalar(scalar, off);
                 let idx = self.fresh_local(wasm_val_type(scalar));
                 self.code.local_set(idx);
                 Binding::Scalar { idx, scalar }

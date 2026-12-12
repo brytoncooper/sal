@@ -49,7 +49,7 @@ impl FnEmitter<'_> {
         let (base, ty) = self.place_addr(place)?;
         let at = self.elem_addr(&base, &ty, &i, &index.ty)?;
         if elem.is_aggregate() {
-            self.memcpy(&at, &staged, self.mir.size_of(elem));
+            self.memcpy(&at, &staged, elem);
         } else {
             self.store(elem, &staged, &at);
         }
@@ -71,10 +71,17 @@ impl FnEmitter<'_> {
         Ok(())
     }
 
-    /// Zero `size` bytes at `dst` (an all-zero aggregate value).
-    pub(super) fn zero_into(&mut self, dst: &str, size: u32) {
+    // @sace-calls ll_zero_bytes
+    /// Zero the aggregate value of type `ty` at `dst` (its exact size and alignment).
+    pub(super) fn zero_into(&mut self, dst: &str, ty: &MirType) {
+        let (size, align) = (self.mir.size_of(ty), self.mir.align_of(ty));
+        self.ll_zero_bytes(dst, size, align);
+    }
+
+    /// Zero `size` bytes at the `align`-aligned address `dst`.
+    pub(super) fn ll_zero_bytes(&mut self, dst: &str, size: u32, align: u32) {
         self.st.declare("llvm.memset.p0.i64", "void", "ptr, i8, i64, i1");
-        self.emit(&format!("call void @\"llvm.memset.p0.i64\"(ptr align 8 {dst}, i8 0, i64 {size}, i1 false)"));
+        self.emit(&format!("call void @\"llvm.memset.p0.i64\"(ptr align {align} {dst}, i8 0, i64 {size}, i1 false)"));
     }
 
     // @sace-calls keep_decimals

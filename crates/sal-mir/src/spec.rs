@@ -1,0 +1,342 @@
+//! Contract side-table: `requires` / `ensures` / `old(...)` kept apart for verification.
+//!
+//! Executable `SAL-MIR` ([`crate::mir::lower_module_to_mir`]) turns every contract clause into a
+//! `TrapIf { code: TRAP_CONTRACT }`, which erases whether a check is a precondition or a
+//! postcondition. [`lower_module_to_spec_mir`] leaves that lowering (and every backend) untouched
+//! and builds a separate *spec view* of the same monomorphized module instead:
+//!
+//! * every function is lowered with its contracts stripped (its body MIR is otherwise exactly
+//!   the executable lowering: same checks, same evaluation order);
+//! * every contract clause becomes one pure `Bool` predicate function, lowered by the ordinary
+//!   pipeline: `__sal_requires#<fn>#<i>(params)` and
+//!   `__sal_ensures#<fn>#<i>(params, __old_<p>..., result)`;
+//! * a [`MirContract`] side-table maps each function to its predicates in clause order.
+//!
+//! `ensures` parameters are the post-state values of every parameter, then one pre-state copy
+//! `__old_<p>` per `edit` parameter (in declaration order), then `result` unless the function
+//! returns `Unit`. `old(e)` is `e` with each `edit` parameter `p` read as `__old_p`; `read` /
+//! `take` parameters cannot change, so their pre- and post-state values coincide.
+//!
+//! Predicates are named in the namespace of their function, so contract helpers resolve exactly
+//! as in the function itself, and `--entry` tree-shaking keeps the helpers they call.
+
+use crate::mir::{MirError, MirModule, lower_module_to_mir};
+use sal_core::ast::{
+    ContractClause, EffectSet, Expr, FnDecl, FnSig, Item, Module, Param, ParamMode, Pattern, Stmt, TypeExpr,
+    qualify,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Name prefix of a synthesized `requires` clause predicate.
+pub const SPEC_REQUIRES_PREFIX: &str = "__sal_requires#";
+
+/// Name prefix of a synthesized `ensures` clause predicate.
+pub const SPEC_ENSURES_PREFIX: &str = "__sal_ensures#";
+
+/// Name prefix of the pre-state copy of an `edit` parameter inside `ensures` predicates.
+pub const SPEC_OLD_PREFIX: &str = "__old_";
+
+/// Name of the return value parameter of `ensures` predicates.
+pub const SPEC_RESULT: &str = "result";
+
+/// The contract of one function, as predicate functions of [`SpecModule::mir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirContract {
+    /// MIR name of the function.
+    pub function: String,
+    /// `requires` clause predicates in source order (parameters: the function's parameters).
+    pub requires: Vec<String>,
+    /// `ensures` clause predicates in source order (parameters: see [`Self::ensures_params`]).
+    pub ensures: Vec<String>,
+    /// The `edit` parameters, in declaration order: each has an `__old_<p>` pre-state copy.
+    pub old_params: Vec<String>,
+    /// `true` when `ensures` predicates take a trailing `result` parameter.
+    pub has_result: bool,
+}
+
+impl MirContract {
+    /// Parameter names of every `ensures` predicate: the function's parameters (post-state),
+    /// the `__old_<p>` copies, then `result` when present.
+    #[must_use]
+    pub fn ensures_params(&self, fn_params: &[String]) -> Vec<String> {
+        let olds = self.old_params.iter().map(|p| format!("{SPEC_OLD_PREFIX}{p}"));
+        let result = self.has_result.then(|| SPEC_RESULT.to_string());
+        fn_params.iter().cloned().chain(olds).chain(result).collect()
+    }
+}
+
+/// The spec view of a module: contract-free function MIR, clause predicates, and contracts.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SpecModule {
+    pub mir: MirModule,
+    /// Function MIR name -> its contract (only functions with at least one clause).
+    pub contracts: BTreeMap<String, MirContract>,
+}
+
+impl SpecModule {
+    #[must_use]
+    pub fn contract(&self, function: &str) -> Option<&MirContract> {
+        self.contracts.get(function)
+    }
+
+    /// Number of `requires` clauses of `function` (0 without a contract).
+    #[must_use]
+    pub fn requires_count(&self, function: &str) -> u32 {
+        self.contract(function).map_or(0, |c| u32::try_from(c.requires.len()).unwrap_or(u32::MAX))
+    }
+}
+
+/// `true` for the MIR name of a synthesized clause predicate (possibly namespaced).
+#[must_use]
+pub fn is_spec_predicate(name: &str) -> bool {
+    let base = name.rsplit("::").next().unwrap_or(name);
+    base.starts_with(SPEC_REQUIRES_PREFIX) || base.starts_with(SPEC_ENSURES_PREFIX)
+}
+
+fn spec_err(function: &str, message: impl Into<String>) -> MirError {
+    MirError::Lower { function: function.to_string(), message: message.into() }
+}
+
+// @sace-calls monomorphize_module
+// @sace-calls lower_module_to_mir
+// @sace-calls spec_predicates
+/// Lower the spec view of `module` (see the module docs). With `entries`, the view keeps the
+/// functions executable lowering keeps for those entries (including every helper a contract
+/// calls) plus their clause predicates.
+///
+/// # Errors
+/// Returns [`MirError`] if monomorphization, lowering, or verification fails, or if a
+/// parameter name collides with a synthesized `__old_<p>` / `result` parameter.
+pub fn lower_module_to_spec_mir(module: &Module, entries: Option<&[&str]>) -> Result<SpecModule, MirError> {
+    let reachable: Option<BTreeSet<String>> = match entries {
+        Some(list) => Some(lower_module_to_mir(module, Some(list))?.functions.into_iter().map(|f| f.name).collect()),
+        None => None,
+    };
+    let mono = crate::mono::monomorphize_module(module)
+        .map_err(|e| spec_err("<monomorphize>", e.to_string()))?;
+    let mut items = Vec::with_capacity(mono.items.len());
+    let mut contracts = BTreeMap::new();
+    for item in mono.items {
+        match item {
+            Item::Fn(mut f) => {
+                let (preds, contract) = spec_predicates(&f)?;
+                f.contracts.clear();
+                items.push(Item::Fn(f));
+                items.extend(preds.into_iter().map(Item::Fn));
+                if let Some(c) = contract {
+                    contracts.insert(c.function.clone(), c);
+                }
+            }
+            Item::Test(_) => {}
+            other => items.push(other),
+        }
+    }
+    let roots: Option<Vec<String>> = reachable.map(|keep| {
+        let preds = contracts.values().filter(|c| keep.contains(&c.function)).flat_map(|c| c.requires.iter().chain(&c.ensures));
+        keep.iter().cloned().chain(preds.cloned()).collect()
+    });
+    let root_refs: Option<Vec<&str>> = roots.as_ref().map(|r| r.iter().map(String::as_str).collect());
+    let mir = lower_module_to_mir(&Module { items }, root_refs.as_deref())?;
+    contracts.retain(|name, _| mir.function(name).is_some());
+    for c in contracts.values() {
+        if let Some(missing) = c.requires.iter().chain(&c.ensures).find(|p| mir.function(p).is_none()) {
+            return Err(spec_err(&c.function, format!("contract predicate `{missing}` was not lowered")));
+        }
+    }
+    Ok(SpecModule { mir, contracts })
+}
+
+// @sace-calls spec_predicate_fn
+// @sace-calls spec_strip_old
+/// The clause predicates of `f` and its contract (`None` without clauses).
+fn spec_predicates(f: &FnDecl) -> Result<(Vec<FnDecl>, Option<MirContract>), MirError> {
+    let sig = &f.sig;
+    let function = qualify(&sig.namespace, &sig.name);
+    if f.contracts.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let edits: Vec<&Param> = sig.params.iter().filter(|p| p.mode == ParamMode::Edit).collect();
+    let has_result = sig.ret != TypeExpr::Named("Unit".to_string());
+    for p in &sig.params {
+        if p.name == SPEC_RESULT || p.name.starts_with(SPEC_OLD_PREFIX) {
+            return Err(spec_err(&function, format!("parameter `{}` collides with a contract predicate parameter", p.name)));
+        }
+    }
+    let renames: BTreeMap<String, String> = edits.iter().map(|p| (p.name.clone(), format!("{SPEC_OLD_PREFIX}{}", p.name))).collect();
+    let mut ens_params: Vec<Param> = sig.params.clone();
+    ens_params.extend(edits.iter().map(|p| Param { name: format!("{SPEC_OLD_PREFIX}{}", p.name), ..(*p).clone() }));
+    if has_result {
+        ens_params.push(Param { mode: ParamMode::Read, name: SPEC_RESULT.to_string(), ty: sig.ret.clone(), span: sig.span });
+    }
+    let mut preds = Vec::new();
+    let mut contract = MirContract {
+        function: function.clone(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        old_params: edits.iter().map(|p| p.name.clone()).collect(),
+        has_result,
+    };
+    for clause in &f.contracts {
+        let (pred, list) = match clause {
+            ContractClause::Requires(e, _) => {
+                let name = format!("{SPEC_REQUIRES_PREFIX}{}#{}", sig.name, contract.requires.len());
+                (spec_predicate_fn(sig, name, &sig.params, e.clone()), &mut contract.requires)
+            }
+            ContractClause::Ensures(e, _) => {
+                let mut e = e.clone();
+                spec_strip_old(&mut e, &renames).map_err(|m| spec_err(&function, m))?;
+                let name = format!("{SPEC_ENSURES_PREFIX}{}#{}", sig.name, contract.ensures.len());
+                (spec_predicate_fn(sig, name, &ens_params, e), &mut contract.ensures)
+            }
+        };
+        list.push(qualify(&sig.namespace, &pred.sig.name));
+        preds.push(pred);
+    }
+    Ok((preds, Some(contract)))
+}
+
+/// A pure `Bool` predicate `name(params) = body` in the namespace of `of`.
+fn spec_predicate_fn(of: &FnSig, name: String, params: &[Param], body: Expr) -> FnDecl {
+    let params = params.iter().map(|p| Param { mode: ParamMode::Read, ..p.clone() }).collect();
+    let span = of.span;
+    FnDecl {
+        sig: FnSig {
+            name,
+            type_params: Vec::new(),
+            params,
+            ret: TypeExpr::Named("Bool".to_string()),
+            effects: EffectSet::default(),
+            namespace: of.namespace.clone(),
+            visibility: of.visibility,
+            span,
+        },
+        contracts: Vec::new(),
+        body: vec![Stmt::Return { value: Some(body), span }],
+    }
+}
+
+// @sace-calls spec_rename_vars
+// @sace-calls spec_walk_children
+/// Replaces every `old(e)` in `e` by `e` with each `edit` parameter read as its `__old_` copy.
+fn spec_strip_old(e: &mut Expr, renames: &BTreeMap<String, String>) -> Result<(), String> {
+    if let Expr::Old { expr: inner, .. } = e {
+        let mut inner = std::mem::replace(inner.as_mut(), Expr::BoolLit(false, sal_core::ast::Span::new(0, 0)));
+        spec_rename_vars(&mut inner, renames)?;
+        *e = inner;
+        return Ok(());
+    }
+    spec_walk_children(e, &mut |child| spec_strip_old(child, renames))
+}
+
+// @sace-calls spec_walk_children
+// @sace-calls spec_check_binders
+/// Renames free variables per `renames`; a binder that would shadow a renamed name is rejected
+/// (fail closed) rather than risking a capture.
+fn spec_rename_vars(e: &mut Expr, renames: &BTreeMap<String, String>) -> Result<(), String> {
+    match e {
+        Expr::Var(name, _) => {
+            if let Some(new) = renames.get(name) {
+                name.clone_from(new);
+            }
+            Ok(())
+        }
+        Expr::Closure { params, .. } if params.iter().any(|p| renames.contains_key(&p.name)) => {
+            Err("a closure parameter inside `old(...)` shadows an `edit` parameter".to_string())
+        }
+        _ => spec_walk_children(e, &mut |child| spec_rename_vars(child, renames)),
+    }
+    .and_then(|()| spec_check_binders(e, renames))
+}
+
+/// Rejects a `let` / `for` / `match` binder of a renamed name directly inside `e`'s blocks.
+fn spec_check_binders(e: &Expr, renames: &BTreeMap<String, String>) -> Result<(), String> {
+    let blocks: Vec<&Vec<Stmt>> = match e {
+        Expr::If { then_body, else_body, .. } => vec![then_body, else_body],
+        Expr::Match { arms, .. } => arms.iter().map(|a| &a.body).collect(),
+        Expr::Closure { body, .. } => vec![body],
+        _ => return Ok(()),
+    };
+    let arm_binders = match e {
+        Expr::Match { arms, .. } => arms.iter().flat_map(|a| match &a.pattern {
+            Pattern::Variant { bindings, .. } => bindings.clone(),
+            _ => Vec::new(),
+        }).collect(),
+        _ => Vec::new(),
+    };
+    let mut names: Vec<String> = arm_binders;
+    let mut stack: Vec<&Stmt> = blocks.into_iter().flatten().collect();
+    while let Some(stmt) = stack.pop() {
+        match stmt {
+            Stmt::Let { name, .. } => names.push(name.clone()),
+            Stmt::ForRange { var, body, .. } => {
+                names.push(var.clone());
+                stack.extend(body);
+            }
+            Stmt::If { then_body, else_body, .. } => stack.extend(then_body.iter().chain(else_body)),
+            Stmt::While { body, .. } => stack.extend(body),
+            Stmt::Match { arms, .. } => stack.extend(arms.iter().flat_map(|a| &a.body)),
+            _ => {}
+        }
+    }
+    match names.iter().find(|n| renames.contains_key(*n)) {
+        Some(n) => Err(format!("a binding of `{n}` inside `old(...)` shadows an `edit` parameter")),
+        None => Ok(()),
+    }
+}
+
+// @sace-calls spec_walk_stmt
+/// Applies `f` to every direct sub-expression of `e` (including those inside its blocks).
+fn spec_walk_children(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> Result<(), String>) -> Result<(), String> {
+    match e {
+        Expr::UnitWrap { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Unary { expr, .. }
+        | Expr::FieldAccess { base: expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Old { expr, .. } => f(expr),
+        Expr::Binary { lhs, rhs, .. } => f(lhs).and_then(|()| f(rhs)),
+        Expr::Call { args, .. } => args.iter_mut().try_for_each(|a| f(&mut a.expr)),
+        Expr::MethodCall { receiver, args, .. } | Expr::CallExpr { callee: receiver, args, .. } => {
+            f(receiver)?;
+            args.iter_mut().try_for_each(|a| f(&mut a.expr))
+        }
+        Expr::If { cond, then_body, else_body, .. } => {
+            f(cond)?;
+            then_body.iter_mut().chain(else_body.iter_mut()).try_for_each(|s| spec_walk_stmt(s, f))
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            f(scrutinee)?;
+            arms.iter_mut().flat_map(|a| a.body.iter_mut()).try_for_each(|s| spec_walk_stmt(s, f))
+        }
+        Expr::ArrayLit { elements, .. } => elements.iter_mut().try_for_each(f),
+        Expr::Closure { body, .. } => body.iter_mut().try_for_each(|s| spec_walk_stmt(s, f)),
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) | Expr::Var(..) => Ok(()),
+    }
+}
+
+/// Applies `f` to every expression directly inside `stmt` (recursing into nested blocks).
+fn spec_walk_stmt(stmt: &mut Stmt, f: &mut dyn FnMut(&mut Expr) -> Result<(), String>) -> Result<(), String> {
+    match stmt {
+        Stmt::Let { value, .. } => f(value),
+        Stmt::Assign { target, value, .. } => f(target).and_then(|()| f(value)),
+        Stmt::If { cond, then_body, else_body, .. } => {
+            f(cond)?;
+            then_body.iter_mut().chain(else_body.iter_mut()).try_for_each(|s| spec_walk_stmt(s, f))
+        }
+        Stmt::While { cond, body, .. } => {
+            f(cond)?;
+            body.iter_mut().try_for_each(|s| spec_walk_stmt(s, f))
+        }
+        Stmt::ForRange { start, end, body, .. } => {
+            f(start)?;
+            f(end)?;
+            body.iter_mut().try_for_each(|s| spec_walk_stmt(s, f))
+        }
+        Stmt::Match { scrutinee, arms, .. } => {
+            f(scrutinee)?;
+            arms.iter_mut().flat_map(|a| a.body.iter_mut()).try_for_each(|s| spec_walk_stmt(s, f))
+        }
+        Stmt::Return { value: Some(e), .. } | Stmt::Expr { expr: e, .. } => f(e),
+        Stmt::Return { value: None, .. } | Stmt::Break(_) | Stmt::Continue(_) => Ok(()),
+    }
+}
