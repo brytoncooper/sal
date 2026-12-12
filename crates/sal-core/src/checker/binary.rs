@@ -124,7 +124,7 @@ pub(super) fn check_binary_expr(
             }
             Some(TypeExpr::named("Bool"))
         }
-        BinOp::And | BinOp::Or => {
+        BinOp::And | BinOp::Or | BinOp::Implies => {
             let lt = checker.check_expr(lhs);
             let before_rhs = checker.moved_ids.clone();
             // The right operand is conditional: its divergence never ends the enclosing path.

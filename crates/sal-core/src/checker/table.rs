@@ -59,6 +59,8 @@ pub struct SymbolTable {
     pub scope_params: Vec<String>,
     /// In-scope type parameters that may be instantiated with a linear `must` type.
     pub linear_params: BTreeSet<String>,
+    /// Qualified names of every `law` (specifications: never callable).
+    pub laws: BTreeSet<String>,
 }
 
 impl SymbolTable {
@@ -118,6 +120,12 @@ impl SymbolTable {
                             format!("duplicate interface `{}`", i.name),
                             None,
                         ));
+                    }
+                }
+                Item::Law(l) => {
+                    let name = crate::ast::qualify(&l.namespace, &l.name);
+                    if !table.laws.insert(name.clone()) {
+                        diags.push(diag(&name, l.span, format!("duplicate law `{name}`"), None));
                     }
                 }
                 Item::Test(t) => {

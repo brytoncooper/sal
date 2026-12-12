@@ -135,7 +135,7 @@ pub(super) fn gate(items: &[&Item], target: &'static str) -> Result<(), EmitErro
                 check_fn(f, target, full)?;
             }
             Item::Unit(u) => check_type(&u.base, target, full)?,
-            Item::Interface(_) | Item::Test(_) => {}
+            Item::Interface(_) | Item::Test(_) | Item::Law(_) => {}
         }
     }
     Ok(())

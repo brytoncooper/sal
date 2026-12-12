@@ -17,6 +17,9 @@
 //! * an `edit` parameter is passed by value and returned updated: with `edit` parameters, a
 //!   function's [`FirExpr::Ret`] carries `Tuple([result, edit_1, ..])`.
 //!
+//! Every `law` lowers to a [`FirLaw`]: its `requires` clauses (assumptions) and `ensures`
+//! clauses (obligations, one site each) as closed predicates over the law's parameters.
+//!
 //! Anything v1 cannot represent exactly (`while`, `break`, `Own`, floats, `Decimal`, strings,
 //! runtime containers, effectful or `extern` calls) fails with [`FirError::Unsupported`]
 //! instead of being approximated. [`print_fir_fn`] is the canonical, alpha-normalized printer
@@ -31,8 +34,8 @@ pub use crate::mir::sites::{ObligationSite, SiteId, SiteKind, SitePart};
 pub use print::{print_fir_fn, print_fir_module};
 
 use crate::mir::{MirError, TRAP_ASSERT, TRAP_BOUNDS, TRAP_CAST, TRAP_CONTRACT, TRAP_DIV_ZERO, TRAP_OVERFLOW};
-use crate::spec::{SpecModule, is_spec_predicate, lower_module_to_spec_mir};
-use sal_core::ast::Module;
+use crate::spec::{MirLaw, SpecModule, is_spec_predicate, lower_module_to_spec_mir};
+use sal_core::ast::{LawProof, Module};
 use sal_core::numeric::IntWidth;
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -288,18 +291,54 @@ pub struct FirChoice {
     pub variants: Vec<FirVariant>,
 }
 
-/// Lowered functions plus every record / choice they reach.
+/// A `law`: for all `params` satisfying every `requires` clause, every `ensures` clause holds
+/// (each clause is a closed `Bool` predicate over its own copy of the parameters).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirLaw {
+    pub name: String,
+    pub params: Vec<FirBind>,
+    pub requires: Vec<FirClause>,
+    pub ensures: Vec<FirClause>,
+    pub proof: LawProof,
+    /// Every obligation site, in [`SiteId`] order.
+    pub sites: Vec<ObligationSite>,
+}
+
+impl FirLaw {
+    /// The law as a body-less `Bool` function carrying its clauses (for type collection and
+    /// the canonical printer).
+    #[must_use]
+    pub fn as_fn_shell(&self) -> FirFn {
+        FirFn {
+            name: self.name.clone(),
+            params: self.params.iter().map(|b| FirParam { bind: b.clone(), edit: false }).collect(),
+            ret: FirType::Bool,
+            requires: self.requires.clone(),
+            ensures: self.ensures.clone(),
+            body: FirExpr::Lit(FirLit::Bool(true)),
+            sites: self.sites.clone(),
+        }
+    }
+}
+
+/// Lowered functions and laws plus every record / choice they reach.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FirModule {
     pub records: BTreeMap<String, FirRecord>,
     pub choices: BTreeMap<String, FirChoice>,
     pub functions: Vec<FirFn>,
+    pub laws: Vec<FirLaw>,
 }
 
 impl FirModule {
     #[must_use]
     pub fn function(&self, name: &str) -> Option<&FirFn> {
         self.functions.iter().find(|f| f.name == name)
+    }
+
+    #[must_use]
+    pub fn law(&self, name: &str) -> Option<&FirLaw> {
+        self.laws.iter().find(|l| l.name == name)
     }
 }
 
@@ -315,17 +354,23 @@ pub fn lower_module_to_fir(module: &Module, entries: Option<&[&str]>) -> Result<
 }
 
 // @sace-calls lower_fir_fn
+// @sace-calls lower_fir_law
+// @sace-calls as_fn_shell
 // @sace-calls fir_reachable_types
-/// Lower every function of `spec` (clause predicates are attached to their functions).
+/// Lower every function and law of `spec` (clause predicates are attached to their owners).
 ///
 /// # Errors
-/// [`FirError`] from the first function that cannot be lowered.
+/// [`FirError`] from the first function or law that cannot be lowered.
 pub fn lower_spec_to_fir(spec: &SpecModule) -> Result<FirModule, FirError> {
     let mut out = FirModule::default();
     for f in spec.mir.functions.iter().filter(|f| !is_spec_predicate(&f.name)) {
         out.functions.push(lower_fir_fn(spec, &f.name)?);
     }
-    let (records, choices) = lower::fir_reachable_types(spec, out.functions.iter())?;
+    for law in &spec.laws {
+        out.laws.push(lower_fir_law(spec, law)?);
+    }
+    let shells: Vec<FirFn> = out.laws.iter().map(FirLaw::as_fn_shell).collect();
+    let (records, choices) = lower::fir_reachable_types(spec, out.functions.iter().chain(&shells))?;
     out.records = records;
     out.choices = choices;
     Ok(out)
@@ -338,6 +383,16 @@ pub fn lower_spec_to_fir(spec: &SpecModule) -> Result<FirModule, FirError> {
 /// [`FirError::UnknownFunction`], [`FirError::Unsupported`], or [`FirError::Internal`].
 pub fn lower_fir_fn(spec: &SpecModule, name: &str) -> Result<FirFn, FirError> {
     lower::fir_lower_fn(spec, name)
+}
+
+// @sace-calls fir_lower_law
+/// Lower one `law` of `spec` (its clause predicates) to `FIR`.
+///
+/// # Errors
+/// [`FirError::UnknownFunction`] for a missing predicate, [`FirError::Unsupported`], or
+/// [`FirError::Internal`].
+pub fn lower_fir_law(spec: &SpecModule, law: &MirLaw) -> Result<FirLaw, FirError> {
+    lower::fir_lower_law(spec, law)
 }
 
 // @sace-calls fir_number_sites

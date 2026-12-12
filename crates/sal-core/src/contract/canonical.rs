@@ -65,7 +65,7 @@ fn hashed_types<'a>(item: &'a Item) -> Vec<&'a TypeExpr> {
                 expr_types(e, &mut types);
             }
         }
-        Item::Test(_) => {}
+        Item::Test(_) | Item::Law(_) => {}
     }
     types
 }

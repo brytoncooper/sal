@@ -1,6 +1,7 @@
 mod exprs;
 mod generics;
 mod items;
+mod laws;
 mod pretty;
 mod stmts;
 

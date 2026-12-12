@@ -6,4 +6,7 @@
 
 pub mod emit;
 
-pub use emit::{CEmitOptions, EmitError, EmitTarget, emit_c_with_options, emit_module};
+pub use emit::{
+    CEmitOptions, EmitError, EmitTarget, LeanEmitOptions, LeanEmitted, emit_c_with_options, emit_lean, emit_lean_from_module,
+    emit_module,
+};

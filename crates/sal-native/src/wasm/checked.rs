@@ -266,7 +266,7 @@ pub fn emit_checked_wasm_int_binop(
             emit_int_cmp(&mut emitter.code, op, w);
             Ok(WasmScalar::Bool)
         }
-        BinOp::And | BinOp::Or => Err("logical op handled via short-circuit"),
+        BinOp::And | BinOp::Or | BinOp::Implies => Err("logical op handled via short-circuit"),
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => Err("bitwise operators are not lowered to WebAssembly yet"),
     }
 }

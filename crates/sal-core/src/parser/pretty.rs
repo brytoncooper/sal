@@ -79,7 +79,7 @@ fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
         Expr::Binary { op, lhs, rhs, .. } => {
             // The parser reduces equal precedence on the left. On the right
             // equal precedence requires grouping even for associative operators.
-            let lhs = render_expr_at(lhs, precedence, *op == BinOp::Lt);
+            let lhs = render_expr_at(lhs, precedence.max(1), *op == BinOp::Lt);
             let rhs = render_expr_at(rhs, precedence + 1, before_less_than);
             format!("{lhs} {op} {rhs}")
         }
@@ -295,7 +295,7 @@ fn type_list<T: std::fmt::Display>(items: &[T]) -> String {
 /// Renders a type as its `Display` does, except where that text is ambiguous: the parser binds
 /// a same-line `effects` clause to the innermost trailing function type. A pure trailing `Fn`
 /// therefore spells out `effects none` when `effects_follows` (its owner's clause comes next).
-fn render_type(ty: &TypeExpr, effects_follows: bool) -> String {
+pub(super) fn render_type(ty: &TypeExpr, effects_follows: bool) -> String {
     match ty {
         TypeExpr::Named(name) => name.clone(),
         TypeExpr::Generic { name, args } => {
@@ -322,7 +322,7 @@ fn render_type(ty: &TypeExpr, effects_follows: bool) -> String {
 }
 
 /// `name: T` parameters joined by `, `, prefixing `edit`/`take` and omitting the default `read`.
-fn format_params(params: &[crate::ast::Param]) -> String {
+pub(super) fn format_params(params: &[crate::ast::Param]) -> String {
     params
         .iter()
         .map(|p| match p.mode {
@@ -422,9 +422,9 @@ fn render_item_body(item: &Item) -> String {
             }
             out.push_str("end\n");
         }
-        Item::ExternFn(sig) => {
-            let _ = writeln!(out, "extern {}", render_signature(sig));
-        }
+        Item::ExternFn(sig) => _ = writeln!(out, "extern {}", render_signature(sig)),
+        // @sace-calls render_law
+        Item::Law(law) => out.push_str(&super::laws::render_law(law)),
         Item::Test(t) => {
             let _ = writeln!(out, "test {:?} effects {}", t.name, t.effects);
             out.push_str("do\n");

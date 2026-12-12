@@ -134,7 +134,7 @@ fn reserved_names(items: &[Item]) -> BTreeSet<String> {
             Item::ExternFn(sig) => vec![&sig.name],
             Item::Interface(i) => vec![&i.name],
             Item::Unit(u) => vec![&u.name],
-            Item::Test(_) => Vec::new(),
+            Item::Test(_) | Item::Law(_) => Vec::new(),
         };
         out.extend(names.into_iter().filter(|n| n.starts_with("__sal_")).map(str::to_string));
     }
@@ -265,6 +265,8 @@ impl Mono {
             Item::Record(r) if !r.type_params.is_empty() => return Ok(None),
             Item::Choice(c) if !c.type_params.is_empty() => return Ok(None),
             Item::Fn(f) if !f.sig.type_params.is_empty() || closures::is_template(f) => return Ok(None),
+            // Laws are specifications; `spec` lowers them to predicate functions beforehand.
+            Item::Law(_) => return Ok(None),
             Item::Record(r) => {
                 let mut out = r.clone();
                 for field in &mut out.fields {

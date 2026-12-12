@@ -316,7 +316,9 @@ impl<'a> FnChecker<'a> {
         if let Some(sig) = super::builtins::builtin_fn_sig(callee) {
             return self.check_call_against_sig(&sig, args, span, None);
         }
-        self.push(span, format!("unknown function or type `{callee}`"), None);
+        let law = self.table.laws.iter().any(|l| l == callee || l.rsplit("::").next() == Some(callee));
+        let hint = law.then(|| format!("`{callee}` is a `law`: a specification checked by `sal test` / `sal emit lean`, never callable"));
+        self.push(span, format!("unknown function or type `{callee}`"), hint);
         None
     }
 

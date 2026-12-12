@@ -41,6 +41,9 @@ pub enum Item {
     ExternFn(FnSig),
     /// `test "name" [effects ...] ... end`, run by the interpreter's test runner.
     Test(TestDecl),
+    /// `law name(params) ... end`: a pure specification (property test, proof obligation, or
+    /// Lean theorem). Never executable code: ordinary lowering drops it.
+    Law(LawDecl),
 }
 
 impl Item {
@@ -53,6 +56,7 @@ impl Item {
             Self::Fn(f) => &f.sig.name,
             Self::ExternFn(sig) => &sig.name,
             Self::Test(t) => &t.name,
+            Self::Law(l) => &l.name,
         }
     }
 
@@ -66,6 +70,7 @@ impl Item {
             Self::Fn(_) => "fn",
             Self::ExternFn(_) => "extern_fn",
             Self::Test(_) => "test",
+            Self::Law(_) => "law",
         }
     }
 
@@ -74,10 +79,11 @@ impl Item {
             Self::Unit(_) | Self::Record(_) | Self::Choice(_) | Self::Interface(_) => "type",
             Self::Fn(_) | Self::ExternFn(_) => "value",
             Self::Test(_) => "test",
+            Self::Law(_) => "law",
         }
     }
 
-    /// Declared visibility; tests are always public.
+    /// Declared visibility; tests and laws are always public.
     #[must_use]
     pub fn visibility(&self) -> Visibility {
         match self {
@@ -87,7 +93,7 @@ impl Item {
             Self::Interface(i) => i.visibility,
             Self::Fn(f) => f.sig.visibility,
             Self::ExternFn(sig) => sig.visibility,
-            Self::Test(_) => Visibility::Public,
+            Self::Test(_) | Self::Law(_) => Visibility::Public,
         }
     }
 
@@ -102,6 +108,7 @@ impl Item {
             Self::Fn(f) => &f.sig.namespace,
             Self::ExternFn(sig) => &sig.namespace,
             Self::Test(t) => &t.namespace,
+            Self::Law(l) => &l.namespace,
         }
     }
 
@@ -121,6 +128,7 @@ impl Item {
             Self::Fn(f) => (&mut f.sig.namespace, Some(&mut f.sig.visibility)),
             Self::ExternFn(sig) => (&mut sig.namespace, Some(&mut sig.visibility)),
             Self::Test(t) => (&mut t.namespace, None),
+            Self::Law(l) => (&mut l.namespace, None),
         };
         namespace.clone_into(ns);
         if let Some(vis) = vis {
@@ -137,6 +145,7 @@ impl Item {
             Self::Fn(f) => f.sig.span,
             Self::ExternFn(sig) => sig.span,
             Self::Test(t) => t.span,
+            Self::Law(l) => l.span,
         }
     }
 }
@@ -274,6 +283,84 @@ impl TestDecl {
             },
             contracts: Vec::new(),
             body: self.body.clone(),
+        }
+    }
+}
+
+/// One clause of a `law`, in source order; a `let` is visible to every later clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LawClause {
+    /// `requires e`: an assumption (the law says nothing about inputs violating it).
+    Requires(Expr, Span),
+    /// `let name [: T] = e`: a named intermediate value.
+    Let { name: String, ty: Option<TypeExpr>, value: Expr, span: Span },
+    /// `ensures e`: a property that must hold.
+    Ensures(Expr, Span),
+}
+
+/// How a `law` is discharged (`proof ...`; `auto` when omitted).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LawProof {
+    /// Proved automatically (`sal emit lean --prove`: the emitted kernel-only tactic).
+    #[default]
+    Auto,
+    /// Proved by the named theorem of a companion Lean file.
+    Lean(String),
+    /// Only property-tested (`sal test`); never reported as proved.
+    Tested,
+}
+
+/// `law name(params) [requires e | let x = e | ensures e]... [proof ...] end`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LawDecl {
+    pub name: String,
+    /// Read-only parameters (the law holds for all values of them).
+    pub params: Vec<Param>,
+    pub clauses: Vec<LawClause>,
+    #[serde(default)]
+    pub proof: LawProof,
+    /// Logical namespace path (`namespace a.b ... end`); empty at top level.
+    #[serde(default)]
+    pub namespace: Vec<String>,
+    pub span: Span,
+}
+
+impl LawDecl {
+    /// The law as a pure function returning `Bool`, for checking: each `let` stays a `let`,
+    /// each `requires` / `ensures` clause `i` becomes a `Bool`-typed `let __law_clause_<i>`, and
+    /// the body returns `true`.
+    #[must_use]
+    pub fn as_check_fn(&self) -> FnDecl {
+        let bool_ty = TypeExpr::Named("Bool".to_string());
+        let mut body: Vec<Stmt> = Vec::with_capacity(self.clauses.len() + 1);
+        for (i, clause) in self.clauses.iter().enumerate() {
+            body.push(match clause {
+                LawClause::Requires(e, span) | LawClause::Ensures(e, span) => Stmt::Let {
+                    mutable: false,
+                    name: format!("__law_clause_{i}"),
+                    ty: Some(bool_ty.clone()),
+                    value: e.clone(),
+                    span: *span,
+                },
+                LawClause::Let { name, ty, value, span } => {
+                    Stmt::Let { mutable: false, name: name.clone(), ty: ty.clone(), value: value.clone(), span: *span }
+                }
+            });
+        }
+        body.push(Stmt::Return { value: Some(Expr::BoolLit(true, self.span)), span: self.span });
+        FnDecl {
+            sig: FnSig {
+                name: self.name.clone(),
+                type_params: Vec::new(),
+                params: self.params.clone(),
+                ret: bool_ty,
+                effects: EffectSet::none(),
+                namespace: self.namespace.clone(),
+                visibility: Visibility::Public,
+                span: self.span,
+            },
+            contracts: Vec::new(),
+            body,
         }
     }
 }

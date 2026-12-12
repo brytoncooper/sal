@@ -1,0 +1,51 @@
+import SAL.Extract.Rt.Seq
+import SAL.Extract.Rt.CastSigned
+import SAL.Extract.Rt.CastUnsigned
+/-!
+# `sal_ok`: the proof script of `sal emit lean` obligations
+
+Part of the `sal emit lean` runtime prelude (see `SAL.Extract.Rt`). Kernel-checked tactics
+only (`simp`, `split`, `grind`, `omega`): no native evaluation, no SAT certificates, no placeholders.
+It alternates normalizing `SalRt.bind` sequencing under the hypotheses with splitting the
+next `if` / `match` of the goal, then closes every case by simplification, or by `grind` /
+`omega` after unfolding the `SalRt` check predicates to linear arithmetic.
+-/
+set_option autoImplicit false
+
+macro "sal_ok" : tactic =>
+  `(tactic| (
+    repeat' (first
+      | (simp_all only [SalRt.bind_ok, SalRt.bind_error, SalRt.bind_ret, SalRt.bind_assoc, SalRt.holds_ok,
+          SalRt.holds_error, Except.ok.injEq, reduceCtorEq, ite_true, ite_false, ↓reduceIte, decide_eq_true_eq,
+          Bool.not_eq_true, Bool.not_eq_false, not_false_eq_true, ne_eq])
+      | split)
+    all_goals (first
+      | (simp_all; done)
+      | ((try simp_all [
+          SalRt.countOk, SalRt.indexOk, SalRt.subSliceOk, SalRt.valI8, SalRt.inRangeI8,
+          SalRt.addOkI8, SalRt.subOkI8, SalRt.mulOkI8, SalRt.negOkI8, SalRt.nonZeroI8,
+          SalRt.divOkI8, SalRt.valI16, SalRt.inRangeI16, SalRt.addOkI16, SalRt.subOkI16,
+          SalRt.mulOkI16, SalRt.negOkI16, SalRt.nonZeroI16, SalRt.divOkI16, SalRt.valI32,
+          SalRt.inRangeI32, SalRt.addOkI32, SalRt.subOkI32, SalRt.mulOkI32, SalRt.negOkI32,
+          SalRt.nonZeroI32, SalRt.divOkI32, SalRt.valI64, SalRt.inRangeI64, SalRt.addOkI64,
+          SalRt.subOkI64, SalRt.mulOkI64, SalRt.negOkI64, SalRt.nonZeroI64, SalRt.divOkI64,
+          SalRt.valU8, SalRt.inRangeU8, SalRt.addOkU8, SalRt.subOkU8, SalRt.mulOkU8, SalRt.negOkU8,
+          SalRt.nonZeroU8, SalRt.divOkU8, SalRt.valU16, SalRt.inRangeU16, SalRt.addOkU16,
+          SalRt.subOkU16, SalRt.mulOkU16, SalRt.negOkU16, SalRt.nonZeroU16, SalRt.divOkU16,
+          SalRt.valU32, SalRt.inRangeU32, SalRt.addOkU32, SalRt.subOkU32, SalRt.mulOkU32,
+          SalRt.negOkU32, SalRt.nonZeroU32, SalRt.divOkU32, SalRt.valU64, SalRt.inRangeU64,
+          SalRt.addOkU64, SalRt.subOkU64, SalRt.mulOkU64, SalRt.negOkU64, SalRt.nonZeroU64,
+          SalRt.divOkU64, SalRt.cvtI8I16, SalRt.cvtI8I32, SalRt.cvtI8I64, SalRt.cvtI8U8,
+          SalRt.cvtI8U16, SalRt.cvtI8U32, SalRt.cvtI8U64, SalRt.cvtI16I8, SalRt.cvtI16I32,
+          SalRt.cvtI16I64, SalRt.cvtI16U8, SalRt.cvtI16U16, SalRt.cvtI16U32, SalRt.cvtI16U64,
+          SalRt.cvtI32I8, SalRt.cvtI32I16, SalRt.cvtI32I64, SalRt.cvtI32U8, SalRt.cvtI32U16,
+          SalRt.cvtI32U32, SalRt.cvtI32U64, SalRt.cvtI64I8, SalRt.cvtI64I16, SalRt.cvtI64I32,
+          SalRt.cvtI64U8, SalRt.cvtI64U16, SalRt.cvtI64U32, SalRt.cvtI64U64, SalRt.cvtU8I8,
+          SalRt.cvtU8I16, SalRt.cvtU8I32, SalRt.cvtU8I64, SalRt.cvtU8U16, SalRt.cvtU8U32,
+          SalRt.cvtU8U64, SalRt.cvtU16I8, SalRt.cvtU16I16, SalRt.cvtU16I32, SalRt.cvtU16I64,
+          SalRt.cvtU16U8, SalRt.cvtU16U32, SalRt.cvtU16U64, SalRt.cvtU32I8, SalRt.cvtU32I16,
+          SalRt.cvtU32I32, SalRt.cvtU32I64, SalRt.cvtU32U8, SalRt.cvtU32U16, SalRt.cvtU32U64,
+          SalRt.cvtU64I8, SalRt.cvtU64I16, SalRt.cvtU64I32, SalRt.cvtU64I64, SalRt.cvtU64U8,
+          SalRt.cvtU64U16, SalRt.cvtU64U32
+          ]) <;> grind)
+      | omega)))

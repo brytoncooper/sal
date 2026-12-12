@@ -132,6 +132,7 @@ fn assert_concrete(out: &Module, generic_decls: &[String]) {
             }
             Item::ExternFn(sig) => sig.params.iter().for_each(|p| check_type(&p.ty, generic_decls)),
             Item::Test(t) => check_stmts(&t.body, generic_decls),
+            Item::Law(_) => panic!("monomorphization drops laws"),
             Item::Unit(_) | Item::Interface(_) => {}
         }
     }

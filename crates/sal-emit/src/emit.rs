@@ -2,6 +2,7 @@ mod c;
 mod common;
 mod js;
 mod kotlin;
+mod lean;
 mod mir_common;
 mod order;
 mod p111_walk;
@@ -13,6 +14,7 @@ mod swift;
 mod wgsl;
 
 pub use c::CEmitOptions;
+pub use lean::{LeanEmitOptions, LeanEmitted, emit_lean, emit_lean_from_module};
 pub use sal_mir::targets::EmitTarget;
 
 use common::{check_call_aliasing, check_choice_no_payload, escape_quoted_str, unsupported};

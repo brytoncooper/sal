@@ -33,7 +33,7 @@ pub use generic_calls::{POLY_BUILTINS, poly_builtin_sig};
 pub use resolve::{NameIndex, resolve_module};
 pub use table::SymbolTable;
 
-use crate::ast::{ContractClause, EffectSet, FnDecl, FnSig, Item, Module, ParamMode, Span, TypeExpr};
+use crate::ast::{ContractClause, EffectSet, FnDecl, FnSig, Item, LawDecl, Module, ParamMode, Span, TypeExpr, qualify};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -115,6 +115,8 @@ pub fn check_symbol_against(item: &Item, table: &SymbolTable) -> Result<(), Chec
         // A test is checked as a parameterless function returning `Unit`.
         // @sace-calls as_fn
         Item::Test(t) => check_fn(&t.as_fn(), table, &mut diags),
+        // @sace-calls check_law
+        Item::Law(l) => check_law(l, table, &mut diags),
     }
 
     if diags.is_empty() {
@@ -377,5 +379,40 @@ fn diag(
 pub fn effects_from(names: &[&str]) -> EffectSet {
     EffectSet {
         effects: names.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+// A `law` is checked as a pure `Bool` function (`LawDecl::as_check_fn`: every `requires` /
+// `ensures` clause must be a `Bool`, every `let` is typed in order, and calling an effectful
+// function is the ordinary `effects none` error), plus the law-only rules: read-only
+// parameters and no name shared with a function (a law becomes a Lean theorem of its own
+// name next to the function definitions).
+// @sace-calls as_check_fn
+// @sace-calls resolve_item
+// @sace-calls check_fn
+/// Check one `law` against `table`.
+fn check_law(law: &LawDecl, table: &SymbolTable, diags: &mut Vec<Diagnostic>) {
+    let name = qualify(&law.namespace, &law.name);
+    for p in law.params.iter().filter(|p| p.mode != ParamMode::Read) {
+        diags.push(diag(
+            &name,
+            p.span,
+            format!("law parameter `{}` must be read-only (`{}` given)", p.name, if p.mode == ParamMode::Edit { "edit" } else { "take" }),
+            Some("drop the mode: a law only reads its inputs".to_string()),
+        ));
+    }
+    if table.functions.contains_key(&name) {
+        diags.push(diag(
+            &name,
+            law.span,
+            format!("law `{name}` has the same name as a function"),
+            Some("rename the law: it becomes a theorem next to the function's definition".to_string()),
+        ));
+    }
+    let item = Item::Fn(law.as_check_fn());
+    let (resolved, more) = resolve::resolve_item(&item, &table.index);
+    diags.extend(more);
+    if let Item::Fn(f) = resolved.as_ref() {
+        check_fn(f, table, diags);
     }
 }

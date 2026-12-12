@@ -377,6 +377,8 @@ impl Parser {
             TokenKind::Function => Ok(Item::Fn(self.parse_fn()?)),
             // @sace-calls parse_test
             TokenKind::Ident(word) if word == "test" => Ok(Item::Test(self.parse_test()?)),
+            // @sace-calls parse_law
+            TokenKind::Ident(word) if word == "law" => Ok(Item::Law(self.parse_law()?)),
             TokenKind::Extern => {
                 let span = self.advance().span;
                 let mut sig = self.parse_signature()?;
@@ -399,7 +401,7 @@ impl Parser {
                 self.err("SAL uses `function name(...) returns Type do ... end` for functions")
             }
             other => self.err(format!(
-                "expected top-level declaration (`unit`, `record`, `must record`, `choice`, `interface`, `function`, `extern function`, `test`), found `{other:?}`"
+                "expected top-level declaration (`unit`, `record`, `must record`, `choice`, `interface`, `function`, `extern function`, `test`, `law`), found `{other:?}`"
             )),
         }
     }

@@ -132,6 +132,7 @@ fn binary(op: BinOp, operand: &MirType, ty: &MirType, (l, r): (&str, &str)) -> R
         BinOp::Rem => return arith("Rem"),
         BinOp::And | BinOp::Or if *operand == MirType::Bool => return Ok(format!("({l} {} {r})", if op == BinOp::And { "&&" } else { "||" })),
         BinOp::And | BinOp::Or => return Ok(format!("(!!({l}) {} !!({r}))", if op == BinOp::And { "&&" } else { "||" })),
+        BinOp::Implies => return Err(unsupported(TARGET, "operator `implies` (monomorphization desugars it)")),
         BinOp::BitAnd => return Ok(format!("({l} & {r})")),
         BinOp::BitOr => return Ok(format!("({l} | {r})")),
         BinOp::BitXor => return Ok(format!("({l} ^ {r})")),

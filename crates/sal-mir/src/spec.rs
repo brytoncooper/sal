@@ -19,11 +19,16 @@
 //!
 //! Predicates are named in the namespace of their function, so contract helpers resolve exactly
 //! as in the function itself, and `--entry` tree-shaking keeps the helpers they call.
+//!
+//! Every `law` becomes clause predicates too (before monomorphization, so its clauses may use
+//! generic helpers): `__sal_law#<law>#req#<i>(params)` and `__sal_law#<law>#ens#<i>(params)`,
+//! whose bodies are the law's `let`s preceding the clause followed by `return <clause>`; the
+//! [`MirLaw`] side-table lists them. With `entries`, only laws named in `entries` are kept.
 
 use crate::mir::{MirError, MirModule, lower_module_to_mir};
 use sal_core::ast::{
-    ContractClause, EffectSet, Expr, FnDecl, FnSig, Item, Module, Param, ParamMode, Pattern, Stmt, TypeExpr,
-    qualify,
+    ContractClause, EffectSet, Expr, FnDecl, FnSig, Item, LawClause, LawDecl, LawProof, Module, Param, ParamMode,
+    Pattern, Stmt, TypeExpr, qualify,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,6 +43,22 @@ pub const SPEC_OLD_PREFIX: &str = "__old_";
 
 /// Name of the return value parameter of `ensures` predicates.
 pub const SPEC_RESULT: &str = "result";
+
+/// Name prefix of a synthesized `law` clause predicate.
+pub const SPEC_LAW_PREFIX: &str = "__sal_law#";
+
+/// One `law`, as clause predicate functions of [`SpecModule::mir`] (all take the law's
+/// parameters, in order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirLaw {
+    /// Qualified law name.
+    pub name: String,
+    /// `requires` clause predicates (assumptions) in source order.
+    pub requires: Vec<String>,
+    /// `ensures` clause predicates (obligations) in source order.
+    pub ensures: Vec<String>,
+    pub proof: LawProof,
+}
 
 /// The contract of one function, as predicate functions of [`SpecModule::mir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +92,8 @@ pub struct SpecModule {
     pub mir: MirModule,
     /// Function MIR name -> its contract (only functions with at least one clause).
     pub contracts: BTreeMap<String, MirContract>,
+    /// Every kept `law`, in source order.
+    pub laws: Vec<MirLaw>,
 }
 
 impl SpecModule {
@@ -90,7 +113,51 @@ impl SpecModule {
 #[must_use]
 pub fn is_spec_predicate(name: &str) -> bool {
     let base = name.rsplit("::").next().unwrap_or(name);
-    base.starts_with(SPEC_REQUIRES_PREFIX) || base.starts_with(SPEC_ENSURES_PREFIX)
+    base.starts_with(SPEC_REQUIRES_PREFIX) || base.starts_with(SPEC_ENSURES_PREFIX) || base.starts_with(SPEC_LAW_PREFIX)
+}
+
+/// `true` when `law` is kept for `entries` (all laws without entries).
+fn spec_keeps_law(law: &LawDecl, entries: Option<&[&str]>) -> bool {
+    entries.is_none_or(|list| list.iter().any(|e| *e == law.name || *e == qualify(&law.namespace, &law.name)))
+}
+
+// @sace-calls as_check_fn
+// @sace-calls spec_predicate_fn
+// @sace-calls spec_keeps_law
+/// `module` with every `law` replaced by its clause predicates (laws not kept for `entries`
+/// are dropped), and the side-table of the kept laws.
+fn spec_law_predicates(module: &Module, entries: Option<&[&str]>) -> (Module, Vec<MirLaw>) {
+    let mut items = Vec::with_capacity(module.items.len());
+    let mut laws = Vec::new();
+    for item in &module.items {
+        let Item::Law(law) = item else {
+            items.push(item.clone());
+            continue;
+        };
+        if !spec_keeps_law(law, entries) {
+            continue;
+        }
+        let sig = law.as_check_fn().sig;
+        let mut out = MirLaw { name: qualify(&law.namespace, &law.name), requires: Vec::new(), ensures: Vec::new(), proof: law.proof.clone() };
+        let mut lets: Vec<Stmt> = Vec::new();
+        for clause in &law.clauses {
+            let (e, kind, list) = match clause {
+                LawClause::Let { name, ty, value, span } => {
+                    lets.push(Stmt::Let { mutable: false, name: name.clone(), ty: ty.clone(), value: value.clone(), span: *span });
+                    continue;
+                }
+                LawClause::Requires(e, _) => (e, "req", &mut out.requires),
+                LawClause::Ensures(e, _) => (e, "ens", &mut out.ensures),
+            };
+            let name = format!("{SPEC_LAW_PREFIX}{}#{kind}#{}", law.name, list.len());
+            let mut pred = spec_predicate_fn(&sig, name, &sig.params, e.clone());
+            pred.body.splice(0..0, lets.iter().cloned());
+            list.push(qualify(&law.namespace, &pred.sig.name));
+            items.push(Item::Fn(pred));
+        }
+        laws.push(out);
+    }
+    (Module { items }, laws)
 }
 
 fn spec_err(function: &str, message: impl Into<String>) -> MirError {
@@ -100,6 +167,7 @@ fn spec_err(function: &str, message: impl Into<String>) -> MirError {
 // @sace-calls monomorphize_module
 // @sace-calls lower_module_to_mir
 // @sace-calls spec_predicates
+// @sace-calls spec_law_predicates
 /// Lower the spec view of `module` (see the module docs). With `entries`, the view keeps the
 /// functions executable lowering keeps for those entries (including every helper a contract
 /// calls) plus their clause predicates.
@@ -108,11 +176,15 @@ fn spec_err(function: &str, message: impl Into<String>) -> MirError {
 /// Returns [`MirError`] if monomorphization, lowering, or verification fails, or if a
 /// parameter name collides with a synthesized `__old_<p>` / `result` parameter.
 pub fn lower_module_to_spec_mir(module: &Module, entries: Option<&[&str]>) -> Result<SpecModule, MirError> {
+    let (module, laws) = spec_law_predicates(module, entries);
     let reachable: Option<BTreeSet<String>> = match entries {
-        Some(list) => Some(lower_module_to_mir(module, Some(list))?.functions.into_iter().map(|f| f.name).collect()),
+        Some(list) => {
+            let fns: Vec<&str> = list.iter().copied().filter(|e| !laws.iter().any(|l| l.name == *e || l.name.rsplit("::").next() == Some(*e))).collect();
+            Some(lower_module_to_mir(&module, Some(&fns))?.functions.into_iter().map(|f| f.name).collect())
+        }
         None => None,
     };
-    let mono = crate::mono::monomorphize_module(module)
+    let mono = crate::mono::monomorphize_module(&module)
         .map_err(|e| spec_err("<monomorphize>", e.to_string()))?;
     let mut items = Vec::with_capacity(mono.items.len());
     let mut contracts = BTreeMap::new();
@@ -133,7 +205,8 @@ pub fn lower_module_to_spec_mir(module: &Module, entries: Option<&[&str]>) -> Re
     }
     let roots: Option<Vec<String>> = reachable.map(|keep| {
         let preds = contracts.values().filter(|c| keep.contains(&c.function)).flat_map(|c| c.requires.iter().chain(&c.ensures));
-        keep.iter().cloned().chain(preds.cloned()).collect()
+        let law_preds = laws.iter().flat_map(|l| l.requires.iter().chain(&l.ensures));
+        keep.iter().cloned().chain(preds.cloned()).chain(law_preds.cloned()).collect()
     });
     let root_refs: Option<Vec<&str>> = roots.as_ref().map(|r| r.iter().map(String::as_str).collect());
     let mir = lower_module_to_mir(&Module { items }, root_refs.as_deref())?;
@@ -143,7 +216,12 @@ pub fn lower_module_to_spec_mir(module: &Module, entries: Option<&[&str]>) -> Re
             return Err(spec_err(&c.function, format!("contract predicate `{missing}` was not lowered")));
         }
     }
-    Ok(SpecModule { mir, contracts })
+    for law in &laws {
+        if let Some(missing) = law.requires.iter().chain(&law.ensures).find(|p| mir.function(p).is_none()) {
+            return Err(spec_err(&law.name, format!("law predicate `{missing}` was not lowered")));
+        }
+    }
+    Ok(SpecModule { mir, contracts, laws })
 }
 
 // @sace-calls spec_predicate_fn

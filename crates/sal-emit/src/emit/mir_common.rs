@@ -94,7 +94,7 @@ fn find_secret(module: &Module) -> Option<String> {
                 f.sig.params.iter().map(|p| &p.ty).chain([&f.sig.ret]).for_each(&mut note);
                 walk_fn(f, &mut |node| node_types(node).into_iter().for_each(&mut note));
             }
-            Item::Interface(_) | Item::Test(_) => {}
+            Item::Interface(_) | Item::Test(_) | Item::Law(_) => {}
         }
     }
     found

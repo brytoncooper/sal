@@ -88,7 +88,7 @@ fn item_type_dependencies(item: &Item) -> BTreeSet<&str> {
                     .for_each(|f| collect_type_deps(&f.ty, &mut deps));
             }
         }
-        Item::Fn(_) | Item::ExternFn(_) | Item::Interface(_) | Item::Test(_) => {}
+        Item::Fn(_) | Item::ExternFn(_) | Item::Interface(_) | Item::Test(_) | Item::Law(_) => {}
     }
     deps
 }

@@ -7,6 +7,7 @@ pub(super) const POSTFIX_PRECEDENCE: u8 = 11;
 
 pub(super) fn binary_precedence(op: BinOp) -> u8 {
     match op {
+        BinOp::Implies => 0,
         BinOp::Or => 1,
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
@@ -285,6 +286,8 @@ impl Parser {
                 TokenKind::Caret => Some(BinOp::BitXor),
                 TokenKind::Shl => Some(BinOp::Shl),
                 TokenKind::Shr => Some(BinOp::Shr),
+                // Contextual: `implies` is only an operator after a complete operand.
+                TokenKind::Ident(word) if word == "implies" => Some(BinOp::Implies),
                 _ => None,
             }
         }
@@ -296,7 +299,7 @@ impl Parser {
                 op
             } else if *self.peek_kind() == TokenKind::Newline
                 && let Some(op) = map_binop(self.peek_non_newline_kind())
-                && (op != BinOp::Sub || self.paren_depth > 0)
+                && (!matches!(op, BinOp::Sub | BinOp::Implies) || self.paren_depth > 0)
             {
                 self.skip_newlines();
                 op
@@ -305,7 +308,8 @@ impl Parser {
             };
             let prec = binary_precedence(op);
             let sp = self.advance().span;
-            while ops.last().is_some_and(|&(_, top_prec, _)| top_prec >= prec) {
+            // `implies` is right-associative; every other operator is left-associative.
+            while ops.last().is_some_and(|&(_, top_prec, _)| top_prec > prec || (top_prec == prec && op != BinOp::Implies)) {
                 if let Some((prev_op, _, prev_sp)) = ops.pop()
                     && let (Some((rhs, rh)), Some((lhs, lh))) = (operands.pop(), operands.pop())
                 {

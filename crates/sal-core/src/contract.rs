@@ -109,6 +109,7 @@ pub fn extract_contract(item: &Item) -> SymbolContract {
         }
         Item::ExternFn(sig) => format!("extern {}", format_fn_sig(sig)),
         Item::Test(t) => format!("test {:?} effects {}", t.name, t.effects),
+        Item::Law(_) => crate::parser::pretty_print_item(item),
     };
     // Function types again, fully delimited: `Display` leaves curried effects ambiguous.
     let surface = surface + &canonical::fn_type_suffix(item);
@@ -204,6 +205,7 @@ pub fn extract_refs(item: &Item) -> BTreeSet<SymbolRef> {
             collect_type_refs(&sig.ret, &mut refs.out);
         }
         Item::Test(t) => collect_block(&t.body, &mut refs),
+        Item::Law(l) => collect_block(&l.as_check_fn().body, &mut refs),
     }
     let mut out = refs.out;
     out.retain(|r| r.name != item.name());

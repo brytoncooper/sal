@@ -3,6 +3,7 @@
 //! benchmark, emit targets (including LLVM IR), and run `test` items natively.
 
 mod build;
+mod lean_cmd;
 mod test_cmd;
 
 use sal_codegen::emit::{CEmitOptions, emit_c_with_options};
@@ -25,7 +26,8 @@ fn usage() {
            sal test  [--filter <substr>] <file.sal>\n\
            sal build [--target native|wasm] [--release] [--size] [--entry <fn>]... <file.sal> -o <out_path>\n\
            sal emit  <c|rust|swift|kotlin|js|st|wgsl> [--header] [--fault=abort|flag] [--entry <fn>]... <file.sal>\n\
-           sal emit  llvm [--size] [--entry <fn>]... <file.sal>"
+           sal emit  llvm [--size] [--entry <fn>]... <file.sal>\n\
+           sal emit  lean [--prove[=kernel|native]] [--allow-unproved] [--entry <fn>]... [-o out.lean] <file.sal>"
     );
 }
 
@@ -193,6 +195,7 @@ fn parse_emit_flags(target: EmitTarget, args: &[String]) -> Result<EmitRequest<'
 }
 
 // @sace-calls cmd_emit_llvm
+// @sace-calls cmd_emit_lean
 // @sace-calls parse_emit_flags
 fn cmd_emit(args: &[String]) -> ExitCode {
     if args.len() < 2 {
@@ -202,9 +205,12 @@ fn cmd_emit(args: &[String]) -> ExitCode {
     if args[0] == "llvm" {
         return build::cmd_emit_llvm(&args[1..]);
     }
+    if args[0] == "lean" {
+        return lean_cmd::cmd_emit_lean(&args[1..]);
+    }
     let Some(target) = EmitTarget::parse(&args[0]) else {
         eprintln!(
-            "unknown target `{}` (expected: c, rust, swift, kotlin, js, st, wgsl, llvm)",
+            "unknown target `{}` (expected: c, rust, swift, kotlin, js, st, wgsl, llvm, lean)",
             args[0]
         );
         return ExitCode::FAILURE;

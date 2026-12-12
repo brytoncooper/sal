@@ -11,7 +11,7 @@ pub mod parser;
 
 pub use ast::{
     BinOp, ChoiceDecl, ChoiceVariant, ContractClause, EffectSet, Expr, Field, FnDecl, FnParamType, FnSig,
-    InterfaceDecl, Item, MatchArm, Module, Param, ParamMode, Pattern, RecordDecl, Span, Stmt,
+    InterfaceDecl, Item, LawClause, LawDecl, LawProof, MatchArm, Module, Param, ParamMode, Pattern, RecordDecl, Span, Stmt,
     TestDecl, TypeExpr, UnaryOp, UnitDecl, Visibility, qualify,
 };
 pub use builtins::{BUILTIN_SPECS, BuiltinSpec, lookup_builtin};

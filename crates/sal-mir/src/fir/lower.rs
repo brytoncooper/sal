@@ -3,10 +3,10 @@
 //! `return`.
 
 use super::expr::{Builder, Env, fir_type};
-use super::{FirBind, FirChoice, FirClause, FirError, FirExpr, FirFn, FirLit, FirParam, FirPattern, FirPrim, FirRecord, FirType, FirVariant, FirVar};
+use super::{FirBind, FirChoice, FirClause, FirError, FirExpr, FirFn, FirLaw, FirLit, FirParam, FirPattern, FirPrim, FirRecord, FirType, FirVariant, FirVar};
 use crate::mir::sites::{SiteKind, SiteNumbering, SitePart, site_addr};
 use crate::mir::{MirFunction, MirStmt, MirType, TRAP_ASSERT, TRAP_BOUNDS, TRAP_CAST, TRAP_CONTRACT, TRAP_DIV_ZERO};
-use crate::spec::SpecModule;
+use crate::spec::{MirLaw, SpecModule};
 use sal_core::ast::ParamMode;
 use std::collections::BTreeMap;
 
@@ -106,6 +106,42 @@ pub(super) fn fir_lower_fn(spec: &SpecModule, name: &str) -> Result<FirFn, FirEr
     cx.edits = f.params.iter().filter(|p| p.mode == ParamMode::Edit).map(|p| p.name.clone()).collect();
     let body = cx.fir_seq(&[&f.body], env, &Tail::Ret)?;
     Ok(FirFn { name: name.to_string(), params, ret, requires, ensures, body, sites: cx.sites.sites })
+}
+
+// @sace-calls site_addr
+// @sace-calls lookup
+// @sace-calls fir_clause
+// @sace-calls fir_bind_params
+/// Lower `law`: its clause predicates (sites: `requires` clauses, then `ensures` clauses).
+pub(super) fn fir_lower_law(spec: &SpecModule, law: &MirLaw) -> Result<FirLaw, FirError> {
+    let pred = |p: &String| spec.mir.function(p).ok_or_else(|| FirError::UnknownFunction(p.clone()));
+    let requires_of = |callee: &str| spec.requires_count(callee);
+    let mut n = SiteNumbering::default();
+    for (i, p) in law.requires.iter().enumerate() {
+        n.walk_fn(pred(p)?, SitePart::Requires(fir_u32(i)), &requires_of);
+    }
+    for (i, p) in law.ensures.iter().enumerate() {
+        let f = pred(p)?;
+        n.walk_fn(f, SitePart::Ensures(fir_u32(i)), &requires_of);
+        n.ensures_site(site_addr(f), fir_u32(i));
+    }
+    let first = law.requires.first().or(law.ensures.first()).ok_or_else(|| internal(&law.name, "a law without clauses"))?;
+    if law.requires.iter().chain(&law.ensures).any(|p| spec.mir.function(p).is_some_and(|f| !f.pure)) {
+        return Err(unsupported(&law.name, "an effectful law clause"));
+    }
+    let mut cx = FnCx { spec, fn_name: law.name.clone(), sites: n, next_var: 0, cond_depth: 0, edits: Vec::new() };
+    let (params, _) = cx.fir_bind_params(pred(first)?)?;
+    let mut requires = Vec::new();
+    for (i, p) in law.requires.iter().enumerate() {
+        requires.push(cx.fir_clause(p, fir_u32(i), None)?);
+    }
+    let mut ensures = Vec::new();
+    for (i, p) in law.ensures.iter().enumerate() {
+        let site = cx.sites.lookup((site_addr(pred(p)?), SiteKind::Ensures, fir_u32(i)));
+        ensures.push(cx.fir_clause(p, fir_u32(i), site)?);
+    }
+    let params = params.into_iter().map(|p| p.bind).collect();
+    Ok(FirLaw { name: law.name.clone(), params, requires, ensures, proof: law.proof.clone(), sites: cx.sites.sites })
 }
 
 impl FnCx<'_> {

@@ -155,7 +155,7 @@ pub fn module_uses_decimal(sal_mod: &Module) -> bool {
                 || sig.params.iter().any(|p| type_expr_mentions_decimal(&p.ty))
                 || type_expr_mentions_decimal(&sig.ret)
         }
-        Item::Interface(_) | Item::Test(_) => false,
+        Item::Interface(_) | Item::Test(_) | Item::Law(_) => false,
     })
 }
 

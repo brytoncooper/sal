@@ -103,6 +103,8 @@ fn op_token(op: BinOp) -> &'static str {
         BinOp::Ge => ">=",
         BinOp::And => "&&",
         BinOp::Or => "||",
+        // Monomorphization desugars `implies`; an invalid token can never compile silently.
+        BinOp::Implies => "implies",
         BinOp::BitAnd => "&",
         BinOp::BitOr => "|",
         BinOp::BitXor => "^",

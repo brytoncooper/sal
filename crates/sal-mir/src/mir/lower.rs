@@ -63,7 +63,7 @@ impl<'a> ModuleCtx<'a> {
                     ctx.externs.insert(sig.name.as_str(), sig);
                 }
                 // Tests are run by the test runner; they are never exported functions.
-                Item::Interface(_) | Item::Test(_) => {}
+                Item::Interface(_) | Item::Test(_) | Item::Law(_) => {}
             }
         }
         // Reject self-referential `unit` aliases before anything resolves through them.

@@ -103,6 +103,7 @@ pub fn lower(module: &Module) -> (Module, MirModule) {
             }
             Item::ExternFn(sig) => sig.params.iter().for_each(|p| closure_free_type(&p.ty)),
             Item::Test(t) => closure_free_body(&t.body),
+            Item::Law(_) => {}
             Item::Unit(_) | Item::Interface(_) => {}
         }
     }

@@ -27,11 +27,14 @@ pub fn print_fir_fn(module: &FirModule, f: &FirFn) -> String {
     p.out
 }
 
-/// Canonical text of every function of `module`, in order.
+/// Canonical text of every function, then every law (`(law <proof>)` + its clause shell), of
+/// `module`, in order.
 // @sace-calls print_fir_fn
+// @sace-calls as_fn_shell
 #[must_use]
 pub fn print_fir_module(module: &FirModule) -> String {
-    module.functions.iter().map(|f| print_fir_fn(module, f)).collect::<Vec<_>>().join("\n")
+    let laws = module.laws.iter().map(|l| format!("(law {:?})\n{}", l.proof, print_fir_fn(module, &l.as_fn_shell())));
+    module.functions.iter().map(|f| print_fir_fn(module, f)).chain(laws).collect::<Vec<_>>().join("\n")
 }
 
 fn fir_ty(t: &FirType) -> String {

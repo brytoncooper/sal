@@ -1,0 +1,68 @@
+/-!
+# `SalRt` core: faults, results, sequencing, and obligation shapes
+
+Part of the `sal emit lean` runtime prelude (see `SAL.Extract.Rt`).
+-/
+set_option autoImplicit false
+
+namespace SalRt
+
+/-- A SAL runtime fault (the native backends' `TRAP_*` codes). -/
+inductive SalFault where
+  | overflow
+  | divZero
+  | cast
+  | bounds
+  | contract
+  | assert
+  deriving Repr, DecidableEq, Inhabited
+
+/-- SAL `Result<T, E>`. -/
+inductive SalResult (α β : Type) where
+  | ok (v : α)
+  | err (e : β)
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `x`, then `k` on its value; the first fault wins. An explicit `match` (never `do`), named
+so `simp` normalizes nested sequencing with the lemmas below. -/
+def bind {α β : Type} (x : Except SalFault α) (k : α → Except SalFault β) : Except SalFault β :=
+  match x with
+  | .error e => .error e
+  | .ok v => k v
+
+@[simp] theorem bind_ok {α β : Type} (v : α) (k : α → Except SalFault β) : bind (.ok v) k = k v := rfl
+
+@[simp] theorem bind_error {α β : Type} (e : SalFault) (k : α → Except SalFault β) :
+    bind (.error e) k = .error e := rfl
+
+@[simp] theorem bind_ret {α : Type} (x : Except SalFault α) : bind x (fun v => .ok v) = x := by
+  cases x <;> rfl
+
+@[simp] theorem bind_assoc {α β γ : Type} (x : Except SalFault α) (f : α → Except SalFault β)
+    (g : β → Except SalFault γ) : bind (bind x f) g = bind x (fun v => bind (f v) g) := by
+  cases x <;> rfl
+
+theorem bind_ite {α β : Type} (c : Prop) [Decidable c] (a b : Except SalFault α)
+    (k : α → Except SalFault β) : bind (if c then a else b) k = if c then bind a k else bind b k := by
+  split <;> rfl
+
+/-- `post` holds of the value of `x` (vacuous when `x` faults): the shape of `ensures`
+obligations, proved goal-directed by `sal_ok`. -/
+def holds {α : Type} (x : Except SalFault α) (post : α → Except SalFault Bool) : Prop :=
+  match x with
+  | .error _ => True
+  | .ok v => post v = .ok true
+
+@[simp] theorem holds_ok {α : Type} (v : α) (post : α → Except SalFault Bool) :
+    holds (.ok v) post = (post v = .ok true) := rfl
+
+@[simp] theorem holds_error {α : Type} (e : SalFault) (post : α → Except SalFault Bool) :
+    holds (.error e) post = True := rfl
+
+/-- `0 <= count < bits`: a shift or rotate count is in range. -/
+def countOk (bits : Nat) (count : Int) : Bool := decide (0 ≤ count ∧ count < bits)
+
+/-- `0 <= index < len`. -/
+def indexOk (len : Nat) (index : Int) : Bool := decide (0 ≤ index ∧ index < len)
+
+end SalRt

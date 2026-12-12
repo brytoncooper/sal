@@ -23,6 +23,8 @@ pub enum BinOp {
     BitXor,
     Shl,
     Shr,
+    /// `a implies b`: `not a or b` (short-circuit; desugared by monomorphization).
+    Implies,
 }
 
 impl BinOp {
@@ -54,6 +56,7 @@ impl fmt::Display for BinOp {
             Self::BitXor => "^",
             Self::Shl => "<<",
             Self::Shr => ">>",
+            Self::Implies => "implies",
         };
         write!(f, "{s}")
     }

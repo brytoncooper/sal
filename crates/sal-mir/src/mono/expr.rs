@@ -239,6 +239,13 @@ impl<'m> FnCx<'m> {
                 let (r, _) = self.expr(rhs, None)?;
                 Ok((rebuild(l, r), named("Bool")))
             }
+            // `a implies b` is `not a or b`: later passes and backends never see `Implies`.
+            BinOp::Implies => {
+                let (l, _) = self.expr(lhs, None)?;
+                let (r, _) = self.expr(rhs, None)?;
+                let not_l = Expr::Unary { op: UnaryOp::Not, expr: Box::new(l), span };
+                Ok((Expr::Binary { op: BinOp::Or, lhs: Box::new(not_l), rhs: Box::new(r), span }, named("Bool")))
+            }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
                 let hint = exp.filter(|t| is_integer(t)).cloned();
                 let ((l, lt), (r, _)) = self.operands(lhs, rhs, hint.as_ref())?;

@@ -49,7 +49,7 @@ pub struct NameIndex {
 impl NameIndex {
     pub fn from_items<'a>(items: impl IntoIterator<Item = &'a Item>) -> Self {
         let mut index = Self::default();
-        for item in items.into_iter().filter(|item| !matches!(item, Item::Test(_))) {
+        for item in items.into_iter().filter(|item| !matches!(item, Item::Test(_) | Item::Law(_))) {
             let namespace = item.namespace_path();
             let scope = Scope { namespace: namespace.to_vec(), visibility: item.visibility() };
             let mut names = vec![item.name()];
@@ -352,6 +352,7 @@ impl Resolver<'_> {
                 self.stmts(&mut test.body);
                 test.name = own_name(&ns, &test.name);
             }
+            Item::Law(_) => {}
         }
     }
 }
@@ -395,7 +396,7 @@ impl Resolver<'_> {
             Item::Interface(iface) => iface.methods.iter().flat_map(sig_types).collect(),
             Item::Fn(function) => sig_types(&function.sig),
             Item::ExternFn(sig) => sig_types(sig),
-            Item::Test(_) => Vec::new(),
+            Item::Test(_) | Item::Law(_) => Vec::new(),
         };
         let mut private = BTreeSet::new();
         for ty in &types {

@@ -158,7 +158,7 @@ pub fn emit_float_binop(
         (BinOp::Le, false) => (0x65, WasmScalar::Bool),
         (BinOp::Ge, false) => (0x66, WasmScalar::Bool),
         (BinOp::Rem, _) => return Err("`%` is not supported for Float in WebAssembly 1.0"),
-        (BinOp::And | BinOp::Or, _) => return Err("logical op requires Bool operands"),
+        (BinOp::And | BinOp::Or | BinOp::Implies, _) => return Err("logical op requires Bool operands"),
         (BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr, _) => return Err("bitwise operators require integer operands"),
     };
     code.op(opcode);
