@@ -34,6 +34,9 @@ mod entry;
 mod expr;
 
 #[forbid(unsafe_code)]
+mod law_prop;
+
+#[forbid(unsafe_code)]
 mod lower;
 
 #[forbid(unsafe_code)]
@@ -46,6 +49,7 @@ mod slices;
 mod trap_code_tests;
 
 pub use entry::{TestOutcomes, run_module_tests_native};
+pub use law_prop::{LawCallOutcome, LawHarnessModule, compile_law_harnesses_native};
 use sal_mir::mir::{MirModule, MirType, lower_module_to_mir};
 use cranelift_codegen::ir::{Type, types};
 use cranelift_codegen::isa::TargetFrontendConfig;
@@ -54,6 +58,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::FuncId;
 use driver::{ClifTargetMode, declare_mir, define_mir, mir_error};
 use sal_core::ast::{Module, ParamMode};
+use sal_core::numeric::IntWidth;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 use thiserror::Error;
@@ -76,6 +81,14 @@ pub enum JitError {
     SignatureMismatch { name: String, message: String },
     #[error("unsupported arity {0} for direct scalar call (max 6)")]
     TooManyArgs(usize),
+}
+
+/// Result of [`CompiledModule::call_word_array`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordCall {
+    Returned(i64),
+    /// The call trapped with this `TRAP_*` code (see [`crate::runtime::take_trap`]).
+    Trapped(u8),
 }
 
 struct ExportedFn {
@@ -191,6 +204,32 @@ impl CompiledModule {
         let ptr = self.resolve_callable(name, args.len(), types::F64)?;
         unsafe { invoke_c_scalar!(name, ptr, args, f64) } // SAFETY: verified by resolve_callable.
     }
+    // @sace-calls take_trap
+    /// Call `name(words: Array<Int, N>) returns Int` with `N == words.len()`, passing the words
+    /// by reference, and report a trap with its `TRAP_*` code instead of an error.
+    ///
+    /// # Errors
+    /// [`JitError::FunctionNotFound`] or [`JitError::SignatureMismatch`] when `name` is not such
+    /// a function.
+    pub fn call_word_array(&self, name: &str, words: &[i64]) -> Result<WordCall, JitError> {
+        let exported = self.exports.get(name).ok_or_else(|| JitError::FunctionNotFound(name.to_string()))?;
+        let int64 = MirType::Int(IntWidth::Int64);
+        let takes_words = matches!(exported.params.as_slice(), [MirType::Array(elem, n)] if **elem == int64 && *n == words.len());
+        if !takes_words || exported.ret != int64 || exported.has_edit_param {
+            return Err(JitError::SignatureMismatch {
+                name: name.to_string(),
+                message: format!("expected `(Array<Int, {}>) returns Int`", words.len()),
+            });
+        }
+        let _ = crate::runtime::take_trap();
+        let ptr = self.module.get_finalized_function(exported.func_id);
+        // SAFETY: the export takes exactly one read-only by-reference `Array<Int64, N>` (a
+        // pointer to `N` contiguous 8-byte words, `N == words.len()`) and returns an `i64` in the
+        // host C ABI, as checked above; `words` outlives the call and is never written.
+        let ret = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*const i64) -> i64>(ptr)(words.as_ptr()) };
+        Ok(crate::runtime::take_trap().map_or(WordCall::Returned(ret), WordCall::Trapped))
+    }
+
     pub fn function_names(&self) -> Vec<&str> {
         self.exports.keys().map(String::as_str).collect()
     }

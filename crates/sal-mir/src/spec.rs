@@ -126,7 +126,7 @@ fn spec_keeps_law(law: &LawDecl, entries: Option<&[&str]>) -> bool {
 // @sace-calls spec_keeps_law
 /// `module` with every `law` replaced by its clause predicates (laws not kept for `entries`
 /// are dropped), and the side-table of the kept laws.
-fn spec_law_predicates(module: &Module, entries: Option<&[&str]>) -> (Module, Vec<MirLaw>) {
+pub(crate) fn spec_law_predicates(module: &Module, entries: Option<&[&str]>) -> (Module, Vec<MirLaw>) {
     let mut items = Vec::with_capacity(module.items.len());
     let mut laws = Vec::new();
     for item in &module.items {

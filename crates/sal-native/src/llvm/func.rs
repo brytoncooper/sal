@@ -103,6 +103,15 @@ pub(super) fn emit_function(
             }
         } else {
             let slot = e.alloca(&p.ty);
+            // A C caller may pass any word for an exported `Bool` (`2`, `256`): canonicalize it to
+            // 0 / 1, or the byte store truncates `256` to `false` and an exhaustive `switch` on `2`
+            // reaches `unreachable`.
+            let incoming = if p.ty == MirType::Bool && !attrs.internal {
+                let nz = e.assign(&format!("icmp ne i64 {incoming}, 0"));
+                e.assign(&format!("zext i1 {nz} to i64"))
+            } else {
+                incoming
+            };
             e.store(&p.ty, &incoming, &slot);
             e.locals.insert(p.name.clone(), (slot, p.ty.clone()));
         }

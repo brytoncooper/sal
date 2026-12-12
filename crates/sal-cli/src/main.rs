@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 //! `sal` CLI — check, run (Cranelift JIT), build (native `.o` via Cranelift or LLVM release / `.wasm`),
-//! benchmark, emit targets (including LLVM IR), and run `test` items natively.
+//! benchmark, emit targets (including LLVM IR), and run `test` items and `law` property tests natively.
 
 mod build;
 mod lean_cmd;
+mod prop_exec;
 mod test_cmd;
 
 use sal_codegen::emit::{CEmitOptions, emit_c_with_options};
@@ -23,7 +24,7 @@ fn usage() {
            sal check <file.sal>\n\
            sal run   <file.sal> <functionName> [intArgs...]\n\
            sal bench <file.sal> <functionName> [intArgs...]\n\
-           sal test  [--filter <substr>] <file.sal>\n\
+           sal test  [--filter <substr>] [--prop-cases <n>] [--prop-seed <0xhex|u64>] [--exhaustive-limit <n>] [--no-prop-cache] <file.sal>\n\
            sal build [--target native|wasm] [--release] [--size] [--entry <fn>]... <file.sal> -o <out_path>\n\
            sal emit  <c|rust|swift|kotlin|js|st|wgsl> [--header] [--fault=abort|flag] [--entry <fn>]... <file.sal>\n\
            sal emit  llvm [--size] [--entry <fn>]... <file.sal>\n\

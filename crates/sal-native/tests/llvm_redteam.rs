@@ -3,6 +3,8 @@
 //! - P1-1: `signext` / `zeroext` C ABI attributes on narrow ints (`Int8`/`UInt8`/`Int16`/`UInt16`).
 //! - P1-2: direct `extern` calls to the 6 OOB `sal_rt_*` getters trap on sticky error.
 //! - P2-1: internal trap stub `@.sal.trap` never collides with a user function named `sal_trap`.
+//! - P2-2: each fast loop gets its own `distinct` `!llvm.loop` metadata node.
+//! - P2-3: a C caller / extern passing a non-0/1 `Bool` word (`2`, `256`) reads as `true`.
 
 mod common;
 
@@ -327,4 +329,67 @@ fn p2_1_user_function_named_sal_trap_does_not_collide_with_internal_stub() {
         ("overflowTrap", &[i64::MAX], Outcome::Trap),
     ];
     assert_all_backends("p2_1_sal_trap", USER_SAL_TRAP_SAL, cases, None);
+}
+
+const TWO_FAST_LOOPS_SAL: &str = "\
+function fastA(n: Int) returns Int\n  var acc = 0\n  for i in 0..n\n    acc = acc + 1000000000000000000\n  end\n  return acc\nend\n\
+function fastB(n: Int) returns Int\n  var acc = 0\n  for i in 0..n\n    acc = acc + (i % 10) - 3\n  end\n  return acc\nend\n";
+
+#[test]
+fn p2_2_each_fast_loop_gets_distinct_loop_metadata() {
+    let ir = emit_module_llvm_ir(&check_sal(TWO_FAST_LOOPS_SAL), None).expect("emit TWO_FAST_LOOPS_SAL");
+    let ids: Vec<&str> = ir
+        .lines()
+        .filter_map(|l| l.split_once("!llvm.loop ").map(|(_, id)| id.trim()))
+        .collect();
+    assert_eq!(ids.len(), 2, "both fast loops must carry `!llvm.loop`:\n{ir}");
+    assert_ne!(ids[0], ids[1], "fast loops must not share one loop ID:\n{ir}");
+    for id in ids {
+        let def = format!("\n{id} = distinct !{{{id}, ");
+        assert!(ir.contains(&def), "missing self-referential `distinct` node for {id}:\n{ir}");
+    }
+}
+
+const BOOL_FFI_SAL: &str = "\
+extern function c_raw_bool(x: Int) returns Bool\n\
+function boolMatch(b: Bool) returns Int\n  effects none\ndo\n  match b\n    case true\n      return 7\n    case false\n      return 3\n  end\nend\n\
+function boolAffine(b: Bool) returns Int\n  effects none\ndo\n  var r = 0\n  match b\n    case true\n      r = 10\n    case false\n      r = 4\n  end\n  return r\nend\n\
+function viaExtern(x: Int) returns Int\ndo\n  match c_raw_bool(x)\n    case true\n      return 7\n    case false\n      return 3\n  end\nend\n";
+
+const BOOL_FFI_C: &str = "\
+#include <stdint.h>\n#include <stdio.h>\n\
+extern int64_t boolMatch(int64_t b);\nextern int64_t boolAffine(int64_t b);\nextern int64_t viaExtern(int64_t x);\n\
+int64_t c_raw_bool(int64_t x) { return x; }\n\
+int main(int argc, char **argv) {\n  (void)argv;\n  volatile int64_t in[4] = {0, 1, 2, 256};\n\
+  for (int i = 0; i < 4; i++) printf(\"%lld %lld %lld\\n\", (long long)boolMatch(in[i] + argc - 1),\n\
+    (long long)boolAffine(in[i] + argc - 1), (long long)viaExtern(in[i] + argc - 1));\n  return 0;\n}\n";
+
+#[test]
+fn p2_3_non_canonical_bool_words_from_c_read_as_true() {
+    let module = check_sal(BOOL_FFI_SAL);
+    let ir = emit_module_llvm_ir(&module, None).expect("emit BOOL_FFI_SAL");
+    assert!(ir.contains("icmp ne i64 %p0, 0"), "exported Bool param must be normalized:\n{ir}");
+    if find_clang().is_none() {
+        eprintln!("skipping live Bool FFI test: no clang found");
+        return;
+    }
+    let dir = TempDir::new("p2_3_bool_ffi");
+    let c_path = dir.path().join("host.c");
+    let c_obj = dir.path().join("host.o");
+    fs::write(&c_path, BOOL_FFI_C).expect("write host.c");
+    let status = Command::new("cc").args(["-O1", "-c"]).arg(&c_path).arg("-o").arg(&c_obj).status().expect("cc host.c");
+    assert!(status.success(), "cc host.c failed");
+    for opt in [LlvmOptLevel::O3, LlvmOptLevel::Oz] {
+        let art = compile_module_llvm_object(&module, &LlvmBuildOptions { opt, entries: None }).expect("compile SAL object");
+        let sal_obj = dir.path().join(format!("sal_{opt:?}.o"));
+        let exe = dir.path().join(format!("bool_{opt:?}"));
+        fs::write(&sal_obj, &art.object_bytes).expect("write sal object");
+        let link = Command::new("cc").arg(&sal_obj).arg(&c_obj).arg("-o").arg(&exe).status().expect("link");
+        assert!(link.success(), "link failed for {opt:?}");
+        let out = Command::new(&exe).output().expect("run Bool FFI binary");
+        assert!(out.status.success(), "Bool FFI binary crashed under {opt:?}: {:?}", out.status);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, ["3 4 3", "7 10 7", "7 10 7", "7 10 7"], "Bool 0/1/2/256 under {opt:?}");
+    }
 }

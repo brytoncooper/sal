@@ -1,36 +1,79 @@
-//! `sal test [--filter <substr>] <file.sal>`: parse and type-check a module, then run every
-//! `test "name" ... end` item natively through the Cranelift JIT, one status line per test.
+//! `sal test [flags] <file.sal>`: parse and type-check a module, run every `test "name" ... end`
+//! item natively through the Cranelift JIT, and property-test every `law` (see [`crate::prop_exec`]),
+//! one status line per item.
 //!
-//! Each test is isolated: a failing `assert` / `assertEq` or runtime trap in one test is
-//! reported as `FAIL` without stopping the others. The process exits successfully iff no
-//! selected test failed (an empty selection is not a failure).
+//! Each test and law is isolated: a failing `assert` / `assertEq`, runtime trap, or law
+//! counterexample is reported as `FAIL` without stopping the others. The process exits
+//! successfully iff no selected test or law failed (an empty selection is not a failure).
+//!
+//! Flags: `--filter <substr>` (tests and laws), `--prop-cases <n>` (default 1000),
+//! `--prop-seed <0xhex|u64>`, `--exhaustive-limit <n>` (default 4096), `--no-prop-cache`.
 
 use super::{load_and_check, usage};
+use crate::prop_exec::{PropOptions, run_module_laws};
 use sal_codegen::jit::run_module_tests_native;
 use sal_core::Module;
 use sal_core::ast::{Item, qualify};
+use std::fmt::Write as _;
 use std::process::ExitCode;
 
 /// Parsed `sal test` arguments.
 struct TestRequest<'a> {
     filter: Option<&'a str>,
     input: &'a str,
+    prop: PropOptions,
 }
 
-/// Parses `[--filter <substr> | --filter=<substr>] <file.sal>`.
+/// Parses an unsigned flag value (`0x` hex accepted).
+fn parse_flag_u64(flag: &str, value: &str) -> Result<u64, ExitCode> {
+    let parsed = match value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(&hex.replace('_', ""), 16),
+        None => value.replace('_', "").parse::<u64>(),
+    };
+    parsed.map_err(|_| {
+        eprintln!("`{flag}` expects an unsigned integer (decimal or 0x hex), got `{value}`");
+        ExitCode::FAILURE
+    })
+}
+
+// @sace-calls parse_flag_u64
+/// Applies one `--prop-*` / `--exhaustive-limit` flag value.
+fn apply_prop_flag(prop: &mut PropOptions, flag: &str, value: &str) -> Result<(), ExitCode> {
+    let n = parse_flag_u64(flag, value)?;
+    match flag {
+        "--prop-cases" => {
+            prop.cases = u32::try_from(n).ok().filter(|n| *n > 0).ok_or_else(|| {
+                eprintln!("`--prop-cases` must be at least 1 and at most {}", u32::MAX);
+                ExitCode::FAILURE
+            })?;
+        }
+        "--prop-seed" => prop.seed = Some(n),
+        _ => prop.exhaustive_limit = n,
+    }
+    Ok(())
+}
+
+// @sace-calls apply_prop_flag
+/// Parses `[--filter <s>] [--prop-cases <n>] [--prop-seed <s>] [--exhaustive-limit <n>]
+/// [--no-prop-cache] <file.sal>` (every valued flag also accepts `--flag=value`).
 fn parse_test_args(args: &[String]) -> Result<TestRequest<'_>, ExitCode> {
-    let mut filter = None;
-    let mut input = None;
+    const VALUED: [&str; 4] = ["--filter", "--prop-cases", "--prop-seed", "--exhaustive-limit"];
+    let (mut filter, mut input, mut prop) = (None, None, PropOptions::default());
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--filter" {
-            let Some(value) = iter.next() else {
-                eprintln!("`--filter` requires a substring argument");
+        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        if VALUED.contains(&flag) {
+            let Some(value) = inline.or_else(|| iter.next().map(String::as_str)) else {
+                eprintln!("`{flag}` requires a value");
                 return Err(ExitCode::FAILURE);
             };
-            filter = Some(value.as_str());
-        } else if let Some(value) = arg.strip_prefix("--filter=") {
-            filter = Some(value);
+            if flag == "--filter" {
+                filter = Some(value);
+            } else {
+                apply_prop_flag(&mut prop, flag, value)?;
+            }
+        } else if arg == "--no-prop-cache" {
+            prop.cache = false;
         } else if arg.starts_with("--") {
             eprintln!("unknown `sal test` flag `{arg}`");
             usage();
@@ -45,22 +88,33 @@ fn parse_test_args(args: &[String]) -> Result<TestRequest<'_>, ExitCode> {
         usage();
         return Err(ExitCode::FAILURE);
     };
-    Ok(TestRequest { filter, input })
+    Ok(TestRequest { filter, input, prop })
 }
 
-/// Drops every `test` item whose qualified name does not contain `filter`.
-/// Returns `(total, selected)` test counts.
-fn select_tests(module: &mut Module, filter: Option<&str>) -> (usize, usize) {
-    let is_test = |item: &Item| matches!(item, Item::Test(_));
-    let total = module.items.iter().filter(|item| is_test(item)).count();
+/// Test / law counts before and after filtering.
+struct Selection {
+    tests_total: usize,
+    tests: usize,
+    laws_total: usize,
+    laws: usize,
+}
+
+/// Drops every `test` / `law` item whose qualified name does not contain `filter`.
+fn select_items(module: &mut Module, filter: Option<&str>) -> Selection {
+    let count = |module: &Module| {
+        let tests = module.items.iter().filter(|i| matches!(i, Item::Test(_))).count();
+        (tests, module.items.iter().filter(|i| matches!(i, Item::Law(_))).count())
+    };
+    let (tests_total, laws_total) = count(module);
     if let Some(needle) = filter {
         module.items.retain(|item| match item {
             Item::Test(test) => qualify(&test.namespace, &test.name).contains(needle),
+            Item::Law(law) => qualify(&law.namespace, &law.name).contains(needle),
             _ => true,
         });
     }
-    let selected = module.items.iter().filter(|item| is_test(item)).count();
-    (total, selected)
+    let (tests, laws) = count(module);
+    Selection { tests_total, tests, laws_total, laws }
 }
 
 /// Strips the runner's redundant ``test `name` failed: `` prefix from a failure message.
@@ -69,6 +123,30 @@ fn failure_reason<'a>(name: &str, message: &'a str) -> &'a str {
     message.strip_prefix(prefix.as_str()).map_or(message, |reason| reason)
 }
 
+// @sace-calls failure_reason
+/// Runs the selected `test` items; returns `(passed, failed)`.
+fn run_tests(module: &Module) -> Result<(usize, usize), ExitCode> {
+    let outcomes = run_module_tests_native(module).map_err(|e| {
+        eprintln!("native codegen error: {e}");
+        ExitCode::FAILURE
+    })?;
+    let mut failed = 0usize;
+    for (name, outcome) in &outcomes {
+        match outcome {
+            Ok(()) => println!("PASS test  {name}"),
+            Err(message) => {
+                failed += 1;
+                println!("FAIL test  {name}: {}", failure_reason(name, message));
+            }
+        }
+    }
+    Ok((outcomes.len() - failed, failed))
+}
+
+// @sace-calls parse_test_args
+// @sace-calls select_items
+// @sace-calls run_tests
+// @sace-calls run_module_laws
 /// Entry point for `sal test`.
 pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
     let Ok(req) = parse_test_args(args) else {
@@ -77,42 +155,40 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
     let Ok((mut module, _check_us)) = load_and_check(req.input) else {
         return ExitCode::FAILURE;
     };
-    let (total, selected) = select_tests(&mut module, req.filter);
+    let sel = select_items(&mut module, req.filter);
+    let total = sel.tests_total + sel.laws_total;
+    let laws_note = |n: usize| if n == 0 { String::new() } else { format!(" and {n} law(s)") };
     if total == 0 {
         println!("no tests found in `{}`", req.input);
         println!("0 passed, 0 failed");
         return ExitCode::SUCCESS;
     }
-    if selected == 0 {
+    if sel.tests + sel.laws == 0 {
         let needle = req.filter.map_or("", |f| f);
-        println!("no tests match filter `{needle}` ({total} test(s) in `{}`)", req.input);
+        println!("no tests match filter `{needle}` ({} test(s){} in `{}`)", sel.tests_total, laws_note(sel.laws_total), req.input);
         println!("0 passed, 0 failed, {total} filtered out");
         return ExitCode::SUCCESS;
     }
-    let outcomes = match run_module_tests_native(&module) {
-        Ok(outcomes) => outcomes,
-        Err(e) => {
-            eprintln!("native codegen error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    println!("running {selected} test(s) from `{}`", req.input);
-    let mut failed = 0usize;
-    for (name, outcome) in &outcomes {
-        match outcome {
-            Ok(()) => println!("PASS {name}"),
-            Err(message) => {
-                failed += 1;
-                println!("FAIL {name}: {}", failure_reason(name, message));
-            }
-        }
+    println!("running {} test(s){} from `{}`", sel.tests, laws_note(sel.laws), req.input);
+    let (mut passed, mut failed, mut skipped) = (0usize, 0usize, 0usize);
+    if sel.tests > 0 {
+        let Ok((p, f)) = run_tests(&module) else { return ExitCode::FAILURE };
+        (passed, failed) = (p, f);
     }
-    let passed = outcomes.len() - failed;
-    let filtered = total - selected;
-    if filtered == 0 {
-        println!("{passed} passed, {failed} failed");
-    } else {
-        println!("{passed} passed, {failed} failed, {filtered} filtered out");
+    if sel.laws > 0 {
+        let Ok(laws) = run_module_laws(&module, req.input, &req.prop) else { return ExitCode::FAILURE };
+        passed += laws.passed + laws.exhausted;
+        failed += laws.failed;
+        skipped = laws.skipped;
     }
+    let mut summary = format!("{passed} passed, {failed} failed");
+    if skipped > 0 {
+        let _ = write!(summary, ", {skipped} skipped");
+    }
+    let filtered = total - sel.tests - sel.laws;
+    if filtered > 0 {
+        let _ = write!(summary, ", {filtered} filtered out");
+    }
+    println!("{summary}");
     if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

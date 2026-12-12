@@ -1,4 +1,4 @@
-//! Integration tests for `sal test [--filter <substr>] <file.sal>`: per-test `PASS` / `FAIL`
+//! Integration tests for `sal test [--filter <substr>] <file.sal>`: per-test `PASS test` / `FAIL test`
 //! lines, failure isolation, filtering, check errors and modules without tests.
 
 use std::fs;
@@ -74,11 +74,11 @@ fn sal_test_passes_every_test_item() {
     assert_eq!(
         status_lines(&stdout),
         [
-            "PASS geo::square",
-            "PASS for loop sum",
-            "PASS bitwise ops",
-            "PASS array sum",
-            "PASS namespaced call",
+            "PASS test  geo::square",
+            "PASS test  for loop sum",
+            "PASS test  bitwise ops",
+            "PASS test  array sum",
+            "PASS test  namespaced call",
         ],
         "stdout:\n{stdout}"
     );
@@ -93,10 +93,10 @@ fn sal_test_isolates_failures_and_exits_nonzero() {
     assert!(!out.status.success(), "failing tests must exit non-zero\nstdout:\n{stdout}");
     let lines = status_lines(&stdout);
     assert_eq!(lines.len(), 4, "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert_eq!(lines[0], "PASS adds");
-    assert!(lines[1].starts_with("FAIL assert fails: "), "got `{}`", lines[1]);
-    assert!(lines[2].starts_with("FAIL assertEq fails: "), "got `{}`", lines[2]);
-    assert_eq!(lines[3], "PASS still runs", "a failure must not stop later tests");
+    assert_eq!(lines[0], "PASS test  adds");
+    assert!(lines[1].starts_with("FAIL test  assert fails: "), "got `{}`", lines[1]);
+    assert!(lines[2].starts_with("FAIL test  assertEq fails: "), "got `{}`", lines[2]);
+    assert_eq!(lines[3], "PASS test  still runs", "a failure must not stop later tests");
     for line in &lines[1..3] {
         let reason = line.split_once(": ").map_or("", |(_, r)| r);
         assert!(!reason.trim().is_empty(), "FAIL line must carry a reason: `{line}`");
@@ -111,14 +111,14 @@ fn sal_test_filter_runs_only_matching_tests() {
 
     let (out, stdout, _) = run_sal_test(&["--filter", "geo"], &file);
     assert!(out.status.success(), "stdout:\n{stdout}");
-    assert_eq!(status_lines(&stdout), ["PASS geo::square"], "stdout:\n{stdout}");
+    assert_eq!(status_lines(&stdout), ["PASS test  geo::square"], "stdout:\n{stdout}");
     assert_eq!(stdout.lines().last(), Some("1 passed, 0 failed, 4 filtered out"));
 
     let (out, stdout, _) = run_sal_test(&["--filter=a"], &file);
     assert!(out.status.success(), "stdout:\n{stdout}");
     assert_eq!(
         status_lines(&stdout),
-        ["PASS geo::square", "PASS array sum", "PASS namespaced call"],
+        ["PASS test  geo::square", "PASS test  array sum", "PASS test  namespaced call"],
         "stdout:\n{stdout}"
     );
     assert_eq!(stdout.lines().last(), Some("3 passed, 0 failed, 2 filtered out"));
@@ -126,7 +126,7 @@ fn sal_test_filter_runs_only_matching_tests() {
     let (dir_mixed, mixed) = write_sal("filter_mixed", MIXED);
     let (out, stdout, _) = run_sal_test(&["--filter", "adds"], &mixed);
     assert!(out.status.success(), "filtering out failing tests must succeed\nstdout:\n{stdout}");
-    assert_eq!(status_lines(&stdout), ["PASS adds"]);
+    assert_eq!(status_lines(&stdout), ["PASS test  adds"]);
     drop(dir_mixed);
 
     let (out, stdout, _) = run_sal_test(&["--filter", "no-such-test"], &file);

@@ -165,8 +165,9 @@ impl FnEmitter<'_> {
         let next = self.assign(&format!("add {no_wrap} {lt} {cur}, 1"));
         self.store(ty, &next, slot);
         if unroll4 {
-            self.st.used_unroll4 = true;
-            self.emit(&format!("br label %{head}, !llvm.loop !1"));
+            self.st.fast_loops += 1;
+            let id = 2 * self.st.fast_loops - 1;
+            self.emit(&format!("br label %{head}, !llvm.loop !{id}"));
         } else {
             self.emit(&format!("br label %{head}"));
         }

@@ -96,9 +96,35 @@ fn insert_string(st: &mut RuntimeState, bytes: Vec<u8>) -> i64 {
     id
 }
 
+thread_local! {
+    /// `TRAP_*` code of the first JIT trap since the last [`take_trap`] (`0`: none recorded).
+    static LAST_TRAP_CODE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Record a JIT trap: keep the first `TRAP_*` `code` and set the sticky error flag (returns `0`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_rt_set_trap(code: i64) -> i64 {
+    let code = u8::try_from(code).unwrap_or(sal_mir::mir::TRAP_OVERFLOW);
+    LAST_TRAP_CODE.with(|last| {
+        if last.get() == 0 {
+            last.set(code);
+        }
+    });
+    sal_rt_set_arith_error()
+}
+
+/// Take (and clear) the pending trap of this thread: `Some(TRAP_*)` if the sticky error flag
+/// was set. A runtime builtin error without a recorded code reports `TRAP_OVERFLOW`, exactly
+/// like the AOT backend's runtime-error trap.
+pub fn take_trap() -> Option<u8> {
+    let code = LAST_TRAP_CODE.with(|last| last.replace(0));
+    (sal_rt_take_arith_error() != 0).then_some(if code == 0 { sal_mir::mir::TRAP_OVERFLOW } else { code })
+}
+
+// @sace-calls take_trap
 /// Reset all handle tables and restart handle IDs at `1` for deterministic test isolation.
 pub fn reset_runtime_state() {
-    let _ = sal_rt_take_arith_error();
+    let _ = take_trap();
     let _ = sal_rt_dec_release_from(0, -1);
     with_state(|st| {
         st.next_handle = 1;
@@ -314,6 +340,7 @@ pub fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         ("sal_rt_io_print_str", sal_rt_io_print_str as *const u8),
         ("sal_rt_has_arith_error", sal_rt_has_arith_error as *const u8),
         ("sal_rt_set_arith_error", sal_rt_set_arith_error as *const u8),
+        ("sal_rt_set_trap", sal_rt_set_trap as *const u8),
         ("sal_rt_take_arith_error", sal_rt_take_arith_error as *const u8),
         ("sal_rt_dec_from_int", sal_rt_dec_from_int as *const u8),
         ("sal_rt_dec_from_u64", sal_rt_dec_from_u64 as *const u8),

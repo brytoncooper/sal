@@ -21,25 +21,28 @@ emit_lean_status() {
 command -v lake >/dev/null 2>&1 || { emit_lean_status "ERROR: lake not found in PATH"; exit 1; }
 emit_lean_status "START $(lean --version | head -n 1)"
 
-# Zero sorry / admit / custom axiom gate across all Lean proof files (ignoring line comments).
-BAD_PROOFS="${OUT}/lean_forbidden_hits.txt"
-: > "${BAD_PROOFS}"
-while IFS= read -r -d '' lfile; do
+# Zero sorry / admit / custom axiom / kernel-bypass gate over Lean files (ignoring line comments).
+lean_forbidden_scan() {
   awk '{
     line = $0
     sub(/--.*/, "", line)
-    if (line ~ /(^|[^A-Za-z0-9_])(sorry|admit)([^A-Za-z0-9_]|$)/ || line ~ /^[[:space:]]*(private[[:space:]]+|local[[:space:]]+)?axiom[[:space:]]+/) {
+    if (line ~ /(^|[^A-Za-z0-9_])(sorry|admit|skipKernelTC)([^A-Za-z0-9_]|$)/ || line ~ /^[[:space:]]*(private[[:space:]]+|local[[:space:]]+)?axiom[[:space:]]+/) {
       printf "%s:%d:%s\n", FILENAME, FNR, $0
     }
-  }' "${lfile}" >> "${BAD_PROOFS}"
+  }' "$@"
+}
+BAD_PROOFS="${OUT}/lean_forbidden_hits.txt"
+: > "${BAD_PROOFS}"
+while IFS= read -r -d '' lfile; do
+  lean_forbidden_scan "${lfile}" >> "${BAD_PROOFS}"
 done < <(find "${PROOFS_DIR}" -name '*.lean' -print0 | sort -z)
 
 if [[ -s "${BAD_PROOFS}" ]]; then
-  emit_lean_status "GATE_FAIL forbidden sorry/admit/axiom detected (see ${BAD_PROOFS})"
+  emit_lean_status "GATE_FAIL forbidden sorry/admit/axiom/skipKernelTC detected (see ${BAD_PROOFS})"
   cat "${BAD_PROOFS}" >&2
   exit 1
 fi
-emit_lean_status "GATE_OK zero sorry/admit/custom axioms"
+emit_lean_status "GATE_OK zero sorry/admit/custom axioms/skipKernelTC"
 
 cd "${PROOFS_DIR}"
 emit_lean_status "BUILD running lake clean && lake build"
@@ -91,6 +94,8 @@ for probe in NativeDecide BvDecide Sorry CustomAxiom; do
   fi
 done
 emit_lean_status "AXIOMS_PROBE_OK native_decide, bv_decide, sorry and axiom probes rejected"
+# Kernel re-check of every SAL .olean (and its negative skipKernelTC probe).
+source "${REPO_ROOT}/burnin/lean_kernel_check.sh"
 
 emit_lean_status "ORACLE running lake exe sal-oracle"
 if ! lake exe sal-oracle >"${OUT}/lean_oracle.log" 2>&1; then

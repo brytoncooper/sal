@@ -88,11 +88,13 @@ fn lean_balanced_prefix(s: &str) -> usize {
 }
 
 /// `s` usable as an application argument: parenthesized unless it is one token or already
-/// bracketed as a whole.
+/// bracketed as a whole. A prefix-operator term (`-x`, `!b`, `~~~x`) is always parenthesized:
+/// `f -x` parses as the subtraction `f - x`.
 #[must_use]
 pub(super) fn lean_arg(s: &str) -> String {
     let bracketed = s.starts_with('(') && s.ends_with(')') && lean_balanced_prefix(s) == s.len();
-    if bracketed || !s.contains([' ', '\n']) { s.to_string() } else { format!("({s})") }
+    let prefix_op = s.starts_with(['-', '!', '~', '¬']);
+    if !prefix_op && (bracketed || !s.contains([' ', '\n'])) { s.to_string() } else { format!("({s})") }
 }
 
 /// `s` with every continuation line indented by `n` more spaces.

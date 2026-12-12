@@ -37,6 +37,8 @@ mod layout;
 mod lower;
 mod opt;
 mod poly;
+pub mod prop_shape;
+pub mod props;
 mod reach;
 mod refs;
 mod scope;

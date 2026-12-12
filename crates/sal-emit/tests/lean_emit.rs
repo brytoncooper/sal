@@ -64,7 +64,7 @@ fn checked(src: &str) -> Module {
 }
 
 fn emit(src: &str, allow_unproved: bool) -> LeanEmitted {
-    let opts = LeanEmitOptions { namespace: "T".into(), source: "test.sal".into(), allow_unproved, axiom_check: true };
+    let opts = LeanEmitOptions { namespace: "T".into(), source: "test.sal".into(), allow_unproved, axiom_check: true, ..LeanEmitOptions::default() };
     emit_lean_from_module(&checked(src), None, &opts).unwrap_or_else(|e| panic!("emit lean failed: {e}"))
 }
 
@@ -175,6 +175,27 @@ fn lean_emit_kernel_checks_and_proves_with_std_axioms() {
 fn lean_emit_features_type_check() {
     let out = emit(FEATURES, true);
     if lean_check("features", &out).is_none() {
+        eprintln!("skipping: no Lean 4.36 toolchain (set SAL_LEAN)");
+    }
+}
+
+/// RT1 P2: prefix-operator operands of applications (`cvt (-x)`, `cvt (~~~a)`, `R.mk (!c) (-x)`)
+/// and `UInt32` / `Int32` array indices (widened to the `Int64` `SalRt.arrayGetD` takes).
+const PREFIX_OPS: &str = "record R\n  a: Bool\n  b: Int\nend\n\
+function negWiden(x: Int8) returns Int\n  return (-x) as Int\nend\n\
+function notWiden(a: UInt8) returns Int\n  return (~a) as Int\nend\n\
+function mk(c: Bool, x: Int) returns R\n  return R(a: not c, b: -x)\nend\n\
+function idxU(k: Int) returns Int\n  let xs = [5, 6, 7, 8]\n  let i: UInt32 = 2\n  return arrayGet(xs, i) + k\nend\n\
+function idxI(k: Int) returns Int\n  let xs = [5, 6, 7, 8]\n  let i: Int32 = 1\n  return arrayGet(xs, i) + k\nend\n";
+
+#[test]
+fn lean_emit_prefix_ops_and_narrow_indices_type_check() {
+    let out = emit(PREFIX_OPS, true);
+    let g = generated(&out);
+    for needle in ["SalRt.cvtI8I64 (-x)", "SalRt.cvtU8I64 (~~~a)", "R.mk (!c) (-x)", "SalRt.arrayGetD v1 (SalRt.cvtU32I64 v2)", "SalRt.arrayGetD v1 (SalRt.cvtI32I64 v2)"] {
+        assert!(g.contains(needle), "missing `{needle}` in:\n{g}");
+    }
+    if lean_check("prefix_ops", &out).is_none() {
         eprintln!("skipping: no Lean 4.36 toolchain (set SAL_LEAN)");
     }
 }

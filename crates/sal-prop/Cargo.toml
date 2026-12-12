@@ -1,0 +1,11 @@
+[package]
+name = "sal-prop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sal-core.workspace = true
+sal-mir.workspace = true
+sha2.workspace = true

@@ -4,7 +4,8 @@
 //! `sal` links no C++ `libLLVM`: this module emits plain LLVM IR text which an external
 //! `clang` compiles into a relocatable object that is ABI-compatible with the Cranelift AOT
 //! backend (same naturally aligned `SAL-MIR` aggregate layouts, aggregates by pointer,
-//! trailing `sret` pointer, `Bool` as an `i64` value stored in one byte). MVS provenance is encoded as `noalias` / `readonly` /
+//! trailing `sret` pointer, `Bool` as an `i64` value stored in one byte; exported `Bool`
+//! parameters and extern `Bool` results are canonicalized to 0 / 1). MVS provenance is encoded as `noalias` / `readonly` /
 //! `nocapture` / `nonnull` / `dereferenceable` parameter attributes, checked arithmetic
 //! lowers to `llvm.*.with.overflow.*` intrinsics, and every trap branches to one shared
 //! `cold noreturn` `@.sal.trap(i32 code)` stub that calls `abort()`. Namespaced functions are
@@ -125,7 +126,8 @@ pub(crate) struct ModState {
     /// SSA return shape of each `internal` function returning a small plain aggregate.
     pub small_ret: BTreeMap<String, small_ret::LlSmallRet>,
     pub(super) unroll_fast_loops: bool,
-    pub(super) used_unroll4: bool,
+    /// Number of unrolled fast loops; loop `k` (1-based) owns metadata nodes `!(2k-1)` / `!(2k)`.
+    pub(super) fast_loops: u32,
 }
 
 impl ModState {
@@ -400,8 +402,13 @@ pub fn emit_mir_llvm_ir_for_entries(
     out.push_str(TRAP_STUB);
     let size_attrs = if opt == LlvmOptLevel::Oz { " optsize minsize" } else { "" };
     let _ = writeln!(out, "\nattributes #0 = {{ nounwind{size_attrs} }}");
-    if st.used_unroll4 {
-        out.push_str("\n!1 = distinct !{!1, !2}\n!2 = !{!\"llvm.loop.unroll.count\", i32 4}\n");
+    // Every fast loop gets its own `distinct` loop ID: LLVM treats a shared ID as one loop.
+    for k in 1..=st.fast_loops {
+        let (id, count) = (2 * k - 1, 2 * k);
+        let _ = write!(out, "\n!{id} = distinct !{{!{id}, !{count}}}\n!{count} = !{{!\"llvm.loop.unroll.count\", i32 4}}");
+    }
+    if st.fast_loops > 0 {
+        out.push('\n');
     }
     Ok(out)
 }

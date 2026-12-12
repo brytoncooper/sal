@@ -229,7 +229,8 @@ impl<'a, M: ClifModule> FnLowerer<'a, '_, '_, M> {
                 }
                 ClifTargetMode::Jit => {
                     if code != BAIL {
-                        self.rt("sal_rt_set_arith_error", &[])?;
+                        let code = self.b.ins().iconst(types::I64, i64::from(code));
+                        self.rt("sal_rt_set_trap", &[code])?;
                     }
                     let zero = self.zero_of(self.ret_abi());
                     self.b.ins().return_(&[zero]);

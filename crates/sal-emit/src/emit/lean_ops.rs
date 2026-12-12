@@ -96,6 +96,17 @@ fn lean_count(cx: &LeanExprCx<'_>, w: IntWidth, e: &FirExpr, s: &str) -> Result<
     Ok(format!("({}.ofNat {}.toNat)", int_lean(w), lean_val(cx, e, s)?))
 }
 
+/// An array / slice index as the `Int64` the `SalRt` accessors take: `Int32` / `UInt32`
+/// indices are widened (`SalRt.cvt*I64`, exact for every in-bounds index).
+// @sace-calls int_tag
+// @sace-calls lean_type_of
+fn lean_index(cx: &LeanExprCx<'_>, e: &FirExpr, s: &str) -> String {
+    match lean_type_of(cx, e) {
+        Some(FirType::Int(w)) if w != IntWidth::Int64 => format!("(SalRt.cvt{}I64 {s})", int_tag(w)),
+        _ => s.to_string(),
+    }
+}
+
 /// The Lean comparison operator of a `FIR` comparison.
 const fn lean_cmp(c: FirCmp) -> &'static str {
     match c {
@@ -114,6 +125,7 @@ const fn lean_cmp(c: FirCmp) -> &'static str {
 // @sace-calls lean_arity
 // @sace-calls lean_cmp
 // @sace-calls lean_count
+// @sace-calls lean_index
 // @sace-calls lean_val
 pub(super) fn lean_prim(cx: &LeanExprCx<'_>, op: FirPrim, args: &[FirExpr], xs: &[String]) -> Result<String, EmitError> {
     let one = || match xs {
@@ -129,6 +141,7 @@ pub(super) fn lean_prim(cx: &LeanExprCx<'_>, op: FirPrim, args: &[FirExpr], xs: 
         _ => Err(lean_arity(op)),
     };
     let infix = |sym: &str| two().map(|(a, b)| format!("{a} {sym} {b}"));
+    let index = |k: usize, s: &str| args.get(k).map_or_else(|| s.to_string(), |e| lean_index(cx, e, s));
     let last_arg = args.last().ok_or_else(|| lean_arity(op))?;
     let last = xs.last().ok_or_else(|| lean_arity(op))?;
     Ok(match op {
@@ -165,16 +178,16 @@ pub(super) fn lean_prim(cx: &LeanExprCx<'_>, op: FirPrim, args: &[FirExpr], xs: 
         FirPrim::CountOk(w) => format!("SalRt.countOk {} {}", int_bits(w), lean_val(cx, last_arg, &one()?)?),
         FirPrim::CastOk { from, to } => format!("SalRt.inRange{} (SalRt.val{} {})", int_tag(to), int_tag(from), one()?),
         FirPrim::IndexOk(n) => format!("SalRt.indexOk {n} {}", lean_val(cx, last_arg, last)?),
-        FirPrim::ArrayGet | FirPrim::SliceGet => two().map(|(a, i)| format!("SalRt.arrayGetD {a} {i}"))?,
-        FirPrim::ArraySet => three().map(|(a, i, v)| format!("SalRt.arraySetD {a} {i} {v}"))?,
+        FirPrim::ArrayGet | FirPrim::SliceGet => two().map(|(a, i)| format!("SalRt.arrayGetD {a} {}", index(1, &i)))?,
+        FirPrim::ArraySet => three().map(|(a, i, v)| format!("SalRt.arraySetD {a} {} {v}", index(1, &i)))?,
         FirPrim::AsSlice => one()?,
         FirPrim::SliceLen => format!("SalRt.sliceLen {}", one()?),
         FirPrim::SliceIndexOk => {
             let (s, i) = two()?;
             format!("SalRt.indexOk {s}.size {}", lean_val(cx, last_arg, &i)?)
         }
-        FirPrim::SubSliceOk => three().map(|(s, a, b)| format!("SalRt.subSliceOk {s} {a} {b}"))?,
-        FirPrim::SubSlice => three().map(|(s, a, b)| format!("SalRt.subSliceD {s} {a} {b}"))?,
+        FirPrim::SubSliceOk => three().map(|(s, a, b)| format!("SalRt.subSliceOk {s} {} {}", index(1, &a), index(2, &b)))?,
+        FirPrim::SubSlice => three().map(|(s, a, b)| format!("SalRt.subSliceD {s} {} {}", index(1, &a), index(2, &b)))?,
     })
 }
 

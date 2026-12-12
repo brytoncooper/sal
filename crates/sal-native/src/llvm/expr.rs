@@ -335,6 +335,11 @@ impl FnEmitter<'_> {
         let result = if rty == "void" {
             self.emit(&call);
             "0".to_string()
+        } else if is_extern && *ret == MirType::Bool {
+            // Foreign code may return any non-zero word for `true`: canonicalize to 0 / 1.
+            let raw = self.assign(&call);
+            let nz = self.assign(&format!("icmp ne i64 {raw}, 0"));
+            self.assign(&format!("zext i1 {nz} to i64"))
         } else {
             self.assign(&call)
         };
