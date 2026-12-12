@@ -376,6 +376,42 @@ pub fn lower_spec_to_fir(spec: &SpecModule) -> Result<FirModule, FirError> {
     Ok(out)
 }
 
+// @sace-calls lower_fir_fn
+// @sace-calls lower_fir_law
+// @sace-calls as_fn_shell
+// @sace-calls fir_reachable_types
+/// [`lower_spec_to_fir`] that skips what cannot be lowered: every function and law that
+/// lowers, plus the name and error of each one that does not.
+#[must_use]
+pub fn lower_spec_to_fir_partial(spec: &SpecModule) -> (FirModule, Vec<(String, FirError)>) {
+    let mut out = FirModule::default();
+    let mut skipped = Vec::new();
+    for f in spec.mir.functions.iter().filter(|f| !is_spec_predicate(&f.name)) {
+        match lower_fir_fn(spec, &f.name) {
+            Ok(x) => out.functions.push(x),
+            Err(e) => skipped.push((f.name.clone(), e)),
+        }
+    }
+    for law in &spec.laws {
+        match lower_fir_law(spec, law) {
+            Ok(x) => out.laws.push(x),
+            Err(e) => skipped.push((law.name.clone(), e)),
+        }
+    }
+    let shells: Vec<FirFn> = out.laws.iter().map(FirLaw::as_fn_shell).collect();
+    match lower::fir_reachable_types(spec, out.functions.iter().chain(&shells)) {
+        Ok((records, choices)) => {
+            out.records = records;
+            out.choices = choices;
+        }
+        Err(e) => {
+            let names = out.functions.drain(..).map(|f| f.name).chain(out.laws.drain(..).map(|l| l.name));
+            skipped.extend(names.map(|n| (n, e.clone())));
+        }
+    }
+    (out, skipped)
+}
+
 // @sace-calls fir_lower_fn
 /// Lower one function of `spec` (with its contract) to `FIR`.
 ///

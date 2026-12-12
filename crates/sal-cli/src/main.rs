@@ -5,6 +5,7 @@
 mod build;
 mod lean_cmd;
 mod prop_exec;
+mod prove_cmd;
 mod test_cmd;
 
 use sal_codegen::emit::{CEmitOptions, emit_c_with_options};
@@ -25,10 +26,11 @@ fn usage() {
            sal run   <file.sal> <functionName> [intArgs...]\n\
            sal bench <file.sal> <functionName> [intArgs...]\n\
            sal test  [--filter <substr>] [--prop-cases <n>] [--prop-seed <0xhex|u64>] [--exhaustive-limit <n>] [--no-prop-cache] <file.sal>\n\
-           sal build [--target native|wasm] [--release] [--size] [--entry <fn>]... <file.sal> -o <out_path>\n\
+           sal build [--target native|wasm] [--release] [--size] [--proofs <facts> [--elide=smt]] [--entry <fn>]... <file.sal> -o <out_path>\n\
            sal emit  <c|rust|swift|kotlin|js|st|wgsl> [--header] [--fault=abort|flag] [--entry <fn>]... <file.sal>\n\
            sal emit  llvm [--size] [--entry <fn>]... <file.sal>\n\
-           sal emit  lean [--prove[=kernel|native]] [--allow-unproved] [--entry <fn>]... [-o out.lean] <file.sal>"
+           sal emit  lean [--prove[=kernel|native]] [--allow-unproved] [--entry <fn>]... [-o out.lean] <file.sal>\n\
+           sal prove [--solver auto|rust|bitwuzla|z3|cross] [--jobs N] [--timeout-ms N] [--lean] [--json] [--emit-facts <path>] [--cache-dir <dir>] [--no-cache] [--entry <fn>]... <file.sal>"
     );
 }
 
@@ -145,6 +147,7 @@ fn parse_fault_mode(val: &str, c_opts: &mut CEmitOptions) -> Result<(), ExitCode
     }
 }
 
+// @sace-calls parse_entry_flag
 // @sace-calls parse_fault_mode
 fn parse_emit_flags(target: EmitTarget, args: &[String]) -> Result<EmitRequest<'_>, ExitCode> {
     let mut c_opts = CEmitOptions::default();
@@ -251,7 +254,9 @@ fn cmd_emit(args: &[String]) -> ExitCode {
     }
 }
 
+// @sace-calls cmd_build
 // @sace-calls cmd_emit
+// @sace-calls cmd_prove
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -275,6 +280,7 @@ fn main() -> ExitCode {
         "build" => build::cmd_build(&args[2..]),
         "test" => test_cmd::cmd_test(&args[2..]),
         "emit" => cmd_emit(&args[2..]),
+        "prove" => prove_cmd::cmd_prove(&args[2..]),
         _ => {
             usage();
             ExitCode::FAILURE

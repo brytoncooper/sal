@@ -269,7 +269,7 @@ fn run_native(label: &str, module: &Module, cases: &[Case]) {
     let flags = build_runtime_staticlib(&archive).expect("build libsal_rt.a");
     let c_main = harness(cases);
     for (opt, roots) in [(LlvmOptLevel::O3, Some(entries(cases))), (LlvmOptLevel::Oz, None)] {
-        let options = LlvmBuildOptions { opt, entries: roots };
+        let options = LlvmBuildOptions { opt, entries: roots, ..LlvmBuildOptions::default() };
         let art = compile_module_llvm_object(module, &options).unwrap_or_else(|e| panic!("{label}: LLVM {opt:?}: {e}"));
         let (obj, exe) = (dir.path().join(format!("{opt:?}.o")), dir.path().join(format!("{opt:?}")));
         fs::write(&obj, &art.object_bytes).expect("write object");

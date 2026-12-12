@@ -90,7 +90,7 @@ fn run_module(label: &str, module: &Module, cases: &[Case]) {
     let flags = build_runtime_staticlib(&archive).expect("build libsal_rt.a");
     let c_main = harness(cases);
     for opt in [LlvmOptLevel::O3, LlvmOptLevel::Oz] {
-        let options = LlvmBuildOptions { opt, entries: None };
+        let options = LlvmBuildOptions { opt, entries: None, ..LlvmBuildOptions::default() };
         let art = compile_module_llvm_object(module, &options).unwrap_or_else(|e| panic!("{label}: LLVM {opt:?}: {e}"));
         let (obj, exe) = (dir.path().join(format!("{opt:?}.o")), dir.path().join(format!("{opt:?}")));
         fs::write(&obj, &art.object_bytes).expect("write object");

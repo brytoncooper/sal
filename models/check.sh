@@ -92,4 +92,14 @@ run_bug sal_crypto_downgrade_bug.qnt 0x22 InvStrictNoDowngrade
 run_bug sal_crypto_nonce_bug.qnt 0x22 InvNonceSingleUse
 run_bug sal_crypto_keyring_bug.qnt 0x22 InvKeyRingAtomic
 
-printf '\nAll 9 Quint models and 21 nondeterministic planted negative bugs verified.\n'
+printf '\n=== 10. Proof Cache, Check Elision & Solver Protocol Model ===\n'
+quint test sal_proof_cache.qnt --seed=0x5a1
+quint run sal_proof_cache.qnt --invariant=InvAll --max-samples=2000 --max-steps=40 \
+  --seed=0x5a1 --n-threads=1 --verbosity=1
+run_bug sal_proof_cache_stale_bug.qnt 0x22 InvNoStaleProof
+run_bug sal_proof_cache_callee_bug.qnt 0x22 InvNoStaleProof
+run_bug sal_check_elision_export_bug.qnt 0x22 InvElidedRequiresHold
+run_bug sal_solver_desync_bug.qnt 0x22 InvNoDesyncedVerdict
+run_bug sal_cache_forgery_bug.qnt 0x22 InvNoForgedProof
+
+printf '\nAll 10 Quint models and 26 nondeterministic planted negative bugs verified.\n'

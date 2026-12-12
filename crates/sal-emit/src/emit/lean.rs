@@ -87,6 +87,15 @@ fn lean_rt_prelude(out: &mut String) {
     }
 }
 
+// @sace-calls lean_rt_prelude
+/// The inlined `SalRt` prelude every extraction starts with (the proof cache binds its hash).
+#[must_use]
+pub fn lean_rt_prelude_text() -> String {
+    let mut out = String::new();
+    lean_rt_prelude(&mut out);
+    out
+}
+
 /// `s` as single-line comment text: line breaks and every other control or non-space whitespace
 /// character become `?`, so a crafted source path can never end the `--` comment and inject Lean.
 fn lean_comment_text(s: &str) -> String {

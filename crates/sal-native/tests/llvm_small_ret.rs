@@ -119,7 +119,7 @@ fn small_ssa_returns_match_the_jit_including_equality_nesting_and_closures() {
     c_main.push_str("    default: return 99;\n  }\n  printf(\"%lld\\n\", (long long)r);\n  return 0;\n}\n");
     let dir = TempDir::new("llvm_small_ret");
     for opt in [LlvmOptLevel::O3, LlvmOptLevel::Oz] {
-        let options = LlvmBuildOptions { opt, entries: Some(vec!["entryMain".to_string(), "pubPair".to_string()]) };
+        let options = LlvmBuildOptions { opt, entries: Some(vec!["entryMain".to_string(), "pubPair".to_string()]), ..LlvmBuildOptions::default() };
         let art = compile_module_llvm_object(&module, &options).unwrap_or_else(|e| panic!("LLVM {opt:?}: {e}"));
         let (obj, exe) = (dir.path().join(format!("{opt:?}.o")), dir.path().join(format!("{opt:?}")));
         fs::write(&obj, &art.object_bytes).expect("write object");

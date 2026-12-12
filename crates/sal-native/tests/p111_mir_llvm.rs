@@ -88,7 +88,7 @@ fn run_llvm_rt(label: &str, module: &Module, entries: Option<Vec<String>>, cases
     let flags = if rt { build_runtime_staticlib(&archive).expect("build libsal_rt.a") } else { Vec::new() };
     let libs: Vec<&Path> = if rt { vec![archive.as_path()] } else { Vec::new() };
     for opt in [LlvmOptLevel::O3, LlvmOptLevel::Oz] {
-        let options = LlvmBuildOptions { opt, entries: entries.clone() };
+        let options = LlvmBuildOptions { opt, entries: entries.clone(), ..LlvmBuildOptions::default() };
         let art = compile_module_llvm_object(module, &options).unwrap_or_else(|e| panic!("{label}: LLVM {opt:?}: {e}"));
         let (obj, exe) = (dir.path().join(format!("{opt:?}.o")), dir.path().join(format!("{opt:?}")));
         fs::write(&obj, &art.object_bytes).expect("write object");
@@ -272,7 +272,7 @@ fn namespaces_mangle_bijectively_and_entry_accepts_both_spellings() {
     run_llvm("p111_ns_entry", &module, Some(vec!["bank::open".to_string()]), &[("sal_ns_4bank4open", &[100], Exp::V(90))]);
     run_llvm("p111_ns_full", &module, None, &[("top", &[100], Exp::V(191)), ("sal_ns_5other4open", &[1], Exp::V(2))]);
     if find_clang().is_some() {
-        let opts = LlvmBuildOptions { opt: LlvmOptLevel::Oz, entries: Some(vec!["sal_ns_4bank4open".to_string()]) };
+        let opts = LlvmBuildOptions { opt: LlvmOptLevel::Oz, entries: Some(vec!["sal_ns_4bank4open".to_string()]), ..LlvmBuildOptions::default() };
         let art = compile_module_llvm_object(&module, &opts).expect("mangled --entry");
         assert_eq!(art.exports, ["sal_ns_4bank4open"], "only the (mangled) `--entry` root is exported");
     }

@@ -109,13 +109,13 @@ fn assert_all_backends(label: &str, src: &str, cases: &[Case], rt: Option<(&Path
         ("cranelift_aot", compile_module_object(&module).expect("Cranelift AOT").object_bytes),
         (
             "llvm_o3",
-            compile_module_llvm_object(&module, &LlvmBuildOptions { opt: LlvmOptLevel::O3, entries: None })
+            compile_module_llvm_object(&module, &LlvmBuildOptions { opt: LlvmOptLevel::O3, entries: None, ..LlvmBuildOptions::default() })
                 .expect("LLVM -O3")
                 .object_bytes,
         ),
         (
             "llvm_oz",
-            compile_module_llvm_object(&module, &LlvmBuildOptions { opt: LlvmOptLevel::Oz, entries: None })
+            compile_module_llvm_object(&module, &LlvmBuildOptions { opt: LlvmOptLevel::Oz, entries: None, ..LlvmBuildOptions::default() })
                 .expect("LLVM -Oz")
                 .object_bytes,
         ),
@@ -232,7 +232,7 @@ fn p1_1_narrow_int_signext_zeroext_c_abi_interop() {
     assert!(status.success(), "cc -O3 host.c failed");
 
     for opt in [LlvmOptLevel::O3, LlvmOptLevel::Oz] {
-        let art = compile_module_llvm_object(&module, &LlvmBuildOptions { opt, entries: None })
+        let art = compile_module_llvm_object(&module, &LlvmBuildOptions { opt, entries: None, ..LlvmBuildOptions::default() })
             .expect("compile SAL LLVM object");
         let sal_obj = dir.path().join(format!("sal_{opt:?}.o"));
         let exe = dir.path().join(format!("interop_{opt:?}"));
@@ -380,7 +380,7 @@ fn p2_3_non_canonical_bool_words_from_c_read_as_true() {
     let status = Command::new("cc").args(["-O1", "-c"]).arg(&c_path).arg("-o").arg(&c_obj).status().expect("cc host.c");
     assert!(status.success(), "cc host.c failed");
     for opt in [LlvmOptLevel::O3, LlvmOptLevel::Oz] {
-        let art = compile_module_llvm_object(&module, &LlvmBuildOptions { opt, entries: None }).expect("compile SAL object");
+        let art = compile_module_llvm_object(&module, &LlvmBuildOptions { opt, entries: None, ..LlvmBuildOptions::default() }).expect("compile SAL object");
         let sal_obj = dir.path().join(format!("sal_{opt:?}.o"));
         let exe = dir.path().join(format!("bool_{opt:?}"));
         fs::write(&sal_obj, &art.object_bytes).expect("write sal object");

@@ -7,7 +7,7 @@ use fir_lower_kernel::kernel_source;
 use sal_core::ast::{Item, Module};
 use sal_mir::fir::{FaultKind, FirError, FirExpr, FirModule, SiteKind, SitePart, fn_obligation_sites, lower_fir_fn, lower_module_to_fir, lower_spec_to_fir, print_fir_fn};
 use sal_mir::mir::{obligation_sites, retain_reachable_items};
-use sal_mir::spec::{SPEC_ENSURES_PREFIX, lower_module_to_spec_mir};
+use sal_mir::spec::{SPEC_ENSURES_PREFIX, is_spec_predicate, lower_module_to_spec_mir};
 use sal_mir::lower_module_to_mir;
 use std::collections::BTreeSet;
 
@@ -325,4 +325,25 @@ fn entry_tree_shaking_keeps_contract_helpers() {
     let clamp = m.function("clamp").expect("clamp");
     assert_eq!(clamp.ensures.len(), 1);
     assert!(print_fir_fn(&m, clamp).contains("(call isSmall"), "the ensures clause calls its spec helper");
+}
+
+/// Red-team #3 P1-1: contracts of functions inside a `namespace`.
+const NS_CONTRACT_SAL: &str = "namespace bank\n  public function withdraw(balance: Int, amount: Int) returns Int\n    requires amount >= 0 and amount <= balance\n    ensures result >= 0\n    return balance - amount\n  end\n  public function fee(x: Int32) returns Int32\n    ensures result > 100\n    return 0\n  end\nend\n";
+
+#[test]
+fn namespaced_functions_keep_their_contracts() {
+    let module = check_sal(NS_CONTRACT_SAL);
+    for entries in [None, Some(&["bank::withdraw", "bank::fee"][..]), Some(&["sal_ns_4bank3fee"][..])] {
+        let spec = lower_module_to_spec_mir(&module, entries).expect("spec");
+        let preds: Vec<&String> = spec.contracts.values().flat_map(|c| c.requires.iter().chain(&c.ensures)).collect();
+        assert!(preds.iter().all(|p| is_spec_predicate(p) && spec.mir.function(p).is_some()), "{entries:?}: {:?}", spec.contracts);
+        let fir = lower_spec_to_fir(&spec).expect("FIR");
+        assert!(fir.functions.iter().all(|f| !is_spec_predicate(&f.name) && !f.name.contains('#')), "{entries:?}: no stray predicate functions");
+        let fee = fir.function("bank::fee").expect("fee");
+        assert!(fee.ensures.len() == 1 && fee.sites.iter().any(|s| s.part == SitePart::Ensures(0)), "{entries:?}: fee keeps its ensures");
+        if entries.is_none_or(|e| e.len() == 2) {
+            let w = fir.function("bank::withdraw").expect("withdraw");
+            assert_eq!((w.requires.len(), w.ensures.len(), spec.requires_count("bank::withdraw")), (1, 1, 1), "{entries:?}");
+        }
+    }
 }

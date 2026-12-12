@@ -71,7 +71,7 @@ fn harness(cases: &[Case]) -> String {
 }
 
 fn llvm_object(module: &sal_core::ast::Module, opt: LlvmOptLevel) -> Vec<u8> {
-    let options = LlvmBuildOptions { opt, entries: None };
+    let options = LlvmBuildOptions { opt, entries: None, ..LlvmBuildOptions::default() };
     compile_module_llvm_object(module, &options).unwrap_or_else(|e| panic!("LLVM {opt:?} build failed: {e}")).object_bytes
 }
 
@@ -336,7 +336,7 @@ fn entry_tree_shaking_drops_dead_functions_externs_and_types() {
     assert!(full.contains("@\"deadHelper\"") && full.contains("declare i64 @\"missingHost\"(i64)"));
     assert!(matches!(lower_module_to_mir(&module, Some(&["nope"])), Err(MirError::EntryNotFound(_))));
     if find_clang().is_some() {
-        let opts = LlvmBuildOptions { opt: LlvmOptLevel::Oz, entries: Some(vec!["liveMain".to_string()]) };
+        let opts = LlvmBuildOptions { opt: LlvmOptLevel::Oz, entries: Some(vec!["liveMain".to_string()]), ..LlvmBuildOptions::default() };
         let art = compile_module_llvm_object(&module, &opts).expect("Oz tree-shaken object");
         assert_eq!(art.exports, ["liveMain"], "`internal` helpers are not exported");
         assert!(!art.needs_sal_runtime() && !art.object_bytes.is_empty());

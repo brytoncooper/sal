@@ -1,0 +1,114 @@
+//! Tier 0 discharges trivial obligations (guarded shift counts, widening casts, loop-bounded
+//! slice indices, small bounded accumulators, `requires`-bounded arithmetic) and leaves every
+//! genuine overflow unknown: it never false-proves.
+
+use sal_mir::fir::{FirModule, SiteKind, lower_module_to_fir};
+use sal_prop::{CaseExecutor, ExecOutcome, PropShape};
+use sal_prove::{ObligationVerdict, PrefilterLaw, ProveInput, ProveOptions, TrustLevel, prove_module, tier0_module};
+use std::time::Instant;
+
+const SRC: &str = "record Rights\n  builtin: UInt16\n  custom: UInt64\nend\n\
+choice FieldPolicy\n  Open\n  Sensitive\n  Capability(slot: UInt32)\n  Secret\nend\n\
+function holdsBuiltin(rights: Rights, bit: UInt16) returns Bool\n  return bit < 16 and ((rights.builtin >> bit) & 1) == 1\nend\n\
+function holdsCustom(rights: Rights, slot: UInt32) returns Bool\n  return slot < 64 and ((rights.custom >> (slot as UInt64)) & 1) == 1\nend\n\
+function rank(p: FieldPolicy) returns Int\n  return match p\n    case Open\n      0\n    case Sensitive\n      1\n    case Capability(slot)\n      2\n    case Secret\n      3\n  end\nend\n\
+function strictest(policies: Slice<FieldPolicy>) returns Int\n  var best = 0\n  for i in 0..sliceLength(policies)\n    let r = rank(sliceGet(policies, i))\n    if r > best\n      best = r\n    end\n  end\n  return best\nend\n\
+function widen(x: UInt16) returns UInt64\n  return x as UInt64\nend\n\
+function narrowed(x: UInt64) returns UInt16\n  return x as UInt16\nend\n\
+function bump(x: Int) returns Int\n  return x + 1\nend\n\
+function shiftAny(x: UInt16, n: UInt16) returns UInt16\n  return x >> n\nend\n\
+function offByOne(s: Slice<Int>) returns Int\n  var acc = 0\n  for i in 0..sliceLength(s)\n    acc = sliceGet(s, i + 1)\n  end\n  return acc\nend\n\
+function tenSteps(seed: Int32) returns Int\n  var acc = 0\n  for i in 0..10\n    acc = acc + 3\n  end\n  return acc\nend\n\
+function guardedAdd(a: Int32, b: Int32) returns Int32\n  requires a < 1000 and a > -1000\n  requires b < 1000 and b > -1000\n  return a + b\nend\n\
+law addComm(a: Int32, b: Int32)\n  requires a < 100 and a > -100 and b < 100 and b > -100\n  ensures a + b == b + a\nend\n\
+law unbounded(a: Int32)\n  ensures a + 1 > a\nend\n";
+
+fn fir() -> FirModule {
+    let module = sal_core::parse_module(SRC).unwrap_or_else(|e| panic!("parse: {e}"));
+    if let Err(e) = sal_core::check_module(&module) {
+        panic!("check: {:?}", e.diagnostics);
+    }
+    lower_module_to_fir(&module, None).expect("fir")
+}
+
+/// The single site of `kind` in `owner`, and whether Tier 0 proves it.
+fn proved(fir: &FirModule, owner: &str, kind: SiteKind) -> Vec<bool> {
+    let tier0 = tier0_module(fir);
+    let sites = fir.function(owner).map(|f| &f.sites).or_else(|| fir.law(owner).map(|l| &l.sites)).expect("owner");
+    let set = tier0.get(owner).expect("tier0 owner");
+    sites.iter().filter(|s| s.kind == kind).map(|s| set.contains(&s.id)).collect()
+}
+
+#[test]
+fn tier0_discharges_guarded_shift_counts() {
+    let fir = fir();
+    assert_eq!(proved(&fir, "holdsBuiltin", SiteKind::ShiftCount), vec![true]);
+    assert_eq!(proved(&fir, "holdsCustom", SiteKind::ShiftCount), vec![true], "`slot < 64` survives the widening cast");
+    assert_eq!(proved(&fir, "shiftAny", SiteKind::ShiftCount), vec![false], "an unguarded count stays unknown");
+}
+
+#[test]
+fn tier0_discharges_loop_bounded_slice_index_but_not_off_by_one() {
+    let fir = fir();
+    assert_eq!(proved(&fir, "strictest", SiteKind::SliceBounds), vec![true]);
+    assert_eq!(proved(&fir, "offByOne", SiteKind::SliceBounds), vec![false], "`sliceGet(s, i + 1)` is a real bug");
+}
+
+#[test]
+fn tier0_discharges_widening_casts_bounded_loops_and_requires() {
+    let fir = fir();
+    assert!(fir.function("widen").expect("widen").sites.is_empty(), "widening casts have no site at all");
+    assert_eq!(proved(&fir, "narrowed", SiteKind::CastOverflow), vec![false]);
+    assert_eq!(proved(&fir, "tenSteps", SiteKind::AddOverflow), vec![true], "10 trips of `+ 3` stay in range");
+    assert_eq!(proved(&fir, "guardedAdd", SiteKind::AddOverflow), vec![true], "`requires` bound the operands");
+    assert_eq!(proved(&fir, "addComm", SiteKind::AddOverflow), vec![true, true]);
+}
+
+#[test]
+fn tier0_never_proves_a_genuine_overflow() {
+    let fir = fir();
+    assert_eq!(proved(&fir, "bump", SiteKind::AddOverflow), vec![false], "`x + 1` on an unbounded Int");
+    assert_eq!(proved(&fir, "unbounded", SiteKind::AddOverflow), vec![false]);
+    assert_eq!(proved(&fir, "unbounded", SiteKind::Ensures), vec![false]);
+}
+
+#[test]
+fn tier0_whole_module_runs_in_microseconds() {
+    let fir = fir();
+    let start = Instant::now();
+    for _ in 0..100 {
+        let _ = tier0_module(&fir);
+    }
+    let per_run = start.elapsed().as_micros() / 100;
+    assert!(per_run < 20_000, "tier0 took {per_run} µs per module");
+}
+
+/// A mock executor: law `unbounded` traps with overflow at `a = 2147483647`.
+struct OverflowAtMax;
+
+impl CaseExecutor for OverflowAtMax {
+    fn run_law(&mut self, law: &str, words: &[i64]) -> ExecOutcome {
+        match (law, words) {
+            ("unbounded", [a]) if *a == i64::from(i32::MAX) => ExecOutcome::Fail { trap_code: Some(1), site_id: None },
+            _ => ExecOutcome::Pass,
+        }
+    }
+}
+
+#[test]
+fn prefilter_refutes_broken_law_with_shrunk_counterexample() {
+    let fir = fir();
+    let int32 = PropShape::Int(sal_core::IntWidth::Int32);
+    let laws = vec![PrefilterLaw { name: "unbounded".into(), params: vec![("a".into(), int32)] }];
+    let input = ProveInput { fir: &fir, skipped: &[], laws: &laws };
+    let report = prove_module(input, Some(&mut OverflowAtMax), &ProveOptions::default());
+    let site = fir.law("unbounded").expect("law").sites.iter().find(|s| s.kind == SiteKind::AddOverflow).expect("add site").id;
+    match report.verdict(&format!("unbounded#s{}", site.0)) {
+        Some(ObligationVerdict::Refuted { counterexample, replay_verified: true }) => assert_eq!(counterexample, "a = 2147483647"),
+        other => panic!("expected a refutation, got {other:?}\n{}", report.render_human()),
+    }
+    assert!(!report.is_ok());
+    assert!(report.soundness_errors.is_empty());
+    assert_eq!(report.verdict("holdsBuiltin#s0"), Some(&ObligationVerdict::Proved(TrustLevel::Tier0)));
+    assert!(report.render_ndjson().lines().all(|l| l.starts_with('{') && l.ends_with('}')));
+}

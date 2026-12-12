@@ -9,6 +9,10 @@ use sal_codegen::{
     LlvmBuildOptions, LlvmOptLevel, compile_module_llvm_object, compile_module_object,
     compile_module_wasm, lower_module_to_mir,
 };
+use sal_codegen::llvm::elide::elide_proved_contracts;
+use sal_mir::facts::ProvedFacts;
+use sal_prove::cache::hmac::hmac_load_key;
+use sal_prove::facts_sig::verify_signed_facts;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -26,10 +30,14 @@ struct BuildRequest {
     release: bool,
     size: bool,
     entries: Vec<String>,
+    /// `--proofs <facts>`: elide the contract checks `sal prove --emit-facts` proved.
+    proofs: Option<String>,
+    /// `--elide=smt`: also elide on two-solver SMT facts.
+    elide_smt: bool,
 }
 
 const BUILD_USAGE: &str =
-    "usage: sal build [--target native|wasm] [--release] [--size] [--entry <fn>]... <file.sal> -o <out_path>";
+    "usage: sal build [--target native|wasm] [--release] [--size] [--proofs <facts> [--elide=smt]] [--entry <fn>]... <file.sal> -o <out_path>";
 
 /// Parse `--entry <fn>` / `--entry=<fn>` at `args[idx]`; returns how many arguments were consumed.
 pub(crate) fn parse_entry_flag(args: &[String], idx: usize, entries: &mut Vec<String>) -> Result<usize, ExitCode> {
@@ -65,6 +73,7 @@ fn parse_cli_flags(args: &[String]) -> Result<BuildRequest, ExitCode> {
     let mut input: Option<String> = None;
     let mut out: Option<String> = None;
     let (mut release, mut size, mut entries) = (false, false, Vec::new());
+    let (mut proofs, mut elide_smt) = (None, false);
     let mut idx = 0;
 
     while idx < args.len() {
@@ -85,6 +94,16 @@ fn parse_cli_flags(args: &[String]) -> Result<BuildRequest, ExitCode> {
             idx += 2;
         } else if let Some(val) = arg.strip_prefix("--target=") {
             target = parse_target(val)?;
+            idx += 1;
+        } else if arg == "--proofs" {
+            let Some(val) = args.get(idx + 1) else {
+                eprintln!("error: `--proofs` requires a facts file (`sal prove --emit-facts`)");
+                return Err(ExitCode::FAILURE);
+            };
+            proofs = Some(val.clone());
+            idx += 2;
+        } else if arg == "--elide=smt" || arg == "--elide=certified" {
+            elide_smt = arg == "--elide=smt";
             idx += 1;
         } else if arg == "-o" || arg == "--out" {
             let Some(val) = args.get(idx + 1) else {
@@ -117,7 +136,11 @@ fn parse_cli_flags(args: &[String]) -> Result<BuildRequest, ExitCode> {
         eprintln!("error: `--release`, `--size`, and `--entry` are only supported for `--target native`");
         return Err(ExitCode::FAILURE);
     }
-    Ok(BuildRequest { target, input, out, release, size, entries })
+    if (proofs.is_some() || elide_smt) && !(release && target == BuildTarget::Native) {
+        eprintln!("error: `--proofs` and `--elide` need an LLVM `--release` / `--size` native build");
+        return Err(ExitCode::FAILURE);
+    }
+    Ok(BuildRequest { target, input, out, release, size, entries, proofs, elide_smt })
 }
 
 /// Write a native object to `out` and stage `libsal_rt.a` next to it when the object needs it.
@@ -165,10 +188,46 @@ fn emit_native_object(module: &sal_core::Module, out: &str, check_us: u128) -> E
     ExitCode::SUCCESS
 }
 
+// @sace-calls hmac_load_key
+// @sace-calls verify_signed_facts
+/// The proved facts of `--proofs`, after printing what they elide. An unreadable file is an
+/// error; a file whose HMAC does not verify under the per-user key (unsigned, tampered,
+/// forged, foreign, or from another prover build) is rejected whole: nothing is elided.
+fn load_proved_facts(cfg: &BuildRequest, module: &sal_core::Module) -> Result<Option<ProvedFacts>, ExitCode> {
+    let Some(path) = &cfg.proofs else { return Ok(None) };
+    let text = fs::read_to_string(path).map_err(|e| {
+        eprintln!("error reading proofs `{path}`: {e}");
+        ExitCode::FAILURE
+    })?;
+    let verified = hmac_load_key().map_err(|e| format!("no key to verify it: {e}")).and_then(|key| verify_signed_facts(&text, &key));
+    let facts = match verified {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("warning: proofs `{path}` failed facts signature verification ({e}): no contract check elided");
+            println!("  proved contract checks elided: none (facts signature verification failed)");
+            return Ok(None);
+        }
+    };
+    let roots: Vec<&str> = cfg.entries.iter().map(String::as_str).collect();
+    let (_, report) = elide_proved_contracts(module, &facts, (!roots.is_empty()).then_some(roots.as_slice()), cfg.elide_smt);
+    for n in &report.notes {
+        eprintln!("note: {n}");
+    }
+    println!("  proved contract checks elided: {}", if report.elided.is_empty() { "none".to_string() } else { report.elided.join(", ") });
+    Ok(Some(facts))
+}
+
+// @sace-calls load_proved_facts
 fn emit_llvm_object(module: &sal_core::Module, cfg: &BuildRequest, check_us: u128) -> ExitCode {
+    let proved_facts = match load_proved_facts(cfg, module) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
     let options = LlvmBuildOptions {
         opt: if cfg.size { LlvmOptLevel::Oz } else { LlvmOptLevel::O3 },
         entries: (!cfg.entries.is_empty()).then(|| cfg.entries.clone()),
+        proved_facts,
+        elide_smt: cfg.elide_smt,
     };
     let artifact = match compile_module_llvm_object(module, &options) {
         Ok(a) => a,

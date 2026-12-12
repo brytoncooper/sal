@@ -84,7 +84,7 @@ fn range_check_cases(label: &str, src: &str, cases: &[RangeCase]) {
     let dir = TempDir::new(label);
     let c_main = range_c_harness(cases);
     for opt in [LlvmOptLevel::O3, LlvmOptLevel::Oz] {
-        let art = compile_module_llvm_object(&module, &LlvmBuildOptions { opt, entries: None })
+        let art = compile_module_llvm_object(&module, &LlvmBuildOptions { opt, ..LlvmBuildOptions::default() })
             .unwrap_or_else(|e| panic!("{label}: LLVM {opt:?}: {e}"));
         let (obj, exe) = (dir.path().join(format!("{opt:?}.o")), dir.path().join(format!("{opt:?}")));
         fs::write(&obj, &art.object_bytes).expect("write object");

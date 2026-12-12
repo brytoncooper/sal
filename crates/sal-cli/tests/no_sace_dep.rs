@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Crates that must stay SACE-free (new crates are guarded automatically).
-const REQUIRED_GUARDED: &[&str] = &["sal-core", "sal-mir", "sal-prop", "sal-emit", "sal-native", "sal-codegen", "sal-cli"];
+const REQUIRED_GUARDED: &[&str] = &["sal-core", "sal-mir", "sal-prop", "sal-prove", "sal-emit", "sal-native", "sal-codegen", "sal-cli"];
 
 /// The only workspace crates allowed to depend on SACE.
 const SACE_ADAPTERS: &[&str] = &["sal-sace", "sal-burnin"];

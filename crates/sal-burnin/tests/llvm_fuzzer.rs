@@ -90,7 +90,7 @@ fn eval_jit_f64(module: &Module, entry: &str) -> Outcome {
 fn run_llvm_i64(module: &Module, entry: &str, rt: &RtLib, dir: &Path, idx: usize) -> Outcome {
     let art = compile_module_llvm_object(
         module,
-        &LlvmBuildOptions { opt: LlvmOptLevel::O3, entries: None },
+        &LlvmBuildOptions { opt: LlvmOptLevel::O3, entries: None, ..LlvmBuildOptions::default() },
     )
     .unwrap_or_else(|e| panic!("LLVM -O3 compile failed on case {idx}: {e}"));
     let needs_rt = art.needs_sal_runtime();
@@ -144,7 +144,7 @@ fn run_llvm_i64(module: &Module, entry: &str, rt: &RtLib, dir: &Path, idx: usize
 fn run_llvm_f64(module: &Module, entry: &str, dir: &Path, idx: usize) -> Outcome {
     let art = compile_module_llvm_object(
         module,
-        &LlvmBuildOptions { opt: LlvmOptLevel::O3, entries: None },
+        &LlvmBuildOptions { opt: LlvmOptLevel::O3, entries: None, ..LlvmBuildOptions::default() },
     )
     .unwrap_or_else(|e| panic!("LLVM -O3 float compile failed on case {idx}: {e}"));
     let obj = dir.join(format!("f{idx}.o"));

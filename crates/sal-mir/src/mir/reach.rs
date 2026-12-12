@@ -61,6 +61,44 @@ pub(super) fn resolve_entry<'k>(entry: &str, known: impl Fn(&str) -> Option<&'k 
     known(entry).or_else(|| demangle_symbol(entry).and_then(|name| known(&name)))
 }
 
+/// The functions an `--entry` list exports. An entry exports every function whose qualified
+/// name or native symbol ([`mangle_symbol`]) it spells, a superset of what
+/// [`retain_reachable_items`] keeps for it. The LLVM backend (`internal` linkage) and certified
+/// contract elision (`requires` checks) both decide "exported" through this one resolver, so
+/// they cannot disagree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryExports {
+    /// Exported function names (qualified `SAL-MIR` names).
+    pub exported: BTreeSet<String>,
+    /// Entries that name no function.
+    pub unresolved: Vec<String>,
+}
+
+impl EntryExports {
+    // @sace-calls mangle_symbol
+    /// Resolve `entries` against the function names `names`.
+    #[must_use]
+    pub fn from_entries<'n>(entries: &[&str], names: impl IntoIterator<Item = &'n str>) -> Self {
+        let names: Vec<&str> = names.into_iter().collect();
+        let mut out = Self::default();
+        for &entry in entries {
+            let hits: Vec<&str> = names.iter().copied().filter(|n| *n == entry || mangle_symbol(n) == entry).collect();
+            if hits.is_empty() {
+                out.unresolved.push(entry.to_string());
+            }
+            out.exported.extend(hits.into_iter().map(str::to_string));
+        }
+        out
+    }
+
+    /// `true` only when `name` is provably not exported: every entry resolved and none names
+    /// it (an unresolved entry makes every function count as exported, fail closed).
+    #[must_use]
+    pub fn fn_is_internal(&self, name: &str) -> bool {
+        self.unresolved.is_empty() && !self.exported.contains(name)
+    }
+}
+
 /// Return a namespace-resolved copy of `module` keeping only symbols (functions, externs,
 /// units, records, choices, interfaces) transitively reachable from `entries`. Tests are never
 /// entries and are dropped.

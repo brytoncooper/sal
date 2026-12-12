@@ -51,7 +51,7 @@ mod verify_own;
 pub use opt::{fold_constants, optimize_mir};
 pub use refs::body_slices_arrays;
 pub use sites::{ObligationSite, SiteId, SiteKind, SitePart, obligation_sites};
-pub use reach::{NS_PREFIX, demangle_symbol, extern_symbol, mangle_symbol, retain_reachable_items};
+pub use reach::{EntryExports, NS_PREFIX, demangle_symbol, extern_symbol, mangle_symbol, retain_reachable_items};
 pub use ty::ViewOp;
 pub use verify::verify_mir;
 

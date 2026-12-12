@@ -46,9 +46,15 @@ pub(crate) struct LawTally {
 }
 
 /// Runs laws through their JIT harnesses (the first native error is kept and reported).
-struct JitLawExecutor<'m> {
+pub(crate) struct JitLawExecutor<'m> {
     module: &'m LawHarnessModule,
     error: Option<String>,
+}
+
+impl<'m> JitLawExecutor<'m> {
+    pub(crate) const fn new(module: &'m LawHarnessModule) -> Self {
+        Self { module, error: None }
+    }
 }
 
 impl CaseExecutor for JitLawExecutor<'_> {

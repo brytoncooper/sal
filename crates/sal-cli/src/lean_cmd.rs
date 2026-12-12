@@ -162,7 +162,7 @@ fn lean_axioms_used(output: &str, marker: &str, ns: &str, theorems: &[String]) -
 }
 
 /// Laws `--entry` leaves out of the extraction (all of them are kept without entries).
-fn lean_skipped_laws(module: &Module, entries: &[String]) -> Vec<String> {
+pub(crate) fn lean_skipped_laws(module: &Module, entries: &[String]) -> Vec<String> {
     if entries.is_empty() {
         return Vec::new();
     }
@@ -206,6 +206,26 @@ fn lean_write_or_print(out: Option<&str>, source: &str) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+// @sace-calls lean_namespace
+// @sace-calls lean_axiom_marker
+// @sace-calls lean_prove
+/// Extracts `module` (tree-shaken to `entries`) to Lean and kernel-checks every obligation
+/// (`sal prove --lean`): the theorems proved (relative to the namespace) and the elapsed ms.
+/// All or nothing: one failing theorem makes `lean` reject the file.
+pub(crate) fn lean_kernel_theorems(module: &Module, input: &str, entries: &[String]) -> Result<(Vec<String>, u128), String> {
+    let ns = lean_namespace(input);
+    let marker = lean_axiom_marker();
+    let opts = LeanEmitOptions { namespace: ns.clone(), source: input.to_string(), allow_unproved: false, axiom_check: true, axiom_marker: marker.clone() };
+    let roots: Vec<&str> = entries.iter().map(String::as_str).collect();
+    let emitted = emit_lean_from_module(module, (!roots.is_empty()).then_some(roots.as_slice()), &opts).map_err(|e| e.to_string())?;
+    let scratch = std::env::temp_dir().join(format!("sal-prove-lean-{}", std::process::id()));
+    let file = scratch.join(format!("{ns}.lean"));
+    std::fs::create_dir_all(&scratch).and_then(|()| std::fs::write(&file, &emitted.source)).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    let result = lean_prove(&file, &ns, &marker, &emitted, LeanProveMode::Kernel);
+    let _ = std::fs::remove_dir_all(&scratch);
+    result.map(|(ms, _)| (emitted.theorems, ms))
 }
 
 /// `sal emit lean ...` (arguments after `lean`).

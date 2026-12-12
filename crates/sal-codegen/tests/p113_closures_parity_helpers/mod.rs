@@ -144,7 +144,7 @@ pub fn llvm(module: &Module, func: &str, width: Width, ks: &[i64], live: bool) -
     let archive = dir.path().join("libsal_rt.a");
     let flags = build_runtime_staticlib(&archive).unwrap_or_else(|e| panic!("runtime staticlib: {e}"));
     let runs = [LlvmOptLevel::O3, LlvmOptLevel::Oz].map(|opt| {
-        let art = compile_module_llvm_object(module, &LlvmBuildOptions { opt, entries: None }).unwrap_or_else(|e| panic!("LLVM {opt:?}: {e}"));
+        let art = compile_module_llvm_object(module, &LlvmBuildOptions { opt, entries: None, ..LlvmBuildOptions::default() }).unwrap_or_else(|e| panic!("LLVM {opt:?}: {e}"));
         let (obj, exe) = (dir.path().join(format!("{opt:?}.o")), dir.path().join(format!("{opt:?}")));
         fs::write(&obj, &art.object_bytes).unwrap_or_else(|e| panic!("write LLVM object: {e}"));
         link_c_harness_with_libs(&obj, &[archive.as_path()], &flags, &c_main(func, width, live), &exe)

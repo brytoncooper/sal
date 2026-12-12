@@ -25,6 +25,7 @@ mod bitwise;
 mod checked;
 mod compile;
 mod control;
+pub mod elide;
 mod expr;
 mod func;
 mod own;
@@ -36,7 +37,7 @@ mod view;
 
 pub use compile::{compile_mir_llvm_object, find_clang};
 
-use sal_mir::mir::{MirError, MirExpr, MirExprKind, MirModule, MirParam, MirStmt, MirType, ScalarRepr, extern_symbol, lower_module_to_mir, mangle_symbol};
+use sal_mir::mir::{EntryExports, MirError, MirExpr, MirExprKind, MirModule, MirParam, MirStmt, MirType, ScalarRepr, extern_symbol, lower_module_to_mir, mangle_symbol};
 use sal_core::ast::{Module, ParamMode};
 use sal_core::numeric::IntWidth;
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +85,11 @@ pub struct LlvmBuildOptions {
     pub opt: LlvmOptLevel,
     /// `--entry` roots for reachable-symbol tree-shaking (`None` keeps every function).
     pub entries: Option<Vec<String>>,
+    /// `sal prove --emit-facts` output: proved contract clauses are not checked at runtime
+    /// (see [`elide`]).
+    pub proved_facts: Option<sal_mir::facts::ProvedFacts>,
+    /// Also elide on two-solver SMT facts (`--elide=smt`), not only certified ones.
+    pub elide_smt: bool,
 }
 
 /// A native relocatable object compiled from `SAL-MIR` through LLVM.
@@ -111,10 +117,13 @@ pub fn emit_module_llvm_ir(module: &Module, entries: Option<&[&str]>) -> Result<
     emit_mir_llvm_ir_for_entries(&mir, LlvmOptLevel::O3, entries)
 }
 
-/// Lower, emit, and compile a checked module into a native object with `clang`.
+/// Lower, emit, and compile a checked module into a native object with `clang` (first dropping
+/// the contract checks `options.proved_facts` prove).
+// @sace-calls elide_proved_contracts
 pub fn compile_module_llvm_object(module: &Module, options: &LlvmBuildOptions) -> Result<LlvmArtifact, LlvmError> {
     let entries: Option<Vec<&str>> = options.entries.as_ref().map(|v| v.iter().map(String::as_str).collect());
-    let mir = lower_module_to_mir(module, entries.as_deref())?;
+    let elided = options.proved_facts.as_ref().map(|f| elide::elide_proved_contracts(module, f, entries.as_deref(), options.elide_smt).0);
+    let mir = lower_module_to_mir(elided.as_ref().unwrap_or(module), entries.as_deref())?;
     compile::compile_mir_llvm_object_for_entries(&mir, options.opt, entries.as_deref())
 }
 
@@ -341,9 +350,10 @@ pub fn emit_mir_llvm_ir(mir: &MirModule, opt: LlvmOptLevel) -> Result<String, Ll
 }
 
 // @sace-calls callable_symbol
+// @sace-calls from_entries
+// @sace-calls fn_is_internal
 // @sace-calls emit_function
 // @sace-calls ret_sig_llvm
-// @sace-calls mangle_symbol
 // @sace-calls module_fn_ranges
 // @sace-calls small_agg_ret
 // @sace-calls ll_inline_once
@@ -355,22 +365,14 @@ pub fn emit_mir_llvm_ir_for_entries(
     opt: LlvmOptLevel,
     entries: Option<&[&str]>,
 ) -> Result<String, LlvmError> {
-    let exported: Option<BTreeSet<String>> = entries.map(|roots| {
-        roots
-            .iter()
-            .flat_map(|r| [(*r).to_string(), mangle_symbol(r)])
-            .collect()
-    });
+    let exported = entries.map(|roots| EntryExports::from_entries(roots, mir.functions.iter().map(|f| f.name.as_str())));
     let fn_ranges = range::module_fn_ranges(mir);
     let mut st = ModState { unroll_fast_loops: opt == LlvmOptLevel::O3, ..ModState::default() };
     for ext in &mir.externs {
         let rsig = ret_sig_llvm(&ext.ret, true);
         st.declare(&callable_symbol(&ext.name, true), &rsig, &param_list(mir, &ext.params, &ext.ret, false, false));
     }
-    let is_internal = |name: &str| {
-        let sym = callable_symbol(name, false);
-        exported.as_ref().is_some_and(|set| !set.contains(name) && !set.contains(&sym))
-    };
+    let is_internal = |name: &str| exported.as_ref().is_some_and(|x| x.fn_is_internal(name));
     for f in mir.functions.iter().filter(|f| is_internal(&f.name)) {
         if let Some(shape) = small_ret::small_agg_ret(mir, &f.ret) {
             st.small_ret.insert(f.name.clone(), shape);

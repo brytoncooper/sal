@@ -109,11 +109,19 @@ impl SpecModule {
     }
 }
 
-/// `true` for the MIR name of a synthesized clause predicate (possibly namespaced).
+/// `true` for the MIR name of a synthesized clause predicate: a law predicate may sit in a
+/// namespace (`ns::__sal_law#..`), and a contract predicate embeds its function's qualified
+/// name (`__sal_requires#bank::fee#0`), so any `::` segment may carry the prefix (user names
+/// never contain `#`).
 #[must_use]
 pub fn is_spec_predicate(name: &str) -> bool {
-    let base = name.rsplit("::").next().unwrap_or(name);
-    base.starts_with(SPEC_REQUIRES_PREFIX) || base.starts_with(SPEC_ENSURES_PREFIX) || base.starts_with(SPEC_LAW_PREFIX)
+    name.split("::").any(|seg| seg.starts_with(SPEC_REQUIRES_PREFIX) || seg.starts_with(SPEC_ENSURES_PREFIX) || seg.starts_with(SPEC_LAW_PREFIX))
+}
+
+/// The `SAL-MIR` name of `sig`: monomorphized (namespace-resolved) declarations already carry
+/// their qualified name, which `SAL-MIR` keeps verbatim.
+fn spec_mir_name(sig: &FnSig) -> String {
+    if sig.name.contains("::") { sig.name.clone() } else { qualify(&sig.namespace, &sig.name) }
 }
 
 /// `true` when `law` is kept for `entries` (all laws without entries).
@@ -226,10 +234,13 @@ pub fn lower_module_to_spec_mir(module: &Module, entries: Option<&[&str]>) -> Re
 
 // @sace-calls spec_predicate_fn
 // @sace-calls spec_strip_old
-/// The clause predicates of `f` and its contract (`None` without clauses).
+// @sace-calls spec_mir_name
+/// The clause predicates of `f` and its contract (`None` without clauses). The contract key and
+/// every predicate name derive from the one `SAL-MIR` name of `f` (`__sal_requires#<fn>#<i>`),
+/// so namespaced functions keep their contracts.
 fn spec_predicates(f: &FnDecl) -> Result<(Vec<FnDecl>, Option<MirContract>), MirError> {
     let sig = &f.sig;
-    let function = qualify(&sig.namespace, &sig.name);
+    let function = spec_mir_name(sig);
     if f.contracts.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -257,17 +268,17 @@ fn spec_predicates(f: &FnDecl) -> Result<(Vec<FnDecl>, Option<MirContract>), Mir
     for clause in &f.contracts {
         let (pred, list) = match clause {
             ContractClause::Requires(e, _) => {
-                let name = format!("{SPEC_REQUIRES_PREFIX}{}#{}", sig.name, contract.requires.len());
+                let name = format!("{SPEC_REQUIRES_PREFIX}{function}#{}", contract.requires.len());
                 (spec_predicate_fn(sig, name, &sig.params, e.clone()), &mut contract.requires)
             }
             ContractClause::Ensures(e, _) => {
                 let mut e = e.clone();
                 spec_strip_old(&mut e, &renames).map_err(|m| spec_err(&function, m))?;
-                let name = format!("{SPEC_ENSURES_PREFIX}{}#{}", sig.name, contract.ensures.len());
+                let name = format!("{SPEC_ENSURES_PREFIX}{function}#{}", contract.ensures.len());
                 (spec_predicate_fn(sig, name, &ens_params, e), &mut contract.ensures)
             }
         };
-        list.push(qualify(&sig.namespace, &pred.sig.name));
+        list.push(spec_mir_name(&pred.sig));
         preds.push(pred);
     }
     Ok((preds, Some(contract)))
