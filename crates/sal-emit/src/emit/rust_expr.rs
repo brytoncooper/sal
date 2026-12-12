@@ -164,6 +164,7 @@ pub fn rs_expr(cx: &mut RsCx<'_>, e: &MirExpr) -> Result<String, EmitError> {
             let helper = rs_shift_helper(&mut cx.uses, if *left { "rotl" } else { "rotr" }, *w, *cw);
             Ok(format!("{helper}({}, {})", rs_expr(cx, value)?, rs_expr(cx, count)?))
         }
+        MirExprKind::PopCount(value) => Ok(format!("i64::from(({}).count_ones())", rs_expr(cx, value)?)),
         MirExprKind::View { op, args } => rs_view(cx, *op, args),
         MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => Err(unsupported(TARGET, "Own<T> boxes")),
     }

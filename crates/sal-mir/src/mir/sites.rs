@@ -227,6 +227,7 @@ pub(crate) fn site_expr_children(e: &MirExpr) -> Vec<&MirExpr> {
         MirExprKind::Field { base: a, .. }
         | MirExprKind::Unary { operand: a, .. }
         | MirExprKind::Cast(a)
+        | MirExprKind::PopCount(a)
         | MirExprKind::OwnNew(a)
         | MirExprKind::Unbox { boxed: a, .. }
         | MirExprKind::DeepClone(a) => vec![a],

@@ -3,7 +3,7 @@ import SAL.Extract.Rt.Core
 # `SalRt` unsigned integers
 
 Part of the `sal emit lean` runtime prelude (see `SAL.Extract.Rt`). Per width: the exact value
-(`val`), range test, the `Bool` check predicates of `FIR` (`addOk`, `divOk`, ...), total rotates,
+(`val`), range test, the `Bool` check predicates of `FIR` (`addOk`, `divOk`, ...), total rotates and `popCount`,
 and the checked operations (the check, then the total Lean operation; Lean's `IntN` `/` and
 `%` truncate toward zero like SAL). Shifts and rotates trap unless `0 <= count < width`.
 -/
@@ -22,6 +22,7 @@ def nonZeroU8 (b : UInt8) : Bool := decide (b ≠ 0)
 def divOkU8 (_a _b : UInt8) : Bool := true
 def rotlU8 (a : UInt8) (count : Nat) : UInt8 := UInt8.ofBitVec (a.toBitVec.rotateLeft count)
 def rotrU8 (a : UInt8) (count : Nat) : UInt8 := UInt8.ofBitVec (a.toBitVec.rotateRight count)
+def popcntU8 (a : UInt8) : Int64 := Int64.ofNat (popcntNat 8 a.toBitVec.toNat)
 def addU8 (a b : UInt8) : Except SalFault UInt8 := if addOkU8 a b then .ok (a + b) else .error .overflow
 def subU8 (a b : UInt8) : Except SalFault UInt8 := if subOkU8 a b then .ok (a - b) else .error .overflow
 def mulU8 (a b : UInt8) : Except SalFault UInt8 := if mulOkU8 a b then .ok (a * b) else .error .overflow
@@ -44,6 +45,7 @@ def nonZeroU16 (b : UInt16) : Bool := decide (b ≠ 0)
 def divOkU16 (_a _b : UInt16) : Bool := true
 def rotlU16 (a : UInt16) (count : Nat) : UInt16 := UInt16.ofBitVec (a.toBitVec.rotateLeft count)
 def rotrU16 (a : UInt16) (count : Nat) : UInt16 := UInt16.ofBitVec (a.toBitVec.rotateRight count)
+def popcntU16 (a : UInt16) : Int64 := Int64.ofNat (popcntNat 16 a.toBitVec.toNat)
 def addU16 (a b : UInt16) : Except SalFault UInt16 := if addOkU16 a b then .ok (a + b) else .error .overflow
 def subU16 (a b : UInt16) : Except SalFault UInt16 := if subOkU16 a b then .ok (a - b) else .error .overflow
 def mulU16 (a b : UInt16) : Except SalFault UInt16 := if mulOkU16 a b then .ok (a * b) else .error .overflow
@@ -66,6 +68,7 @@ def nonZeroU32 (b : UInt32) : Bool := decide (b ≠ 0)
 def divOkU32 (_a _b : UInt32) : Bool := true
 def rotlU32 (a : UInt32) (count : Nat) : UInt32 := UInt32.ofBitVec (a.toBitVec.rotateLeft count)
 def rotrU32 (a : UInt32) (count : Nat) : UInt32 := UInt32.ofBitVec (a.toBitVec.rotateRight count)
+def popcntU32 (a : UInt32) : Int64 := Int64.ofNat (popcntNat 32 a.toBitVec.toNat)
 def addU32 (a b : UInt32) : Except SalFault UInt32 := if addOkU32 a b then .ok (a + b) else .error .overflow
 def subU32 (a b : UInt32) : Except SalFault UInt32 := if subOkU32 a b then .ok (a - b) else .error .overflow
 def mulU32 (a b : UInt32) : Except SalFault UInt32 := if mulOkU32 a b then .ok (a * b) else .error .overflow
@@ -88,6 +91,7 @@ def nonZeroU64 (b : UInt64) : Bool := decide (b ≠ 0)
 def divOkU64 (_a _b : UInt64) : Bool := true
 def rotlU64 (a : UInt64) (count : Nat) : UInt64 := UInt64.ofBitVec (a.toBitVec.rotateLeft count)
 def rotrU64 (a : UInt64) (count : Nat) : UInt64 := UInt64.ofBitVec (a.toBitVec.rotateRight count)
+def popcntU64 (a : UInt64) : Int64 := Int64.ofNat (popcntNat 64 a.toBitVec.toNat)
 def addU64 (a b : UInt64) : Except SalFault UInt64 := if addOkU64 a b then .ok (a + b) else .error .overflow
 def subU64 (a b : UInt64) : Except SalFault UInt64 := if subOkU64 a b then .ok (a - b) else .error .overflow
 def mulU64 (a b : UInt64) : Except SalFault UInt64 := if mulOkU64 a b then .ok (a * b) else .error .overflow

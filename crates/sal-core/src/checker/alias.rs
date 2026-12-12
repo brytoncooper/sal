@@ -191,9 +191,7 @@ fn conflict_message(next: &PlaceAccess, prev: &PlaceAccess, sig_name: &str) -> S
 }
 
 /// Records `arg`'s accesses and reports overlaps with earlier arguments of the same call.
-// @sace-calls arg_accesses
-// @sace-calls conflict_message
-// @sace-calls conflicts_with
+// @sace-calls record_access_exempt
 pub(super) fn record_arg_access(
     checker: &mut FnChecker<'_>,
     sig_name: &str,
@@ -201,9 +199,46 @@ pub(super) fn record_arg_access(
     mode: ParamMode,
     tracker: &mut CallAliasTracker,
 ) {
+    record_access_exempt(checker, sig_name, arg, mode, 0, tracker);
+}
+
+/// Aliasing for a call that edits `target` after copying its `read` `operands` out
+/// (`arraySet`). With `copy_out`, plain reads in the operands may overlap the edited place
+/// itself; nested writes, closure `edit` captures and operand-vs-operand overlaps are still
+/// reported.
+// @sace-calls direct_accesses
+// @sace-calls record_access_exempt
+pub(super) fn record_copy_out_call(
+    checker: &mut FnChecker<'_>,
+    sig_name: &str,
+    target: &CallArg,
+    operands: [&CallArg; 2],
+    copy_out: bool,
+) {
+    // `arg_accesses` lists the direct accesses first, then the closure captures they carry.
+    let exempt = if copy_out { direct_accesses(checker, target, ParamMode::Edit).len() } else { 0 };
+    let mut tracker = CallAliasTracker::default();
+    record_access_exempt(checker, sig_name, target, ParamMode::Edit, 0, &mut tracker);
+    for arg in operands {
+        record_access_exempt(checker, sig_name, arg, ParamMode::Read, exempt, &mut tracker);
+    }
+}
+
+// @sace-calls arg_accesses
+// @sace-calls conflict_message
+// @sace-calls conflicts_with
+fn record_access_exempt(
+    checker: &mut FnChecker<'_>,
+    sig_name: &str,
+    arg: &CallArg,
+    mode: ParamMode,
+    exempt: usize,
+    tracker: &mut CallAliasTracker,
+) {
     let accesses = arg_accesses(checker, arg, mode);
     for next in &accesses {
-        if let Some(prev) = tracker.accesses.iter().find(|prev| prev.conflicts_with(next)) {
+        let skip = if next.mode == ParamMode::Read { exempt } else { 0 };
+        if let Some(prev) = tracker.accesses.iter().skip(skip).find(|prev| prev.conflicts_with(next)) {
             let message = conflict_message(next, prev, sig_name);
             checker.push(arg.span, message, None);
         }
@@ -229,11 +264,17 @@ impl FnChecker<'_> {
     // @sace-calls may_hold_fn
     pub(super) fn closure_edit_origins(&self, expr: &Expr) -> Vec<(String, u64)> {
         match expr {
+            // A captured closure's own `edit` captures travel with the literal: `g` calling `f`
+            // edits whatever `f` edit-captures, so `apply(big, g)` aliases like `apply(big, f)`.
             Expr::Closure { params, body, .. } => self
                 .captures_of(params, body)
                 .into_iter()
-                .filter(|(_, mode)| *mode == ParamMode::Edit)
-                .filter_map(|(name, _)| self.locals.get(&name).map(|b| (name, b.id)))
+                .filter_map(|(name, mode)| self.locals.get(&name).map(|b| (name, mode, b.id)))
+                .flat_map(|(name, mode, id)| {
+                    let own = (mode == ParamMode::Edit).then_some((name, id));
+                    let nested = self.closure_edits.get(&id).map(|e| e.origins.clone()).unwrap_or_default();
+                    own.into_iter().chain(nested)
+                })
                 .collect(),
             Expr::Var(name, _) => {
                 let edits = self.locals.get(name).and_then(|b| self.closure_edits.get(&b.id));

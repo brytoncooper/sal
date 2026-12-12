@@ -36,13 +36,16 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     }
 
     /// View operand `s` (its address) and the widened index `i`, trapping unless `i` is below
-    /// the view's length word `len_word`.
+    /// the view's length word `len_word`, or that word is negative (a malformed foreign view
+    /// whose `len = -1` would pass every unsigned index compare).
     fn view_index(&mut self, s: &MirExpr, i: &MirExpr, len_word: i32) -> Result<(Value, Value), JitError> {
         let addr = self.agg_ptr(s)?;
         let raw = self.scalar(i)?;
         let idx = self.widen_i64(raw, &i.ty);
         let len = self.load_word(addr, len_word * 8);
         let oob = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, len, 0);
+        let oob = self.b.ins().bor(oob, neg);
         self.trap_if(oob, TRAP_BOUNDS);
         Ok((addr, idx))
     }

@@ -67,6 +67,8 @@ pub enum TokenKind {
     LBracket, // [
     RBracket, // ]
     Comma,    // ,
+    /// `;` — only inside `[...]` (the repeated array literal `[value; count]`).
+    Semi,
     Colon,    // :
     Dot,      // .
     DotDot,     // ..

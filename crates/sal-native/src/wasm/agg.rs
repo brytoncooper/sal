@@ -23,11 +23,19 @@ impl WasmEmitter<'_> {
     // @sace-calls wasm_load_sext
     // @sace-calls wasm_mem_bytes
     /// Loads a `scalar` from `base + off` in its in-memory width: `Int8` / `Int16` sign-extend
-    /// (`i32.load8_s` / `i32.load16_s`), `Bool`s and unsigned narrow integers zero-extend.
+    /// (`i32.load8_s` / `i32.load16_s`), unsigned narrow integers zero-extend, and a `Bool`
+    /// byte is canonicalized (`i64.ne 0`, `i64.extend_i32_u`): the host may store any byte for
+    /// `true`.
     pub fn wasm_load_scalar(&mut self, scalar: WasmScalar, off: u32) {
         let bytes = wasm_mem_bytes(scalar);
         match scalar {
             WasmScalar::Int(IntWidth::Int8 | IntWidth::Int16) => self.code.wasm_load_sext(bytes, off),
+            WasmScalar::Bool => {
+                self.code.wasm_load_mem(wasm_val_type(scalar), bytes, off);
+                self.code.i64_const(0);
+                self.code.op(0x52);
+                self.code.op(0xAD);
+            }
             _ => self.code.wasm_load_mem(wasm_val_type(scalar), bytes, off),
         }
     }

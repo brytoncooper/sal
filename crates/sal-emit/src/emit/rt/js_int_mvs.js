@@ -67,6 +67,11 @@ function salRot(a, n, bits, signed, left) {
   const r = left ? (u << c) | (u >> ((b - c) % b)) : (u >> c) | (u << ((b - c) % b));
   return salWrap(r, bits, signed);
 }
+function salPopCount(a, bits) {
+  let u = BigInt.asUintN(bits, a), c = 0n;
+  while (u) { u &= u - 1n; c++; }
+  return c;
+}
 function salIndex(i, n) {
   if (i < 0n || i >= BigInt(n)) throw new RangeError("SAL array index out of bounds");
   return Number(i);

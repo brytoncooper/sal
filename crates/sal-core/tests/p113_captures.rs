@@ -311,10 +311,10 @@ fn private_types_cannot_leak_through_fn_signatures() {
 fn array_literals_consume_linear_rvalues() {
     let once_arr = TypeExpr::Array { elem: Box::new(fn_ty(&[], TypeExpr::unit(), &[], true)), size: 1 };
     let consume_t = closure(Vec::new(), TypeExpr::unit(), &[], vec![ret(Some(call("consume", vec![arg(TAKE, var("t"))])))]);
-    let packed = vec![ret(Some(Expr::ArrayLit { elements: vec![consume_t], span: SP }))];
+    let packed = vec![ret(Some(Expr::ArrayLit { elements: vec![consume_t], span: SP, repeat: None }))];
     assert_ok(func(sig("pack", vec![param(TAKE, "t", ty("Token"))], once_arr, &[]), packed));
     let tokens = TypeExpr::Array { elem: Box::new(ty("Token")), size: 1 };
-    let fresh = vec![ret(Some(Expr::ArrayLit { elements: vec![call("Token", vec![arg(READ, int(1))])], span: SP }))];
+    let fresh = vec![ret(Some(Expr::ArrayLit { elements: vec![call("Token", vec![arg(READ, int(1))])], span: SP, repeat: None }))];
     assert_ok(func(sig("mint", Vec::new(), tokens, &[]), fresh));
 }
 
@@ -374,7 +374,7 @@ fn let_bound_edit_closures_hold_their_captures_exclusively() {
     for mode in [READ, EDIT] {
         let add_v = closure(vec![param(mode, "v", ty("Int"))], TypeExpr::unit(), &[], vec![assign(var("n"), add(var("n"), int(1)))]);
         let found = case(vec![let_(false, "g", None, add_v), run(call("g", vec![arg(mode, var("n"))]))]);
-        assert!(has(&found, "MVS aliasing violation") || has(&found, "while slice `g` borrows it"), "{found:?}");
+        assert!(has(&found, "MVS aliasing violation") || has(&found, "while closure `g` captures it"), "{found:?}");
         assert!(has(&found, "MVS aliasing violation") || mode == EDIT, "{found:?}");
     }
 }

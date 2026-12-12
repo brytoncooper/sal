@@ -233,6 +233,7 @@ fn binary(op: BinOp, lhs: &MirExpr, rhs: &MirExpr, cx: &FnCx<'_>) -> Result<Stri
 // @sace-calls array_lit
 // @sace-calls array_get
 // @sace-calls rotate
+// @sace-calls kt_pop_count
 // @sace-calls view
 pub fn expr(e: &MirExpr, cx: &FnCx<'_>) -> Result<String, EmitError> {
     use super::{kotlin_call as call, kotlin_p111 as p111};
@@ -256,6 +257,7 @@ pub fn expr(e: &MirExpr, cx: &FnCx<'_>) -> Result<String, EmitError> {
         MirExprKind::ArrayLit(items) => p111::array_lit(items, &e.ty, cx)?,
         MirExprKind::ArrayGet { array, index } => p111::array_get(array, index, cx)?,
         MirExprKind::Rotate { left, value, count } => p111::rotate(*left, value, count, cx)?,
+        MirExprKind::PopCount(value) => p111::kt_pop_count(value, cx)?,
         MirExprKind::View { op, args } => p111::view(*op, args, cx)?,
         MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => {
             return Err(unsupported(TARGET, "Own<T> boxes need the SAL heap runtime"));

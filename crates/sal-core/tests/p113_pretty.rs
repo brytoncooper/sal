@@ -274,7 +274,7 @@ fn field_and_name_callees_are_grouped_and_reparse_as_indirect_calls() {
     let printed = pretty_print_module(&module);
     assert_eq!(printed, src);
     assert_eq!(parse_module(&printed).expect("reparse"), module);
-    let elements = Expr::ArrayLit { elements: vec![var("f")], span: S };
+    let elements = Expr::ArrayLit { elements: vec![var("f")], span: S, repeat: None };
     assert_eq!(format_expr(&call_expr(elements, vec![int(0)])), "([f])(0)");
     let old = Expr::Old { expr: Box::new(var("f")), span: S };
     assert_eq!(format_expr(&call_expr(old, vec![int(0)])), "old(f)(0)");

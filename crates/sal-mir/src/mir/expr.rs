@@ -92,6 +92,11 @@ impl FnLower<'_, '_> {
                 self.err("method calls and `?` are unsupported in SAL-MIR lowering")
             }
             Expr::If { .. } | Expr::Match { .. } => self.lower_branch_expr(e, hint),
+            // @sace-calls lower_array_repeat
+            Expr::ArrayLit { elements, repeat: Some(count), .. } => match elements.as_slice() {
+                [value] => self.lower_array_repeat(value, *count, hint),
+                _ => self.err("`[value; count]` holds exactly one value"),
+            },
             Expr::ArrayLit { elements, .. } => self.lower_array_lit(elements, hint),
             Expr::Closure { .. } | Expr::CallExpr { .. } => self.err("closures are unsupported in SAL-MIR lowering"),
         }

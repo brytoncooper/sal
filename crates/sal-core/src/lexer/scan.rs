@@ -352,6 +352,23 @@ fn lex_symbol_or_error(
     })
 }
 
+/// The innermost open delimiter before the cursor is `[`: a `;` there separates the value and
+/// count of `[value; count]`. Everywhere else SAL has no semicolons.
+fn inside_brackets(tokens: &[Token]) -> bool {
+    let mut depth = 0_usize;
+    for tok in tokens.iter().rev() {
+        match tok.kind {
+            TokenKind::RBracket | TokenKind::RParen => depth += 1,
+            TokenKind::LParen if depth == 0 => return false,
+            TokenKind::LBracket if depth == 0 => return true,
+            TokenKind::LParen | TokenKind::LBracket => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+// @sace-calls inside_brackets
 pub fn scan_tokens(src: &str) -> Result<Vec<Token>, LexError> {
     let mut cur = LexCursor {
         src,
@@ -391,6 +408,10 @@ pub fn scan_tokens(src: &str) -> Result<Vec<Token>, LexError> {
             lex_number(&mut cur, start_span)?
         } else if ch.is_ascii_alphabetic() || ch == '_' {
             lex_word(&mut cur, start_span)
+        } else if ch == ';' && inside_brackets(&tokens) {
+            cur.pos += 1;
+            cur.col += 1;
+            Token { kind: TokenKind::Semi, span: start_span }
         } else {
             let prev = tokens.iter().rev().map(|t: &Token| &t.kind).find(|k| **k != TokenKind::Newline);
             lex_symbol_or_error(&mut cur, start_span, prev)?

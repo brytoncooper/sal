@@ -102,8 +102,9 @@ fn render_expr_at(expr: &Expr, minimum: u8, before_less_than: bool) -> String {
         Expr::Old { expr, .. } => format!("old({})", render_expr(expr)),
         Expr::Try { expr, .. } => format!("try {}", unary_operand(expr)),
         Expr::If { .. } | Expr::Match { .. } | Expr::Closure { .. } => render_branch_expr(expr),
-        Expr::ArrayLit { elements, .. } => {
-            format!("[{}]", elements.iter().map(render_expr).collect::<Vec<_>>().join(", "))
+        Expr::ArrayLit { elements, repeat, .. } => {
+            let items = elements.iter().map(render_expr).collect::<Vec<_>>().join(", ");
+            repeat.map_or_else(|| format!("[{items}]"), |count| format!("[{items}; {count}]"))
         }
     }
 }

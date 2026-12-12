@@ -1,18 +1,21 @@
 //! Fixed-size array literals, index typing and `arraySet`.
 
 use super::FnChecker;
-use super::alias::record_arg_access;
-use super::calls::CallAliasTracker;
+use super::alias::record_copy_out_call;
+use super::closure_rules::holds_fn;
 use crate::ast::{CallArg, Expr, ParamMode, Span, TypeExpr};
 
 /// Index types accepted by `arrayGet` / `arraySet`.
 const INDEX_TYPES: [&str; 3] = ["Int", "Int32", "UInt32"];
 
-/// Types `[e0, e1, ...]` as `Array<T, N>`, using an expected `Array<T, N>` for the elements.
+/// Types `[e0, e1, ...]` (or `[value; count]`, `repeat = Some(count)`) as `Array<T, N>`,
+/// using an expected `Array<T, N>` for the elements.
+// @sace-calls check_repeat_elem
 pub(super) fn check_array_lit(
     checker: &mut FnChecker<'_>,
     elements: &[Expr],
     span: Span,
+    repeat: Option<usize>,
     expected: Option<&TypeExpr>,
 ) -> Option<TypeExpr> {
     let (hint, expected_size) = match expected {
@@ -60,17 +63,33 @@ pub(super) fn check_array_lit(
         checker.push(span, format!("array literal cannot hold borrowed view `{elem}` (it never escapes its owner)"), None);
         return None;
     }
-    if let Some(size) = expected_size
-        && size != elements.len()
-    {
-        checker.push(
-            span,
-            format!("array literal has {} element(s) but `Array<{elem}, {size}>` expects {size}", elements.len()),
-            None,
-        );
+    if repeat.is_some() && !check_repeat_elem(checker, &elem, span) {
         return None;
     }
-    ok.then(|| TypeExpr::Array { elem: Box::new(elem), size: elements.len() })
+    let len = repeat.unwrap_or(elements.len());
+    if let Some(size) = expected_size
+        && size != len
+    {
+        checker.push(span, format!("array literal has {len} element(s) but `Array<{elem}, {size}>` expects {size}"), None);
+        return None;
+    }
+    ok.then(|| TypeExpr::Array { elem: Box::new(elem), size: len })
+}
+
+/// `[value; count]` copies one evaluated `value` into every slot, so its type must be plain
+/// data: no heap handle (`String`, `Bytes`, containers, `Own`), no linear `must` value and no
+/// closure (each would be aliased `count` times).
+fn check_repeat_elem(checker: &mut FnChecker<'_>, elem: &TypeExpr, span: Span) -> bool {
+    let table = checker.table;
+    if table.holds_heap_handle(elem) || table.is_must_type(elem) || holds_fn(table, elem) {
+        checker.push(
+            span,
+            format!("`[value; count]` cannot repeat `{elem}`: it owns storage a copy would alias"),
+            Some("list the elements explicitly, or build the array with `arraySet` in a loop".to_string()),
+        );
+        return false;
+    }
+    true
 }
 
 /// Checks an `arrayGet` / `arraySet` index type: `Int` (`Int64`), `Int32` or `UInt32`.
@@ -116,15 +135,17 @@ pub(super) fn check_array_set(checker: &mut FnChecker<'_>, args: &[CallArg], spa
         ),
         _ => checker.push(array.span, "`arraySet` array must be a mutable variable or field", None),
     }
-    // Field-path MVS aliasing, exactly as for user calls: `arraySet(edit s.arr, s.idx, s.val)`
-    // is disjoint, while `arraySet(edit s.arr, arrayGet(s.arr, 0), 1)` aliases.
-    // @sace-calls record_arg_access
-    let mut tracker = CallAliasTracker::default();
-    record_arg_access(checker, "arraySet", array, ParamMode::Edit, &mut tracker);
-    for arg in [index, value] {
-        record_arg_access(checker, "arraySet", arg, ParamMode::Read, &mut tracker);
-    }
-    let arr_ty = checker.check_expr(&array.expr)?;
+    // Field-path MVS aliasing, as for user calls (`arraySet(edit s.arr, s.idx, s.val)` is
+    // disjoint), except that the index and a plain-data value are copied out *before* the
+    // store, so reading the edited array there is sequenced: `arraySet(edit s.c, i,
+    // arrayGet(s.c, i) + 1)`. Nested `edit`s and handle-holding elements still alias.
+    // @sace-calls record_copy_out_call
+    // @sace-calls holds_heap_handle
+    let arr_ty = checker.check_expr(&array.expr);
+    let copy_out = matches!(&arr_ty, Some(TypeExpr::Array { elem, .. })
+        if !checker.table.holds_heap_handle(elem) && !checker.table.is_must_type(elem) && !holds_fn(checker.table, elem));
+    record_copy_out_call(checker, "arraySet", array, [index, value], copy_out);
+    let arr_ty = arr_ty?;
     let TypeExpr::Array { elem, .. } = arr_ty else {
         checker.push(array.span, format!("`arraySet` expects fixed `Array<Item, size>`, got `{arr_ty}`"), None);
         return None;

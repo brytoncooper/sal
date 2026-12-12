@@ -145,10 +145,13 @@ pub enum Expr {
         arms: Vec<MatchArm>,
         span: Span,
     },
-    /// Fixed-size array literal `[e0, e1, ...]`.
+    /// Fixed-size array literal `[e0, e1, ...]`, or `[value; count]` when `repeat` is set:
+    /// `elements` then holds the single `value`, evaluated once and copied `count` times.
     ArrayLit {
         elements: Vec<Expr>,
         span: Span,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat: Option<usize>,
     },
     /// Anonymous checked closure: `function(a: T, ...) returns R [effects [...]] do ... end`.
     /// `ret_type` and `effects` are boxed so `Expr` stays 80 bytes (parser recursion depth).

@@ -23,6 +23,16 @@ pub fn bv_lit(v: i128, bits: u32) -> String {
     format!("(_ bv{m} {bits})")
 }
 
+/// `popCount` of the `bits`-wide term `a`: its zero-extended bits summed as a balanced tree
+/// of binary 64-bit `bvadd`s (depth `log2(bits)`).
+fn bv_popcount(a: &str, bits: u32) -> String {
+    let mut terms: Vec<String> = (0..bits).map(|i| format!("((_ zero_extend 63) ((_ extract {i} {i}) {a}))")).collect();
+    while terms.len() > 1 {
+        terms = terms.chunks(2).map(|p| if let [l, r] = p { format!("(bvadd {l} {r})") } else { p.concat() }).collect();
+    }
+    terms.concat()
+}
+
 fn bv_width(l: &Leaf) -> Result<IntWidth, EncodeError> {
     if let LeafSort::Int(w) = l.sort { Ok(w) } else { Err("bit-vector operand expected".into()) }
 }
@@ -103,6 +113,7 @@ fn bv_cmp(op: FirCmp, signed: bool, a: &str, b: &str) -> String {
 // @sace-calls bv_euclid
 // @sace-calls bv_cmp
 // @sace-calls bv_lit
+// @sace-calls bv_popcount
 #[allow(clippy::many_single_char_names)]
 fn bv_prim(op: FirPrim, args: &[Leaf], bugs: EncoderBugs) -> Result<String, EncodeError> {
     let t: Vec<&str> = args.iter().map(|l| l.term.as_str()).collect();
@@ -136,6 +147,7 @@ fn bv_prim(op: FirPrim, args: &[Leaf], bugs: EncoderBugs) -> Result<String, Enco
             let (first, second) = if matches!(op, FirPrim::RotL(_)) { ("bvshl", "bvlshr") } else { ("bvlshr", "bvshl") };
             format!("(bvor ({first} {a} {k}) ({second} {a} {back}))")
         }
+        (FirPrim::PopCount(w), [a]) => bv_popcount(a, w.bit_width()),
         (FirPrim::Cast { from, to }, [a]) if from.is_signed() == to.is_signed() || from.bit_width() != to.bit_width() => bv_resize(a, from, to.bit_width()),
         (FirPrim::Cast { .. }, [a]) => (*a).to_string(),
         (FirPrim::Cmp(c, Some(w)), [a, b]) => bv_cmp(c, w.is_signed(), a, b),

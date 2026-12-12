@@ -46,6 +46,20 @@ pub fn shift_helper(uses: &mut CUses, op: &str, w: IntWidth, cw: IntWidth) -> St
     name
 }
 
+/// Registers `sal_popcnt_{T}`: the set bits of `a`'s `T`-wide pattern as `int64_t` (never traps;
+/// clang/gcc recognize the clear-lowest-bit loop as one `popcnt` / `cnt`).
+// @sace-calls c_width_suffix
+// @sace-calls c_width_type
+// @sace-calls unsigned_of
+pub fn popcount_helper(uses: &mut CUses, w: IntWidth) -> String {
+    let name = format!("sal_popcnt_{}", c_width_suffix(w));
+    let (t, ut) = (c_width_type(w), c_width_type(unsigned_of(w)));
+    uses.p111_helpers.insert(format!(
+        "static inline int64_t {name}({t} a) {{ uint64_t u = ({ut})a; int64_t c = 0; while (u) {{ u &= u - 1; c++; }} return c; }}"
+    ));
+    name
+}
+
 /// Registers the index check for a count width: traps unless `0 <= i < n`.
 // @sace-calls c_width_suffix
 // @sace-calls c_width_type

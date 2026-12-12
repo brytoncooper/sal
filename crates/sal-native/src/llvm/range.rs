@@ -71,27 +71,55 @@ impl IntRange {
     }
 }
 
+/// `[0, 2^k - 1]` for the smallest `k` covering non-negative `v`: every `|` / `^` of values
+/// in `[0, v]` stays below the next power of two.
+fn ll_ones_cover(v: i128) -> i128 {
+    let bits = 128 - v.max(0).leading_zeros();
+    if bits >= 127 { i128::MAX } else { (1_i128 << bits) - 1 }
+}
+
+/// Truncating remainder (sign of the dividend, `|result| <= min(|l|, |divisor| - 1)`) by a
+/// divisor of magnitude at most `m + 1`; a non-negative dividend below the divisor is itself.
+fn ll_rem_range(l: IntRange, m: i128, min_divisor: i128) -> IntRange {
+    if l.lo >= 0 && l.hi < min_divisor {
+        return l;
+    }
+    let lo = if l.lo >= 0 { 0 } else { l.lo.max(-m) };
+    let hi = if l.hi <= 0 { 0 } else { l.hi.min(m) };
+    IntRange { lo, hi }
+}
+
 // @sace-calls mul
+// @sace-calls ll_ones_cover
+// @sace-calls ll_rem_range
 /// Exact range of `op` on operands in `l` / `r`, *before* any overflow check (`None`: unknown).
-/// `Div` / `Rem` / `>>` are only modelled where truncating, flooring, and Euclidean semantics
-/// agree (non-negative dividend or strictly positive divisor).
+/// `Div` is only modelled where truncating, flooring, and Euclidean semantics agree
+/// (non-negative dividend, positive divisor); `%` truncates like every backend (the result
+/// takes the dividend's sign), and `>>` is arithmetic on the exact value (logical for the
+/// always non-negative unsigned types), monotone in the value and toward `0` / `-1` in the
+/// count. Bitwise `&` / `|` / `^` never overflow.
 pub(super) fn binop_range(op: BinOp, l: IntRange, r: IntRange) -> Option<IntRange> {
     match op {
         BinOp::Add => Some(IntRange { lo: l.lo.checked_add(r.lo)?, hi: l.hi.checked_add(r.hi)? }),
         BinOp::Sub => Some(IntRange { lo: l.lo.checked_sub(r.hi)?, hi: l.hi.checked_sub(r.lo)? }),
         BinOp::Mul => l.mul(r),
         BinOp::Div if l.lo >= 0 && r.lo >= 1 => Some(IntRange { lo: l.lo / r.hi, hi: l.hi / r.lo }),
-        BinOp::Rem if r.lo >= 1 => {
-            let m = r.hi - 1;
-            Some(if l.lo >= 0 { IntRange { lo: 0, hi: l.hi.min(m) } } else { IntRange { lo: -m, hi: m } })
-        }
+        BinOp::Rem if r.lo >= 1 => Some(ll_rem_range(l, r.hi - 1, r.lo)),
+        BinOp::Rem if r.hi <= -1 => Some(ll_rem_range(l, r.lo.checked_neg()? - 1, r.hi.checked_neg()?)),
         BinOp::BitAnd => match (l.lo >= 0, r.lo >= 0) {
             (true, true) => Some(IntRange { lo: 0, hi: l.hi.min(r.hi) }),
             (true, false) => Some(IntRange { lo: 0, hi: l.hi }),
             (false, true) => Some(IntRange { lo: 0, hi: r.hi }),
             (false, false) => None,
         },
-        BinOp::Shr if l.lo >= 0 && r.lo >= 0 => Some(IntRange { lo: 0, hi: l.hi >> r.lo.min(127) }),
+        BinOp::BitOr if l.lo >= 0 && r.lo >= 0 => Some(IntRange { lo: l.lo.max(r.lo), hi: ll_ones_cover(l.hi.max(r.hi)) }),
+        BinOp::BitXor if l.lo >= 0 && r.lo >= 0 => Some(IntRange { lo: 0, hi: ll_ones_cover(l.hi.max(r.hi)) }),
+        BinOp::Shr if r.lo >= 0 => {
+            let (few, many) = (r.lo.min(127), r.hi.min(127));
+            let lo = if l.lo >= 0 { l.lo >> many } else { l.lo >> few };
+            let hi = if l.hi >= 0 { l.hi >> few } else { l.hi >> many };
+            Some(IntRange { lo, hi })
+        }
         _ => None,
     }
 }
@@ -114,6 +142,7 @@ pub(super) fn range_visit_expr<'m>(e: &'m MirExpr, f: &mut dyn FnMut(Touch<'m>))
         MirExprKind::Field { base: x, .. }
         | MirExprKind::Unary { operand: x, .. }
         | MirExprKind::Cast(x)
+        | MirExprKind::PopCount(x)
         | MirExprKind::OwnNew(x)
         | MirExprKind::Unbox { boxed: x, .. }
         | MirExprKind::DeepClone(x) => range_visit_expr(x, f),
@@ -264,6 +293,7 @@ impl<'a> RangeCx<'a> {
             MirExprKind::Zero => Some(IntRange::exact(0)),
             MirExprKind::Local(name) => env.get(name).copied(),
             MirExprKind::Cast(inner) => self.eval(inner, env),
+            MirExprKind::PopCount(x) => x.ty.int_width().map(|xw| IntRange { lo: 0, hi: i128::from(xw.bit_width()) }),
             MirExprKind::Call { callee, .. } => self.fns.get(callee).copied(),
             MirExprKind::Binary { op, lhs, rhs } => {
                 self.eval(lhs, env).zip(self.eval(rhs, env)).and_then(|(l, r)| binop_range(*op, l, r))

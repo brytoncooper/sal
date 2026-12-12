@@ -8,18 +8,49 @@
 
 use super::LlvmError;
 use super::func::FnEmitter;
-use sal_mir::mir::{MirExpr, MirPlace, MirType, TRAP_OVERFLOW};
+use sal_mir::mir::{MirExpr, MirExprKind, MirPlace, MirType, TRAP_OVERFLOW};
 use sal_core::numeric::IntWidth;
 
+/// Array literals with at least this many identical literal / local slots (`[v; N]` lowers to
+/// one) fill through a single `memset` (all-zero bits) or IR loop, not a store per slot.
+const UNIFORM_FILL_MIN: usize = 4;
+
+/// The one literal or local every slot of `elems` repeats, if it is long enough to fill.
+fn ll_uniform_slot(elems: &[MirExpr]) -> Option<&MirExpr> {
+    let (first, rest) = elems.split_first()?;
+    let atom = matches!(
+        first.kind,
+        MirExprKind::Int(_) | MirExprKind::Float(_) | MirExprKind::Bool(_) | MirExprKind::Zero | MirExprKind::Local(_)
+    );
+    (atom && elems.len() >= UNIFORM_FILL_MIN && rest.iter().all(|e| e == first)).then_some(first)
+}
+
+/// `e` is all-zero bits (`0`, `false`, `+0.0` or `Zero`).
+fn ll_zero_bits(e: &MirExpr) -> bool {
+    match e.kind {
+        MirExprKind::Int(v) => v == 0,
+        MirExprKind::Bool(b) => !b,
+        MirExprKind::Float(f) => f.to_bits() == 0,
+        MirExprKind::Zero => true,
+        _ => false,
+    }
+}
+
 impl FnEmitter<'_> {
-    /// Bounds-checked address of element `index` (of type `index_ty`) in the array at `base`.
-    pub(super) fn elem_addr(&mut self, base: &str, arr_ty: &MirType, index: &str, index_ty: &MirType) -> Result<String, LlvmError> {
+    // @sace-calls expr_range
+    /// Bounds-checked address of element `index` (the lowered `index_expr`) in the array at
+    /// `base`. The check is skipped when the range analysis proves `0 <= index < len` (a
+    /// mask `x & 31`, a remainder of a non-negative value, a shifted or `for`-bounded index).
+    pub(super) fn elem_addr(&mut self, base: &str, arr_ty: &MirType, index: &str, index_expr: &MirExpr) -> Result<String, LlvmError> {
         let MirType::Array(elem, len) = arr_ty else {
             return self.err(format!("element access on non-array {arr_ty:?}"));
         };
-        let idx = self.widen_i64(index, index_ty);
-        let oob = self.assign(&format!("icmp uge i64 {idx}, {len}"));
-        self.trap_if(&oob, TRAP_OVERFLOW);
+        let idx = self.widen_i64(index, &index_expr.ty);
+        let len_i = i128::try_from(*len).unwrap_or(i128::MAX);
+        if !self.expr_range(index_expr).is_some_and(|r| r.lo >= 0 && r.hi < len_i) {
+            let oob = self.assign(&format!("icmp uge i64 {idx}, {len}"));
+            self.trap_if(&oob, TRAP_OVERFLOW);
+        }
         let stride = self.mir.size_of(elem);
         Ok(self.assign(&format!("getelementptr inbounds [{stride} x i8], ptr {base}, i64 {idx}")))
     }
@@ -29,7 +60,7 @@ impl FnEmitter<'_> {
     pub(super) fn array_get_addr(&mut self, array: &MirExpr, index: &MirExpr) -> Result<String, LlvmError> {
         let base = self.agg_ptr(array)?;
         let i = self.scalar(index)?;
-        self.elem_addr(&base, &array.ty, &i, &index.ty)
+        self.elem_addr(&base, &array.ty, &i, index)
     }
 
     // @sace-calls elem_addr
@@ -47,7 +78,7 @@ impl FnEmitter<'_> {
             self.scalar(value)?
         };
         let (base, ty) = self.place_addr(place)?;
-        let at = self.elem_addr(&base, &ty, &i, &index.ty)?;
+        let at = self.elem_addr(&base, &ty, &i, index)?;
         if elem.is_aggregate() {
             self.memcpy(&at, &staged, elem);
         } else {
@@ -57,10 +88,20 @@ impl FnEmitter<'_> {
     }
 
     /// Materialize `[e0, e1, ...]` (of type `arr_ty`) element by element into `dst`.
+    // @sace-calls ll_uniform_slot
+    // @sace-calls ll_zero_bits
+    // @sace-calls fill_array
     pub(super) fn array_lit_into(&mut self, elems: &[MirExpr], arr_ty: &MirType, dst: &str) -> Result<(), LlvmError> {
         let MirType::Array(elem, _) = arr_ty else {
             return self.err(format!("array literal typed as {arr_ty:?}"));
         };
+        if let Some(slot) = ll_uniform_slot(elems) {
+            if ll_zero_bits(slot) {
+                self.zero_into(dst, arr_ty);
+                return Ok(());
+            }
+            return self.fill_array(slot, elem, elems.len(), dst);
+        }
         let stride = self.mir.size_of(elem);
         let mut offset = 0u32;
         for e in elems {
@@ -68,6 +109,29 @@ impl FnEmitter<'_> {
             self.store_value(elem, e, &at)?;
             offset = offset.saturating_add(stride);
         }
+        Ok(())
+    }
+
+    /// Store the literal / local `value` into each of the `len` slots at `dst` (an IR loop the
+    /// optimizer turns into a splat or vector stores).
+    fn fill_array(&mut self, value: &MirExpr, elem: &MirType, len: usize, dst: &str) -> Result<(), LlvmError> {
+        let idx_ty = MirType::Int(IntWidth::Int64);
+        let slot = self.alloca(&idx_ty);
+        self.store(&idx_ty, "0", &slot);
+        let (head, body, exit) = (self.label("fillarr"), self.label("fillelem"), self.label("filledarr"));
+        self.emit(&format!("br label %{head}"));
+        self.start_block(&head);
+        let i = self.load(&idx_ty, &slot);
+        let more = self.assign(&format!("icmp ult i64 {i}, {len}"));
+        self.emit(&format!("br i1 {more}, label %{body}, label %{exit}"));
+        self.start_block(&body);
+        let stride = self.mir.size_of(elem);
+        let at = self.assign(&format!("getelementptr inbounds [{stride} x i8], ptr {dst}, i64 {i}"));
+        self.store_value(elem, value, &at)?;
+        let next = self.assign(&format!("add nuw i64 {i}, 1"));
+        self.store(&idx_ty, &next, &slot);
+        self.emit(&format!("br label %{head}"));
+        self.start_block(&exit);
         Ok(())
     }
 

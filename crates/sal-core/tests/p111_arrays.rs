@@ -73,6 +73,8 @@ fn array_set_requires_a_mutable_edit_array_and_matching_value() {
     check_err("function f() returns Int\n  var xs = [1, 2, 3]\n  arraySet(edit xs, 1, true)\n  return 0\nend\n", "`arraySet` value expects `Int`, got `Bool`");
     check_err("function f() returns Int\n  var xs = [1, 2, 3]\n  arraySet(edit xs, 1)\n  return 0\nend\n", "`arraySet` expects 3 argument(s), got 2");
     check_err("function f() returns Int\n  var n = 1\n  arraySet(edit n, 0, 1)\n  return 0\nend\n", "`arraySet` expects fixed `Array<Item, size>`, got `Int`");
-    check_err("function f() returns Int\n  var xs = [1, 2, 3]\n  arraySet(edit xs, arrayGet(xs, 0), 1)\n  return 0\nend\n", "MVS aliasing violation: `xs`");
+    // Plain reads of the edited array are copied out first (`arraySet(edit xs, arrayGet(xs,
+    // 0), 1)` checks); a nested `edit` of it is still a real alias.
+    check_err("function g(edit xs: Array<Int, 3>) returns Int\n  return 0\nend\nfunction f() returns Int\n  var xs = [1, 2, 3]\n  arraySet(edit xs, g(edit xs), 1)\n  return 0\nend\n", "MVS aliasing violation: `xs`");
     check_err("function f() returns Int\n  var xs = [1, 2, 3]\n  let n: Int = arraySet(edit xs, 0, 1)\n  return n\nend\n", "declared `Int`, got `Unit`");
 }

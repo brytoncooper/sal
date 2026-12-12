@@ -137,6 +137,10 @@ impl<'a, M: ClifModule> FnLowerer<'a, '_, '_, M> {
             } else if p.ty.is_aggregate() || p.mode == ParamMode::Edit {
                 Local::Mem(Addr::Ptr(incoming))
             } else {
+                // A C caller may pass any word for `true` (`2`, `256`): canonicalize to 0 / 1,
+                // or `not b`, `b == true`, a byte store and an exhaustive `match` disagree.
+                // @sace-calls jit_canonical_bool
+                let incoming = if p.ty == MirType::Bool { self.jit_canonical_bool(incoming) } else { incoming };
                 let var = self.b.declare_var(scalar_type(&p.ty));
                 self.b.def_var(var, incoming);
                 Local::Var(var)
@@ -183,9 +187,11 @@ impl<'a, M: ClifModule> FnLowerer<'a, '_, '_, M> {
 
     // @sace-calls clif_uload
     // @sace-calls clif_mem_bytes
-    /// Load a scalar of type `ty` from its in-memory width (a `Bool` byte is zero-extended).
+    // @sace-calls jit_canonical_bool
+    /// Load a scalar `ty` at its memory width; a `Bool` byte (any value from C) becomes `!= 0`.
     pub fn load(&mut self, ty: &MirType, ptr: Value) -> Value {
-        self.clif_uload(scalar_type(ty), clif_mem_bytes(ty), ptr, 0)
+        let v = self.clif_uload(scalar_type(ty), clif_mem_bytes(ty), ptr, 0);
+        if *ty == MirType::Bool { self.jit_canonical_bool(v) } else { v }
     }
 
     pub fn load_word(&mut self, ptr: Value, offset: i32) -> Value {
@@ -432,5 +438,12 @@ impl<'a, M: ClifModule> FnLowerer<'a, '_, '_, M> {
     /// `true` iff integer `v` is non-zero, as an `i8` flag.
     pub fn is_nonzero(&mut self, v: Value) -> Value {
         self.b.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
+    }
+
+    // @sace-calls is_nonzero
+    /// A `Bool` word from foreign code (`!= 0`) as the canonical `i64` 0 / 1.
+    pub fn jit_canonical_bool(&mut self, v: Value) -> Value {
+        let nz = self.is_nonzero(v);
+        self.b.ins().uextend(types::I64, nz)
     }
 }

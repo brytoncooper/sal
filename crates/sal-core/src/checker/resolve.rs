@@ -98,7 +98,7 @@ fn is_builtin_name(name: &str) -> bool {
         || matches!(
             name,
             "Some" | "None" | "Ok" | "Err" | "Own" | "Slice" | "StrSlice"
-                | "arrayGet" | "arraySet" | "arrayLength" | "rotateLeft" | "rotateRight" | "assert" | "assertEq"
+                | "arrayGet" | "arraySet" | "arrayLength" | "rotateLeft" | "rotateRight" | "popCount" | "assert" | "assertEq"
         )
 }
 

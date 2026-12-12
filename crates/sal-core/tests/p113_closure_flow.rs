@@ -241,7 +241,7 @@ fn fn_subtyping_reaches_constructor_fields_and_array_literals() {
     assert!(msgs.is_empty(), "{msgs:?}");
 
     let array = |elem: TypeExpr| {
-        let lit = Expr::ArrayLit { elements: vec![pure(), io()], span: SP };
+        let lit = Expr::ArrayLit { elements: vec![pure(), io()], span: SP, repeat: None };
         let body = vec![let_(false, "fs", Some(TypeExpr::Array { elem: Box::new(elem), size: 2 }), lit), ret(None)];
         messages(vec![emit(), func(sig("arr", Vec::new(), TypeExpr::unit(), &[]), body)])
     };

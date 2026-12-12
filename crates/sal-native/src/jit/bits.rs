@@ -72,4 +72,14 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
         let c = self.checked_count(c, &count.ty, w)?;
         Ok(if left { self.b.ins().rotl(v, c) } else { self.b.ins().rotr(v, c) })
     }
+
+    /// `popCount`: Cranelift `popcnt` at the value width, zero-extended to the `I64` result.
+    pub fn jit_pop_count(&mut self, value: &MirExpr) -> Result<Value, JitError> {
+        let MirType::Int(w) = value.ty else {
+            return self.err(format!("popCount of non-integer {:?}", value.ty));
+        };
+        let v = self.scalar(value)?;
+        let n = self.b.ins().popcnt(v);
+        Ok(if w.bit_width() == 64 { n } else { self.b.ins().uextend(scalar_type(&MirType::Int(IntWidth::Int64)), n) })
+    }
 }

@@ -158,7 +158,7 @@ fn read_captures_copy_values_into_higher_order_functions() {
         let_("scale", scale),
         // Value capture: the closure keeps `k == 3`.
         assign("k", lit(100)),
-        let_("ys", call("map", vec![Expr::ArrayLit { elements: (1..=4).map(lit).collect(), span: S }, var("scale")])),
+        let_("ys", call("map", vec![Expr::ArrayLit { elements: (1..=4).map(lit).collect(), span: S, repeat: None }, var("scale")])),
         ret(bin(BinOp::Add, bin(BinOp::Add, call("apply", vec![var("scale"), lit(14)]), call("fold", vec![var("ys"), lit(0), add])), var("k"))),
     ];
     assert_eq!(value(higher_order(), body), EvalValue::Int(42 + 30 + 100));
@@ -278,7 +278,7 @@ fn escaped_closures_in_containers_cannot_write_into_an_unrelated_frame() {
     // The victim keeps `x == 999`; the escaped closure counts its own private `x` from 0.
     let untouched = EvalValue::Int(999 * 10 + 1);
     let array = TypeExpr::Array { elem: Box::new(thunk(false)), size: 1 };
-    let in_array = vec![ret(Expr::ArrayLit { elements: vec![var("f")], span: S })];
+    let in_array = vec![ret(Expr::ArrayLit { elements: vec![var("f")], span: S, repeat: None })];
     assert_eq!(escape_case(array, in_array, call("arrayGet", vec![var("held"), lit(0)])), untouched);
     let list = generic("List", vec![thunk(false)]);
     let new_list = Expr::Call { callee: "listNew".into(), args: Vec::new(), span: S, type_args: vec![thunk(false)] };
@@ -321,7 +321,7 @@ fn single_use_state_is_shared_by_every_copy_of_a_closure() {
     let seven = || closure(Vec::new(), int(), vec![ret(lit(7))]);
     let held = TypeExpr::Array { elem: Box::new(thunk(true)), size: 1 };
     let first = || call_expr(call("arrayGet", vec![var("arr"), lit(0)]), Vec::new());
-    let stored = || bind(false, "arr", Some(held.clone()), Expr::ArrayLit { elements: vec![seven()], span: S });
+    let stored = || bind(false, "arr", Some(held.clone()), Expr::ArrayLit { elements: vec![seven()], span: S, repeat: None });
     assert_eq!(run(Vec::new(), vec![stored(), ret(first())], 10_000), EvalOutcome::Value(EvalValue::Int(7)));
     let twice = vec![stored(), let_("a", first()), ret(bin(BinOp::Add, var("a"), first()))];
     assert_eq!(run(Vec::new(), twice.clone(), 10_000), trap);

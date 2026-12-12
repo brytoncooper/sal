@@ -119,7 +119,7 @@ impl<'m> FnCx<'m> {
             }
             Expr::Try { expr, span } => self.try_expr(expr, *span, exp),
             Expr::If { .. } | Expr::Match { .. } => self.branch_expr(e, exp),
-            Expr::ArrayLit { elements, span } => self.array_lit(elements, *span, exp),
+            Expr::ArrayLit { elements, span, repeat } => self.array_lit(elements, *span, *repeat, exp),
             Expr::Closure { .. } | Expr::CallExpr { .. } => self.closure_expr(e, exp),
         }
     }
@@ -386,7 +386,7 @@ impl<'m> FnCx<'m> {
     // @sace-calls err
     // @sace-calls expr
     // @sace-calls new
-    fn array_lit(&mut self, elements: &[Expr], span: Span, exp: Option<&TypeExpr>) -> MonoResult<Typed> {
+    fn array_lit(&mut self, elements: &[Expr], span: Span, repeat: Option<usize>, exp: Option<&TypeExpr>) -> MonoResult<Typed> {
         let mut elem = match exp {
             Some(TypeExpr::Array { elem, .. }) => Some(elem.as_ref().clone()),
             _ => None,
@@ -400,6 +400,7 @@ impl<'m> FnCx<'m> {
             out.push(x);
         }
         let elem = elem.ok_or_else(|| self.err("cannot type an empty array literal"))?;
-        Ok((Expr::ArrayLit { elements: out, span }, TypeExpr::Array { elem: Box::new(canon(&elem)), size: elements.len() }))
+        let size = repeat.unwrap_or(elements.len());
+        Ok((Expr::ArrayLit { elements: out, span, repeat }, TypeExpr::Array { elem: Box::new(canon(&elem)), size }))
     }
 }

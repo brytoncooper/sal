@@ -5,7 +5,8 @@
 //! negative and too-large counts and traps with `TRAP_OVERFLOW`. A `UInt32` count for a narrower
 //! or wider value is range-checked in `i32` first, then `trunc` / `zext`-ed to the value width.
 //! `>>` is `ashr` for signed and `lshr` for unsigned values; rotates use the
-//! `llvm.fshl.iN(v, v, c)` / `llvm.fshr.iN(v, v, c)` funnel-shift intrinsics.
+//! `llvm.fshl.iN(v, v, c)` / `llvm.fshr.iN(v, v, c)` funnel-shift intrinsics, and `popCount`
+//! uses `llvm.ctpop.iN` (never traps; the count is zero-extended to the `i64` result).
 //!
 //! Shifted-out bits are discarded (no overflow trap), matching the interpreter and
 //! `SAL-MIR` constant folding, which never folds an out-of-range count. The count guard is
@@ -74,5 +75,18 @@ impl FnEmitter<'_> {
         let intrinsic = format!("llvm.{}.{vt}", if left { "fshl" } else { "fshr" });
         self.st.declare(&intrinsic, vt, &format!("{vt}, {vt}, {vt}"));
         Ok(self.assign(&format!("call {vt} @\"{intrinsic}\"({vt} {v}, {vt} {v}, {vt} {c})")))
+    }
+
+    /// `popCount` through `llvm.ctpop.iN` (one `CNT` / `POPCNT`), zero-extended to `i64`.
+    pub(super) fn ll_pop_count(&mut self, value: &MirExpr) -> Result<String, LlvmError> {
+        if !matches!(value.ty, MirType::Int(_)) {
+            return self.err(format!("popCount of non-integer {:?}", value.ty));
+        }
+        let v = self.scalar(value)?;
+        let vt = llvm_ty(&value.ty);
+        let intrinsic = format!("llvm.ctpop.{vt}");
+        self.st.declare(&intrinsic, vt, vt);
+        let n = self.assign(&format!("call {vt} @\"{intrinsic}\"({vt} {v})"));
+        Ok(if vt == "i64" { n } else { self.assign(&format!("zext {vt} {n} to i64")) })
     }
 }

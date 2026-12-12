@@ -43,8 +43,11 @@ fn p1_1_edit_arguments_must_be_local_places() {
 fn p1_2_array_set_uses_field_path_aliasing() {
     let rec = "record S\n  arr: Array<Int, 3>\n  idx: Int\n  val: Int\nend\n";
     check_ok(&format!("{rec}function f(edit s: S) returns Unit\n  arraySet(edit s.arr, s.idx, s.val)\n  return Unit\nend\n"));
-    check_err(&format!("{rec}function f(edit s: S) returns Unit\n  arraySet(edit s.arr, arrayGet(s.arr, 0), 1)\n  return Unit\nend\n"), "MVS aliasing violation: `s.arr`");
-    check_err(&format!("{rec}function f(edit s: S) returns Unit\n  arraySet(edit s.arr, 0, s.arr)\n  return Unit\nend\n"), "MVS aliasing violation: `s.arr`");
+    // The index and a plain-data value are copied out before the store, so reading the
+    // edited array there is sequenced; a nested `edit` of an overlapping place still aliases.
+    check_ok(&format!("{rec}function f(edit s: S) returns Unit\n  arraySet(edit s.arr, arrayGet(s.arr, 0), arrayGet(s.arr, 1) + 1)\n  return Unit\nend\n"));
+    check_err(&format!("{rec}function f(edit s: S) returns Unit\n  arraySet(edit s.arr, 0, s.arr)\n  return Unit\nend\n"), "`arraySet` value expects `Int`");
+    check_err(&format!("{rec}function g(edit s: S) returns Int\n  return 0\nend\nfunction f(edit s: S) returns Unit\n  arraySet(edit s.arr, 0, g(edit s))\n  return Unit\nend\n"), "MVS aliasing violation: `s`");
 }
 
 #[test]

@@ -10,6 +10,7 @@ pub(super) fn expr_children(e: &MirExpr) -> Vec<&MirExpr> {
         MirExprKind::Field { base: inner, .. }
         | MirExprKind::Unary { operand: inner, .. }
         | MirExprKind::Cast(inner)
+        | MirExprKind::PopCount(inner)
         | MirExprKind::OwnNew(inner)
         | MirExprKind::DeepClone(inner)
         | MirExprKind::Unbox { boxed: inner, .. } => vec![inner],
@@ -32,6 +33,7 @@ pub(super) fn expr_children_mut(e: &mut MirExpr) -> Vec<&mut MirExpr> {
         MirExprKind::Field { base: inner, .. }
         | MirExprKind::Unary { operand: inner, .. }
         | MirExprKind::Cast(inner)
+        | MirExprKind::PopCount(inner)
         | MirExprKind::OwnNew(inner)
         | MirExprKind::DeepClone(inner)
         | MirExprKind::Unbox { boxed: inner, .. } => vec![inner],
@@ -179,6 +181,29 @@ pub fn body_slices_arrays(body: &[MirStmt]) -> bool {
         let (exprs, bodies) = stmt_parts(s);
         exprs.into_iter().any(expr_slices_array) || bodies.into_iter().any(body_slices_arrays)
     })
+}
+
+// @sace-calls body_slices_lists
+/// `true` if any function of `module` takes an `asSlice` view of a `List`: otherwise every
+/// `Slice<T>` this module creates is array-backed (`list == 0`), and a backend need not link
+/// the runtime's list reads behind `sliceGet`.
+pub fn module_slices_lists(module: &MirModule) -> bool {
+    module.functions.iter().any(|f| body_slices_lists(&f.body))
+}
+
+// @sace-calls stmt_parts
+// @sace-calls expr_slices_list
+fn body_slices_lists(body: &[MirStmt]) -> bool {
+    body.iter().any(|s| {
+        let (exprs, bodies) = stmt_parts(s);
+        exprs.into_iter().any(expr_slices_list) || bodies.into_iter().any(body_slices_lists)
+    })
+}
+
+// @sace-calls expr_children
+fn expr_slices_list(e: &MirExpr) -> bool {
+    let sliced = matches!(&e.kind, MirExprKind::View { op: ViewOp::AsSlice, args } if args.first().is_some_and(|a| !matches!(a.ty, MirType::Array(..))));
+    sliced || expr_children(e).into_iter().any(expr_slices_list)
 }
 
 // @sace-calls expr_children

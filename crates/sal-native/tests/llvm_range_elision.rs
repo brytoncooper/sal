@@ -299,22 +299,78 @@ const ONCE_SAL: &str = "\
 function once(n: Int) returns Int\n  var acc = 0\n  for i in 0..n\n    acc = acc + i\n  end\n  return acc\nend\n\
 function flat(x: Int) returns Int\n  return x * 3\nend\n\
 function twice(n: Int) returns Int\n  var acc = 0\n  while acc < n\n    acc = acc + 2\n  end\n  return acc\nend\n\
+function four(n: Int) returns Int\n  var acc = 1\n  while acc < n\n    acc = acc * 2\n  end\n  return acc\nend\n\
+function shared(n: Int) returns Int\n  var acc = 0\n  for i in 0..n\n    acc = acc + i * i\n  end\n  return acc\nend\n\
 function down(n: Int) returns Int\n  for i in 0..n\n    if i == 3\n      return root(n - 1)\n    end\n  end\n  return 0\nend\n\
-function root(x: Int) returns Int\n  return once(x) + flat(x) + twice(x) + twice(x + 1) + down(x)\nend\n";
+function root(x: Int) returns Int\n  return once(x) + flat(x) + twice(x) + twice(x + 1) + down(x) + shared(x) + four(x) + four(x + 1)\nend\n\
+function other(x: Int) returns Int\n  return shared(x + 2) + four(x) + four(x + 3)\nend\n";
 
 #[test]
-fn called_once_loop_helpers_are_always_inlined_at_o3() {
+fn few_call_site_loop_helpers_are_always_inlined_at_o3() {
     let module = check_sal(ONCE_SAL);
-    let ir = emit_module_llvm_ir(&module, Some(&["root"][..])).expect("emit ONCE_SAL");
+    let entries = Some(&["root", "other"][..]);
+    let ir = emit_module_llvm_ir(&module, entries).expect("emit ONCE_SAL");
     let head = |name: &str| range_fn_ir(&ir, name).lines().next().unwrap_or_default().to_string();
-    assert!(head("once").contains("internal") && head("once").contains("alwaysinline"), "{ir}");
-    for name in ["flat", "twice", "down", "root"] {
-        assert!(!head(name).contains("alwaysinline"), "{name}: loop-free, two call sites, recursion, or an entry:\n{ir}");
+    // One site, two sites in one caller, and one site in each of two exports (the
+    // multi-export cliff) are all force-inlined.
+    for name in ["once", "twice", "shared"] {
+        assert!(head(name).contains("internal") && head(name).contains("alwaysinline"), "{name}:\n{ir}");
     }
-    let mir = lower_module_to_mir(&module, Some(&["root"][..])).expect("lower ONCE_SAL");
-    let oz = sal_native::llvm::emit_mir_llvm_ir_for_entries(&mir, LlvmOptLevel::Oz, Some(&["root"][..])).expect("emit -Oz");
-    assert!(!oz.contains("alwaysinline"), "`--size` leaves inlining to LLVM:\n{oz}");
+    for name in ["flat", "four", "down", "root", "other"] {
+        assert!(!head(name).contains("alwaysinline"), "{name}: loop-free, four call sites, recursion, or an entry:\n{ir}");
+    }
+    let mir = lower_module_to_mir(&module, entries).expect("lower ONCE_SAL");
+    let oz = sal_native::llvm::emit_mir_llvm_ir_for_entries(&mir, LlvmOptLevel::Oz, entries).expect("emit -Oz");
+    let oz_head = |name: &str| range_fn_ir(&oz, name).lines().next().unwrap_or_default().to_string();
+    // `--size` force-inlines only tiny loop-free helpers, whose call sequence (by-pointer
+    // aggregates, a call, a reload) outweighs their body; loops stay out of line.
+    assert!(oz_head("flat").contains("alwaysinline"), "tiny accessor inlined at -Oz:\n{oz}");
+    for name in ["once", "twice", "shared", "four", "down", "root", "other"] {
+        assert!(!oz_head(name).contains("alwaysinline"), "{name}: a loop, recursion, or an entry at -Oz:\n{oz}");
+    }
     assert!(!emit_module_llvm_ir(&module, None).expect("emit").contains("alwaysinline"), "exported helpers stay callable");
+}
+
+const MASK_SAL: &str = "\
+function table() returns Array<Int, 32>\n  var t = [0; 32]\n  for i in 0..32\n    arraySet(edit t, i, i * 3)\n  end\n  return t\nend\n\
+function maskGet(x: Int) returns Int\n  return arrayGet(table(), x & 31)\nend\n\
+function orGet(x: Int) returns Int\n  return arrayGet(table(), (x & 15) | 16)\nend\n\
+function xorGet(x: Int) returns Int\n  return arrayGet(table(), (x & 15) ^ ((x >> 4) & 16))\nend\n\
+function shrGet(x: Int) returns Int\n  return arrayGet(table(), (x & 0x7FFFFFFFFFFFFFFF) >> 58)\nend\n\
+function signedShr(x: Int) returns Int\n  return arrayGet(table(), (x >> 59) + 16)\nend\n\
+function remMasked(x: Int) returns Int\n  return arrayGet(table(), (x & 1023) % 32)\nend\n\
+function remAny(x: Int) returns Int\n  return arrayGet(table(), x % 32)\nend\n\
+function bitTooHigh(x: Int) returns Int\n  return arrayGet(table(), x & 32)\nend\n\
+function orTooHigh(x: Int) returns Int\n  return arrayGet(table(), (x & 31) | 32)\nend\n";
+
+#[test]
+fn masks_shifts_and_remainders_bound_indices_but_out_of_range_masks_still_trap() {
+    let ir = emit_module_llvm_ir(&check_sal(MASK_SAL), None).expect("emit MASK_SAL");
+    for name in ["maskGet", "orGet", "xorGet", "shrGet", "signedShr", "remMasked"] {
+        let f = range_fn_ir(&ir, name);
+        assert!(!f.contains("icmp uge"), "{name}: the index range is inside 0..32:\n{f}");
+    }
+    // `x % 32` may be negative, `x & 32` may be 32 and `| 32` always is: the trap stays.
+    for name in ["remAny", "bitTooHigh", "orTooHigh"] {
+        let f = range_fn_ir(&ir, name);
+        assert!(f.contains("icmp uge i64"), "{name} must keep its bounds trap:\n{f}");
+    }
+    let cases: &[RangeCase] = &[
+        ("maskGet", &[-1], RangeOutcome::V(93)),
+        ("orGet", &[0], RangeOutcome::V(48)),
+        ("xorGet", &[0x1F], RangeOutcome::V(45)),
+        ("xorGet", &[-1], RangeOutcome::V(93)),
+        ("shrGet", &[-1], RangeOutcome::V(93)),
+        ("signedShr", &[i64::MIN], RangeOutcome::V(0)),
+        ("signedShr", &[i64::MAX], RangeOutcome::V(93)),
+        ("remMasked", &[1000], RangeOutcome::V(24)),
+        ("remAny", &[33], RangeOutcome::V(3)),
+        ("remAny", &[-1], RangeOutcome::Trap),
+        ("bitTooHigh", &[31], RangeOutcome::V(0)),
+        ("bitTooHigh", &[32], RangeOutcome::Trap),
+        ("orTooHigh", &[0], RangeOutcome::Trap),
+    ];
+    range_check_cases("range_masks", MASK_SAL, cases);
 }
 
 const AFFINE_SAL: &str = "\

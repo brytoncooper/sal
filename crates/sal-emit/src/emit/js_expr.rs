@@ -291,6 +291,10 @@ pub(super) fn expr(e: &MirExpr, m: &MirModule) -> Result<String, EmitError> {
             let w = e.ty.int_width().ok_or_else(|| unsupported(TARGET, format!("rotate on `{:?}`", e.ty)))?;
             format!("salRot({}, {}, {}, {}, {left})", expr(value, m)?, expr(count, m)?, w.bit_width(), w.is_signed())
         }
+        MirExprKind::PopCount(value) => {
+            let w = value.ty.int_width().ok_or_else(|| unsupported(TARGET, format!("popCount on `{:?}`", value.ty)))?;
+            format!("salPopCount({}, {})", expr(value, m)?, w.bit_width())
+        }
         MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => return Err(unsupported(TARGET, "Own<T> boxes")),
     })
 }

@@ -18,7 +18,7 @@ Look up SAL syntax, types, and CLI commands. A `.sal` file is a text projection.
 | Branch or loop | `if … else if … else … end`, `while … end` |
 | Match exhaustively | `match … case Applied(fee) … else … end` |
 | Compare and combine | `==` `!=` `<` `<=` `>` `>=` · `and` `or` `not` |
-| Work with bits | `&` `\|` `^` `~` `<<` `>>` on integer types. Use `and`, `or`, and `not` for `Bool`. |
+| Work with bits | `&` `\|` `^` `~` `<<` `>>` on integer types. Use `and`, `or`, and `not` for `Bool`. `rotateLeft(x, n)` / `rotateRight(x, n)` trap unless `0 <= n < width`. `popCount(x)` counts the set bits of `x`'s own width as an `Int` (`popCount(-1 as Int8) == 8`). It never traps and compiles to one `CNT` / `POPCNT`. |
 | Compute and convert | `+` `-` `*` `/` `%` where supported by the type · `value as Int8` · `20 Cents` |
 | Declare effects | Omit the clause or use `effects none` for purity. Declare effects with `effects [alloc, io, log, net, hw, ffi]`. Printing builtins use `io`. |
 | State contracts | Put Boolean `requires` and `ensures` clauses before `do`. Use `old(expression)` in `ensures` for the entry value. |
@@ -40,7 +40,8 @@ Look up SAL syntax, types, and CLI commands. A `.sal` file is a text projection.
 | Leave a loop | `break` and `continue` inside `while` or `for`. They cannot abandon an unconsumed `must` value. |
 | Branch to a value | `let sign = if x > 0`, then `1` / `else` / `-1` / `end`. `match` also works as a value. Each branch's last line is its value. Expression `if` needs `else`, and all branches share one type. |
 | Build an array | `let xs = [1, 2, 3]` or `let ys: Array<UInt8, 2> = [250, 5]`. Literals need at least one element and the declared size. |
-| Read or write an element | `arrayGet(xs, index)` and `arraySet(edit xs, index, value)`. Indices can be `Int`, `Int32`, or `UInt32`. Out-of-range access traps. |
+| Repeat one value | `var counts = [0; 128]` or `[blank; 8]` builds `Array<T, N>` from one value evaluated once. `N` is a positive integer literal of at most 65536. The value must be plain data, so `String`, `Bytes`, containers, `Own`, `must` values, and closures are rejected. Native code fills zero values with one `memset`. |
+| Read or write an element | `arrayGet(xs, index)` and `arraySet(edit xs, index, value)`. Indices can be `Int`, `Int32`, or `UInt32`. Out-of-range access traps. The index and value are read before the store, so `arraySet(edit s.counts, i, arrayGet(s.counts, i) + 1)` is allowed for plain-data elements. |
 | Edit disjoint fields | `move(edit bank.low, edit bank.high, 5)` is allowed. Overlapping paths such as `bank` and `bank.low` still conflict. `take` moves only whole variables. |
 | Group names | `namespace bank.core … end`. Blocks nest. Refer to members from outside as `bank::core::open`, `bank::core::Account`, or `bank::core::Outcome::Applied`. |
 | Hide a declaration | Prefix an item with `private` so only its namespace can use it. Items are `public` by default. |

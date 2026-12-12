@@ -9,6 +9,7 @@
 
 use super::FnChecker;
 use super::branch_expr::walk_branch_expr;
+use super::closure_rules::holds_fn;
 use super::exprs::collect_expr_root_vars;
 use crate::ast::{CallArg, Expr, FnSig, Span, TypeExpr};
 use std::collections::BTreeSet;
@@ -146,19 +147,24 @@ impl<'a> FnChecker<'a> {
         let Some(root_id) = self.locals.get(root).map(|b| b.id) else { return };
         let aliases = self.handle_alias_closure(root_id);
         let hit = |origins: &[(String, u64)]| origins.iter().any(|(_, id)| aliases.contains(id));
+        // A closure lands here when it captures `root` (by `edit` or as a borrow): name it as one.
         let blocker = self
             .slice_borrows
             .iter()
             .find_map(|(slice_id, borrow)| {
-                let live = self.locals.get(&borrow.name).is_some_and(|b| b.id == *slice_id);
-                (live && hit(&borrow.origins)).then(|| format!("slice `{}`", borrow.name))
+                let b = self.locals.get(&borrow.name).filter(|b| b.id == *slice_id && hit(&borrow.origins))?;
+                Some(if holds_fn(self.table, &b.ty) {
+                    (format!("closure `{}` captures it", borrow.name), "the closure")
+                } else {
+                    (format!("slice `{}` borrows it", borrow.name), "the slice")
+                })
             })
-            .or_else(|| hit(&self.temp_borrows).then(|| "a slice argument of this call".to_string()));
-        if let Some(view) = blocker {
+            .or_else(|| hit(&self.temp_borrows).then(|| ("a slice argument of this call borrows it".to_string(), "the slice")));
+        if let Some((view, what)) = blocker {
             self.push(
                 span,
-                format!("cannot {action} `{root}` while {view} borrows it"),
-                Some(format!("finish using the slice (end its block) before changing `{root}`")),
+                format!("cannot {action} `{root}` while {view}"),
+                Some(format!("finish using {what} (end its block) before changing `{root}`")),
             );
         }
     }

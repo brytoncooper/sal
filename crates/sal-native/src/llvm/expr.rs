@@ -32,6 +32,7 @@ impl FnEmitter<'_> {
     // @sace-calls expr_range
     // @sace-calls fits
     // @sace-calls rotate
+    // @sace-calls ll_pop_count
     // @sace-calls array_get_addr
     // @sace-calls bytes_literal
     // @sace-calls own_scalar
@@ -67,6 +68,7 @@ impl FnEmitter<'_> {
             }
             MirExprKind::Unary { op, operand } => self.unary(*op, operand),
             MirExprKind::Rotate { left, value, count } => self.rotate(*left, value, count),
+            MirExprKind::PopCount(value) => self.ll_pop_count(value),
             MirExprKind::ArrayGet { array, index } => {
                 let addr = self.array_get_addr(array, index)?;
                 Ok(self.load(&e.ty, &addr))

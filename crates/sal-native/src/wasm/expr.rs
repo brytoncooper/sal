@@ -26,6 +26,7 @@ impl WasmEmitter<'_> {
     // @sace-calls emit_local
     // @sace-calls emit_array_get
     // @sace-calls emit_rotate
+    // @sace-calls emit_pop_count
     // @sace-calls emit_view_scalar
     // @sace-calls emit_call
     // @sace-calls heap_fail
@@ -72,6 +73,7 @@ impl WasmEmitter<'_> {
                 emit_checked_wasm_cast(self, src, scalar);
             }
             MirExprKind::Rotate { left, value, count } => return self.emit_rotate(*left, value, count),
+            MirExprKind::PopCount(value) => return self.emit_pop_count(value),
             MirExprKind::Call { callee, args } => {
                 if self.emit_call(callee, args, None)?.is_none() {
                     self.code.i64_const(0);

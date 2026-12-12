@@ -46,7 +46,7 @@ pub(super) struct FnEmitter<'a> {
 pub(super) struct LlFnAttrs {
     /// `define internal` (never exported).
     pub internal: bool,
-    /// `alwaysinline`: an `internal` helper with exactly one call site.
+    /// `alwaysinline` (see [`super::inline::ll_force_inline`]).
     pub inline_once: bool,
 }
 
@@ -204,11 +204,19 @@ impl FnEmitter<'_> {
     }
 
     // @sace-calls ll_mem_ty
-    /// Load a scalar of type `ty` from its in-memory width (a `Bool` byte is zero-extended).
+    /// Load a scalar of type `ty` from its in-memory width. A `Bool` byte is canonicalized
+    /// (`!= 0`): C may store any byte for `true` in a record, array or `edit` slot.
     pub fn load(&mut self, ty: &MirType, addr: &str) -> String {
         let (val, mem) = (llvm_ty(ty), ll_mem_ty(ty));
         let v = self.assign(&format!("load {mem}, ptr {addr}, align {}", scalar_bytes(ty)));
-        if val == mem { v } else { self.assign(&format!("zext {mem} {v} to {val}")) }
+        if val == mem {
+            return v;
+        }
+        if *ty == MirType::Bool {
+            let nz = self.assign(&format!("icmp ne {mem} {v}, 0"));
+            return self.assign(&format!("zext i1 {nz} to {val}"));
+        }
+        self.assign(&format!("zext {mem} {v} to {val}"))
     }
 
     /// Branch to the shared `@.sal.trap(code)` block when the `i1` value `cond` is true.

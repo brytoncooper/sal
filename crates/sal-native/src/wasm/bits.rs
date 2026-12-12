@@ -141,4 +141,23 @@ impl WasmEmitter<'_> {
         emit_narrow_mask(&mut self.code, width);
         Ok(WasmScalar::Int(width))
     }
+
+    // @sace-calls emit_int_operand
+    /// `popCount(v)`: `i64.popcnt`, or `i32.popcnt` (after masking a sign-extended 8/16-bit
+    /// value to its width) widened with `i64.extend_i32_u`.
+    pub fn emit_pop_count(&mut self, value: &MirExpr) -> Result<WasmScalar, WasmError> {
+        let width = self.emit_int_operand(value, "popCount")?;
+        let bits = width.bit_width();
+        if bits == 64 {
+            self.code.op(0x7B);
+        } else {
+            if bits < 32 {
+                self.code.i32_const((1_i32 << bits) - 1);
+                self.code.op(0x71);
+            }
+            self.code.op(0x69);
+            self.code.op(0xAD);
+        }
+        Ok(WasmScalar::Int(IntWidth::Int64))
+    }
 }

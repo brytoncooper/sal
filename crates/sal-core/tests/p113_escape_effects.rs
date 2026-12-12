@@ -260,7 +260,7 @@ fn local_borrowing_closures_lock_their_captures_and_forwarding_is_polymorphic() 
     let assign = Stmt::Assign { target: var("x"), value: Expr::IntLit(5, SP), span: SP };
     let body = vec![let_fn("f", thunk(), closure(Vec::new(), ty("Int"), &[], bump_body())), assign, ret(Expr::IntLit(0, SP))];
     let msgs = messages(vec![func(sig("lock", edit_x(), ty("Int"), &[]), body)]);
-    assert!(mentions(&msgs, "cannot assign to `x` while slice `f` borrows it"), "{msgs:?}");
+    assert!(mentions(&msgs, "cannot assign to `x` while closure `f` captures it"), "{msgs:?}");
 
     // Forwarding one's own callback parameter is charged where the callback is created.
     let io_cb = fn_ty(vec![(ParamMode::Read, ty("Int"))], ty("Int"), &["io"], false);

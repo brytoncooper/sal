@@ -63,6 +63,18 @@ pub fn bitwise(op: BinOp, lhs: &MirExpr, rhs: &MirExpr, ty: &MirType, cx: &FnCx<
     Ok(format!("{wide}.{}()", kt_to_method(*w)))
 }
 
+/// `popCount`: the set bits of the value's `bits`-wide pattern as a `Long` (never traps).
+pub fn kt_pop_count(value: &MirExpr, cx: &FnCx<'_>) -> Result<String, EmitError> {
+    let MirType::Int(w) = value.ty else {
+        return Err(unsupported(TARGET, format!("popCount of `{:?}`", value.ty)));
+    };
+    let v = expr(value, cx)?;
+    Ok(match w.bit_width() {
+        64 => format!("({v}).toLong().countOneBits().toLong()"),
+        bits => format!("(({v}).toLong() and 0x{:X}L).countOneBits().toLong()", (1_u64 << bits) - 1),
+    })
+}
+
 /// `rotateLeft` / `rotateRight` (the count traps outside `0..bits`).
 pub fn rotate(left: bool, value: &MirExpr, count: &MirExpr, cx: &FnCx<'_>) -> Result<String, EmitError> {
     let MirType::Int(w) = value.ty else {

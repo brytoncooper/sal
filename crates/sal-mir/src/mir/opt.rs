@@ -124,6 +124,7 @@ fn fold_stmt(stmt: MirStmt, out: &mut Vec<MirStmt>) {
 // @sace-calls fold_unary
 // @sace-calls fold_bitwise
 // @sace-calls fold_rotate
+// @sace-calls fold_popcount
 // @sace-calls expr_children_mut
 fn fold_expr(e: &mut MirExpr) {
     expr_children_mut(e).into_iter().for_each(fold_expr);
@@ -131,6 +132,7 @@ fn fold_expr(e: &mut MirExpr) {
         MirExprKind::Unary { op, operand } => fold_unary(*op, operand),
         MirExprKind::Binary { op, lhs, rhs } if op.is_bitwise() => fold_bitwise(*op, lhs, rhs),
         MirExprKind::Rotate { left, value, count } => fold_rotate(*left, value, count),
+        MirExprKind::PopCount(value) => fold_popcount(value),
         MirExprKind::Binary { op, lhs, rhs } => fold_binary(*op, lhs, rhs),
         MirExprKind::Cast(inner) => fold_cast(inner, &e.ty),
         _ => None,
@@ -280,6 +282,12 @@ fn fold_rotate(left: bool, value: &MirExpr, count: &MirExpr) -> Option<MirExprKi
         (_, false) => (bits >> n) | (bits << (width - n)),
     };
     Some(MirExprKind::Int(from_bits(rotated, w)))
+}
+
+/// `popCount` of a constant: the set bits of its two's-complement `w`-bit pattern.
+fn fold_popcount(value: &MirExpr) -> Option<MirExprKind> {
+    let (MirExprKind::Int(a), MirType::Int(w)) = (&value.kind, &value.ty) else { return None };
+    w.in_range(*a).then(|| MirExprKind::Int(i128::from(to_bits(*a, *w).count_ones())))
 }
 
 // @sace-calls fold_constants

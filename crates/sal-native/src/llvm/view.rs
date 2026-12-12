@@ -8,6 +8,11 @@
 //! `0 <= start <= stop <= len` (checked before the new length is computed); element reads trap
 //! unless `0 <= i < len` (one unsigned compare of the widened index), all with `TRAP_OVERFLOW`
 //! like array bounds.
+//!
+//! When no function of the module slices a `List` (`ModState::list_slices` is false), every
+//! view the module builds is array-backed: `sliceGet` reads the element directly and a foreign
+//! list-backed view (a C caller's `list != 0`) traps in place, so the object references neither
+//! `sal_rt_list_get` nor `sal_rt_take_arith_error` and links without `libsal_rt.a`.
 
 use super::LlvmError;
 use super::func::FnEmitter;
@@ -49,7 +54,9 @@ impl FnEmitter<'_> {
 
     // @sace-calls view_index_proved
     /// View operand `s` (its address) and the widened index `i`, trapping unless `i` is below
-    /// the view's length word `len_word` (unless an enclosing loop bound already proves it).
+    /// the view's length word `len_word` (unless an enclosing loop bound already proves it) or
+    /// that word is negative: a malformed foreign view with `len = -1` would otherwise pass
+    /// every unsigned index compare, on both the zero-runtime and the list-enabled paths.
     fn view_index(&mut self, s: &MirExpr, i: &MirExpr, len_word: u32) -> Result<(String, String), LlvmError> {
         let addr = self.agg_ptr(s)?;
         let raw = self.scalar(i)?;
@@ -58,6 +65,8 @@ impl FnEmitter<'_> {
             let at = self.gep(&addr, len_word * 8);
             let len = self.load(&I64, &at);
             let oob = self.assign(&format!("icmp uge i64 {idx}, {len}"));
+            let neg = self.assign(&format!("icmp slt i64 {len}, 0"));
+            let oob = self.assign(&format!("or i1 {oob}, {neg}"));
             self.trap_if(&oob, TRAP_OVERFLOW);
         }
         Ok((addr, idx))
@@ -191,6 +200,16 @@ impl FnEmitter<'_> {
                 let byte = self.rt_call("i64", "sal_rt_str_byte_at", &[("i64", h), ("i64", k)]);
                 self.check_rt_error();
                 Ok(byte)
+            }
+            (ViewOp::SliceGet, [s, i]) if !self.st.list_slices => {
+                let (addr, idx) = self.view_index(s, i, 1)?;
+                let list_at = self.gep(&addr, 16);
+                let list = self.load(&I64, &list_at);
+                let listed = self.assign(&format!("icmp ne i64 {list}, 0"));
+                self.trap_if(&listed, TRAP_OVERFLOW);
+                let base = self.view_base_ptr(&addr);
+                let p = self.slice_elem_ptr(&base, &idx, &e.ty);
+                Ok(self.load(&e.ty, &p))
             }
             (ViewOp::SliceGet, [s, i]) => {
                 let (addr, idx) = self.view_index(s, i, 1)?;

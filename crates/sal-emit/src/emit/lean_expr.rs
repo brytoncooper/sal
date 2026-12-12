@@ -149,9 +149,20 @@ fn lean_binds_type(fir: &FirModule, binds: &[FirBind]) -> Result<String, EmitErr
     }
 }
 
+/// An array literal of rendered pure elements: `Array.replicate n v` when all `n >= 2` render
+/// identically (a `[v; N]` repeat, which MIR expands to `N` copies: a `#[v, v, ...]` of 256
+/// or more elements exceeds Lean's maximum recursion depth), else `#[a, b, ...]`.
+fn lean_array_lit(xs: &[String]) -> String {
+    match xs.split_first() {
+        Some((v, rest)) if !rest.is_empty() && rest.iter().all(|x| x == v) => format!("(Array.replicate {} {v})", xs.len()),
+        _ => format!("#[{}]", xs.join(", ")),
+    }
+}
+
 /// `e` as a pure Lean term.
 // @sace-calls int_lean
 // @sace-calls lean_args
+// @sace-calls lean_array_lit
 // @sace-calls lean_bind_pattern
 // @sace-calls lean_binds_type
 // @sace-calls lean_ctor
@@ -205,7 +216,7 @@ pub(super) fn lean_pure(cx: &mut LeanExprCx<'_>, e: &FirExpr) -> Result<String, 
         }
         FirExpr::Tuple(xs) if xs.is_empty() => Ok("()".to_string()),
         FirExpr::Tuple(xs) => Ok(format!("({})", lean_args(cx, xs)?.join(", "))),
-        FirExpr::Array(xs) => Ok(format!("#[{}]", lean_args(cx, xs)?.join(", "))),
+        FirExpr::Array(xs) => Ok(lean_array_lit(&lean_args(cx, xs)?)),
         FirExpr::Prim { op, args } => {
             let xs = lean_args(cx, args)?;
             lean_prim(cx, *op, args, &xs)

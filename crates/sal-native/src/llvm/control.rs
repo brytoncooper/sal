@@ -290,7 +290,8 @@ impl FnEmitter<'_> {
     // @sace-calls int_const
     // @sace-calls ll_load_tag
     // @sace-calls emit_affine_match
-    /// `match` as one `switch` on the tag / value; a covered default branches to `unreachable`.
+    /// `match` as one `switch` on the tag / value; a covered choice default branches to
+    /// `unreachable`, a covered `Bool` default to the `true` arm (any non-zero byte is `true`).
     /// An exhaustive `match` that writes an affine function of the tag to one local (an enum
     /// encoding such as `case A -> 0, case B -> 1`) is emitted as arithmetic instead.
     pub(super) fn emit_match(&mut self, scrutinee: &MirExpr, arms: &[MirArm]) -> Result<(), LlvmError> {
@@ -329,11 +330,15 @@ impl FnEmitter<'_> {
         if exhaustive && disc_ty == "i64" && self.emit_affine_match(&disc, arms)? {
             return Ok(());
         }
-        let dead_default = exhaustive.then(|| self.label("match_unreach"));
-        let default_label = match (&wildcard, &dead_default) {
-            (Some((wl, _)), _) => wl.clone(),
-            (None, Some(dl)) => dl.clone(),
-            (None, None) => merge.clone(),
+        let bool_true = (exhaustive && scrutinee.ty == MirType::Bool)
+            .then(|| cases.iter().find(|c| c.0 == 1).map(|c| c.1.clone()))
+            .flatten();
+        let dead_default = (exhaustive && bool_true.is_none()).then(|| self.label("match_unreach"));
+        let default_label = match (&wildcard, &bool_true, &dead_default) {
+            (Some((wl, _)), _, _) => wl.clone(),
+            (None, Some(tl), _) => tl.clone(),
+            (None, None, Some(dl)) => dl.clone(),
+            (None, None, None) => merge.clone(),
         };
         let base_env = self.ranges.clone();
         let mut merged = (wildcard.is_none() && !exhaustive).then(|| base_env.clone());

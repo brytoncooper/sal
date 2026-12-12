@@ -20,18 +20,31 @@ pub(super) fn binary_precedence(op: BinOp) -> u8 {
     }
 }
 
+/// Largest `count` of a repeated array literal `[value; count]`.
+const MAX_ARRAY_REPEAT: u128 = 65_536;
+
 impl Parser {
-    /// `[e0, e1, ...]`; newlines and a trailing comma are allowed inside the brackets.
+    /// `[e0, e1, ...]` or `[value; count]`; newlines and a trailing comma are allowed inside
+    /// the brackets.
+    // @sace-calls parse_repeat_count
     fn parse_array_lit(&mut self) -> Result<Expr, ParseError> {
         let span = self.consume(&TokenKind::LBracket, "`[`")?;
         self.paren_depth += 1;
         let mut elements = Vec::new();
+        let mut repeat = None;
         let mut max_h = 0_usize;
         self.skip_newlines();
         while !matches!(self.peek_kind(), TokenKind::RBracket) {
             elements.push(self.parse_expr()?);
             max_h = max_h.max(self.last_expr_height);
             self.skip_newlines();
+            if elements.len() == 1 && matches!(self.peek_kind(), TokenKind::Semi) {
+                self.advance();
+                self.skip_newlines();
+                repeat = Some(self.parse_repeat_count()?);
+                self.skip_newlines();
+                break;
+            }
             if !matches!(self.peek_kind(), TokenKind::Comma) {
                 break;
             }
@@ -41,7 +54,21 @@ impl Parser {
         self.paren_depth = self.paren_depth.saturating_sub(1);
         self.consume(&TokenKind::RBracket, "`]` to close the array literal")?;
         self.last_expr_height = max_h.saturating_add(1);
-        Ok(Expr::ArrayLit { elements, span })
+        Ok(Expr::ArrayLit { elements, span, repeat })
+    }
+
+    /// The `count` of `[value; count]`: a positive integer literal, like an `Array` size.
+    fn parse_repeat_count(&mut self) -> Result<usize, ParseError> {
+        match self.peek_kind().clone() {
+            TokenKind::Int(n) if n > 0 && n <= MAX_ARRAY_REPEAT => {
+                self.advance();
+                usize::try_from(n).or_else(|_| self.err(format!("invalid `[value; count]` count `{n}`")))
+            }
+            TokenKind::Int(n) => self.err(format!(
+                "`[value; count]` count must be a positive integer of at most {MAX_ARRAY_REPEAT}, got `{n}`"
+            )),
+            other => self.err(format!("expected a positive integer count in `[value; count]`, found `{other:?}`")),
+        }
     }
 
     // @sace-calls parse_if_expr

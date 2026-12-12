@@ -119,6 +119,7 @@ impl FnCx<'_> {
             }
             MirExprKind::ArrayGet { array, index } => format!("({})[salIdx({}, {})]", self.expr(array)?, self.expr(index)?, array_len(&array.ty)?),
             MirExprKind::Rotate { left, value, count } => format!("salRot({}, {}, left: {left})", self.expr(value)?, self.expr(count)?),
+            MirExprKind::PopCount(value) => format!("Int64(({}).nonzeroBitCount)", self.expr(value)?),
             MirExprKind::View { op, args } => self.view(*op, args)?,
             MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => return Err(heap_error("`own` / `unbox`")),
         })

@@ -65,4 +65,9 @@ def countOk (bits : Nat) (count : Int) : Bool := decide (0 ≤ count ∧ count <
 /-- `0 <= index < len`. -/
 def indexOk (len : Nat) (index : Int) : Bool := decide (0 ≤ index ∧ index < len)
 
+/-- Set bits among the low `bits` bits of `n` (`popCount`; `bits` is the structural fuel). -/
+def popcntNat : Nat → Nat → Nat
+  | 0, _ => 0
+  | bits + 1, n => n % 2 + popcntNat bits (n / 2)
+
 end SalRt

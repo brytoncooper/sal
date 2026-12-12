@@ -28,6 +28,7 @@
 pub use layout::checked_type_size;
 use thiserror::Error;
 
+mod array_get;
 mod ast_helpers;
 mod branch;
 mod contracts;
@@ -49,7 +50,7 @@ mod verify_expr;
 mod verify_own;
 
 pub use opt::{fold_constants, optimize_mir};
-pub use refs::body_slices_arrays;
+pub use refs::{body_slices_arrays, module_slices_lists};
 pub use sites::{ObligationSite, SiteId, SiteKind, SitePart, obligation_sites};
 pub use reach::{EntryExports, NS_PREFIX, demangle_symbol, extern_symbol, mangle_symbol, retain_reachable_items};
 pub use ty::ViewOp;
@@ -172,6 +173,8 @@ pub enum MirExprKind {
     ArrayGet { array: Box<MirExpr>, index: Box<MirExpr> },
     /// `rotateLeft` / `rotateRight`; traps when `count` is outside `0..bit_width`.
     Rotate { left: bool, value: Box<MirExpr>, count: Box<MirExpr> },
+    /// `popCount(v)`: set bits of the integer operand's two's-complement width (`Int64`, never traps).
+    PopCount(Box<MirExpr>),
     /// `own(v)`: move an owned `v` into a fresh box of type `Own(v.ty)`.
     OwnNew(Box<MirExpr>),
     /// `unbox(b)`: `take = false` peeks a borrowed box (the result borrows its children);

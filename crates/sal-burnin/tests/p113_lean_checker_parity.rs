@@ -188,7 +188,7 @@ fn capture_evidence(reply: &LeanOracleResult) -> &'static [&'static str] {
         LeanOracleResult::Fault(kind) => match kind.as_str() {
             "linearCapture" => &[MUST_USE],
             "immutableEdit" => &["cannot capture immutable binding `x` by `edit`"],
-            "aliasConflict" => &["while closure `f` holds an `edit` capture", "while slice `f` borrows it"],
+            "aliasConflict" => &["while closure `f` holds an `edit` capture", "while closure `f` captures it"],
             "captureEscape" => &["escaping closure `c` is returned"],
             _ => &[],
         },
@@ -211,8 +211,8 @@ fn capture_matrix_check_module_matches_lean() {
             "moved value `x`",
             "immutable binding `x`",
             "while closure `f` holds an `edit` capture",
-            "while slice `f` borrows it",
-            "while slice `c` borrows it",
+            "while closure `f` captures it",
+            "while closure `c` captures it",
             "escaping closure `c` is returned",
         ],
     };

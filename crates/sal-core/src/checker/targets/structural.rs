@@ -71,9 +71,9 @@ impl Scan<'_> {
                 .cloned()
                 .or_else(|| self.table.variants_to_choice.get(name).map(TypeExpr::named)),
             Expr::StrLit(..) => Some(TypeExpr::named("String")),
-            Expr::ArrayLit { elements, .. } => {
+            Expr::ArrayLit { elements, repeat, .. } => {
                 let elem = elements.iter().find_map(|e| self.type_of(e)).unwrap_or_else(TypeExpr::unit);
-                Some(TypeExpr::Array { elem: Box::new(elem), size: elements.len() })
+                Some(TypeExpr::Array { elem: Box::new(elem), size: repeat.unwrap_or(elements.len()) })
             }
             Expr::Call { callee, args, .. } => match callee.as_str() {
                 "Some" | "None" | "Ok" | "Err" => Some(TypeExpr::Generic {

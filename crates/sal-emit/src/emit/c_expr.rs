@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::c_conv::{cast, dec_binary, index_helper, runtime, shift_helper, str_compare, view};
+use super::c_conv::{cast, dec_binary, index_helper, popcount_helper, runtime, shift_helper, str_compare, view};
 use super::c_fn::FnCx;
 use super::c_ops::{TARGET, c_decimal_lit, c_decl, c_float_lit, c_ident, c_int_lit_typed, c_local, c_name, c_str_lit, c_type, c_zero, strip_outer_parens};
 use super::c_runtime::{c_width_suffix, c_width_type};
@@ -169,6 +169,7 @@ impl FnCx<'_> {
     // @sace-calls ctor
     // @sace-calls indexed
     // @sace-calls view_expr
+    // @sace-calls popcount_helper
     pub fn rv(&mut self, e: &MirExpr, pre: &mut Vec<String>) -> Out {
         Ok(match &e.kind {
             MirExprKind::Int(n) if e.ty == MirType::Bool => ((*n != 0).to_string(), false),
@@ -212,6 +213,11 @@ impl FnCx<'_> {
                 let (v, c, _) = self.seq2(value, count, pre)?;
                 let (Some(w), Some(cw)) = (value.ty.int_width(), count.ty.int_width()) else { return Err(unsupported(TARGET, "rotate operands")) };
                 (format!("{}({v}, {c})", shift_helper(self.uses, if *left { "rotl" } else { "rotr" }, w, cw)), true)
+            }
+            MirExprKind::PopCount(value) => {
+                let (v, eff) = self.rv(value, pre)?;
+                let Some(w) = value.ty.int_width() else { return Err(unsupported(TARGET, "popCount operand")) };
+                (format!("{}({v})", popcount_helper(self.uses, w)), eff)
             }
             MirExprKind::View { op, args } => self.view_expr(*op, args, pre)?,
             MirExprKind::OwnNew(_) | MirExprKind::Unbox { .. } | MirExprKind::DeepClone(_) => return Err(unsupported(TARGET, "Own<T> boxes")),

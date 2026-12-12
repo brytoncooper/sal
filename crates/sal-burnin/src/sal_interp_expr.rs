@@ -13,7 +13,7 @@ mod structural;
 use super::{Bindings, Exit, Flow, Frame, Interpreter, boolean, pattern};
 use crate::sal_interp::ops::{
     bit_not, bitwise, cast, decimal_builtin, float_literal, int_literal, make_int, negate,
-    numeric, rotate, type_name, type_of,
+    numeric, pop_count, rotate, type_name, type_of,
 };
 use crate::sal_interp::{SalFault, Value, runtime};
 use sal_core::ast::CallArg;
@@ -135,13 +135,14 @@ impl<'a> Interpreter<'a> {
             }
             Expr::Match { scrutinee, arms, .. } => return self.match_value(frame, scrutinee, arms, hint),
             // @sace-calls array_lit
-            Expr::ArrayLit { elements, .. } => return self.array_lit(frame, elements, hint),
+            Expr::ArrayLit { elements, repeat, .. } => return self.array_lit(frame, elements, *repeat, hint),
             Expr::MethodCall { receiver, method, args, .. } => return self.method_call(frame, receiver, method, args, hint),
             Expr::Closure { .. } | Expr::CallExpr { .. } => return self.closure_expr(frame, expr, hint),
         }?)
     }
     /// Without an expected array type, element 0 types the rest (as in the checker).
-    fn array_lit(&mut self, frame: &mut Frame, elements: &[Expr], hint: Option<&TypeExpr>) -> Flow {
+    /// `[value; count]` evaluates its one value once and copies it `count` times.
+    fn array_lit(&mut self, frame: &mut Frame, elements: &[Expr], repeat: Option<usize>, hint: Option<&TypeExpr>) -> Flow {
         let mut elem = match hint {
             Some(TypeExpr::Array { elem, .. }) => Some(elem.as_ref().clone()),
             _ => None,
@@ -153,6 +154,9 @@ impl<'a> Interpreter<'a> {
                 elem = type_of(&value);
             }
             values.push(value);
+        }
+        if let (Some(count), [value]) = (repeat, values.as_slice()) {
+            return Ok(Value::List(vec![value.clone(); count]));
         }
         Ok(Value::List(values))
     }
@@ -300,6 +304,7 @@ impl<'a> Interpreter<'a> {
         // @sace-calls decimal_builtin
         // @sace-calls heap_call
         // @sace-calls rotate
+        // @sace-calls pop_count
         // @sace-calls array_slot
         let abi_args;
         let args = if name.starts_with("pool")
@@ -327,6 +332,7 @@ impl<'a> Interpreter<'a> {
                 if *holds { Ok(Value::Unit) } else { Err(runtime("assertion failed")) }
             }
             ("rotateRight", [value, count]) => rotate(false, value, count),
+            ("popCount", [value]) => pop_count(value),
             ("arrayGet", [Value::List(values), index]) => array_slot(index)
                 .and_then(|i| values.get(i))
                 .cloned()

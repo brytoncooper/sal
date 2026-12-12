@@ -48,7 +48,7 @@ fn is_local_path(e: &MirExpr) -> bool {
 }
 
 /// `true` if evaluating `e` can never call, branch, or mutate (literals, names, operators).
-fn trivially_pure(e: &Expr) -> bool {
+pub(super) fn trivially_pure(e: &Expr) -> bool {
     match e {
         Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) | Expr::Var(..) => true,
         Expr::UnitWrap { expr, .. } | Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Old { expr, .. } => trivially_pure(expr),
@@ -89,6 +89,7 @@ impl FnLower<'_, '_> {
     // @sace-calls read_value
     // @sace-calls owned_value
     // @sace-calls set_owned_elem
+    // @sace-calls lower_array_get
     pub(super) fn lower_intrinsic(&mut self, callee: &str, args: &[CallArg], hint: Option<&MirType>) -> Result<Option<MirExpr>, MirError> {
         let value = match (callee, args) {
             ("arrayLength", [a]) => {
@@ -102,20 +103,9 @@ impl FnLower<'_, '_> {
                 }
                 MirExpr::new(INT64, MirExprKind::Int(i128::try_from(len).unwrap_or(i128::MAX)))
             }
-            ("arrayGet", [a, i]) => {
-                let arr = self.lower_expr(&a.expr, None)?;
-                let mut arr = self.read_value(arr);
-                let MirType::Array(elem, _) = arr.ty.clone() else { return self.err(format!("`arrayGet` expects an Array, got {:?}", arr.ty)) };
-                // MVS: an effectful index (e.g. `mutate(edit arr)`) must not change the array
-                // value already read, so snapshot it first even when the index has no preamble.
-                if !trivially_pure(&i.expr) {
-                    arr = self.spill_value(arr);
-                }
-                let mark = self.pre.len();
-                let index = self.lower_index(&i.expr)?;
-                let arr = self.spill_at(mark, arr);
-                MirExpr::new(*elem, MirExprKind::ArrayGet { array: Box::new(arr), index: Box::new(index) })
-            }
+            // MVS: an effectful index (e.g. `mutate(edit arr)`) must not change the array value
+            // already read; see `array_get` for when the snapshot is provably unobservable.
+            ("arrayGet", [a, i]) => self.lower_array_get(a, i)?,
             ("arraySet", [a, i, v]) => {
                 let place = self.lower_place(&a.expr)?;
                 let MirType::Array(elem, _) = place.ty.clone() else { return self.err(format!("`arraySet` expects an Array place, got {:?}", place.ty)) };
@@ -144,6 +134,13 @@ impl FnLower<'_, '_> {
                 }
                 let ty = value.ty.clone();
                 MirExpr::new(ty, MirExprKind::Rotate { left: callee == "rotateLeft", value: Box::new(value), count: Box::new(count) })
+            }
+            ("popCount", [v]) => {
+                let value = self.lower_expr(&v.expr, None)?;
+                if !matches!(value.ty, MirType::Int(_)) {
+                    return self.err(format!("`popCount` expects an integer value, got {:?}", value.ty));
+                }
+                MirExpr::new(INT64, MirExprKind::PopCount(Box::new(value)))
             }
             ("assert", [c]) => {
                 let cond = self.lower_expr(&c.expr, Some(&MirType::Bool))?;
@@ -190,12 +187,41 @@ impl FnLower<'_, '_> {
 
     // @sace-calls is_index_type
     /// Array index typed like the checker: an untyped literal is `Int`.
-    fn lower_index(&mut self, e: &Expr) -> Result<MirExpr, MirError> {
+    pub(super) fn lower_index(&mut self, e: &Expr) -> Result<MirExpr, MirError> {
         let index = self.lower_expr(e, Some(&INT64))?;
         if !is_index_type(&index.ty) {
             return self.err(format!("array index expects Int, Int32 or UInt32, got {:?}", index.ty));
         }
         Ok(index)
+    }
+
+    // @sace-calls fresh
+    // @sace-calls owning
+    /// `[value; count]`: `value` is lowered once and, unless it is already a literal or a
+    /// local, bound to a `$rep` temporary that every slot copies (the checker only admits
+    /// plain-data element types, so the copies never alias owned storage).
+    pub(super) fn lower_array_repeat(&mut self, value: &Expr, count: usize, hint: Option<&MirType>) -> Result<MirExpr, MirError> {
+        let want = match hint {
+            Some(MirType::Array(elem, _)) => Some((**elem).clone()),
+            _ => None,
+        };
+        let v = self.lower_expr(value, want.as_ref())?;
+        if want.as_ref().is_some_and(|w| *w != v.ty) || self.owning(&v.ty) {
+            return self.err(format!("`[value; count]` cannot repeat a value of type {:?}", v.ty));
+        }
+        let atom = matches!(
+            v.kind,
+            MirExprKind::Int(_) | MirExprKind::Float(_) | MirExprKind::Bool(_) | MirExprKind::Zero | MirExprKind::Local(_)
+        );
+        let v = if atom || lowered_ends(&self.pre) {
+            v
+        } else {
+            let name = self.fresh("$rep");
+            let ty = v.ty.clone();
+            self.pre.push(MirStmt::Let { name: name.clone(), ty: ty.clone(), value: v });
+            MirExpr::new(ty, MirExprKind::Local(name))
+        };
+        Ok(MirExpr::new(MirType::Array(Box::new(v.ty.clone()), count), MirExprKind::ArrayLit(vec![v; count])))
     }
 
     // @sace-calls spill_exprs

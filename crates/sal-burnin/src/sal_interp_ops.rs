@@ -231,6 +231,13 @@ macro_rules! bitwise_types {
                 _ => Err(runtime("rotate requires an integer value")),
             }
         }
+        /// `popCount`: the set bits of the value's own width, as `Int` (never traps).
+        pub(super) fn pop_count(value: &Value) -> Eval {
+            match value {
+                $(Value::$kind(a) => Ok(Value::Int(i64::from(a.count_ones()))),)+
+                _ => Err(runtime("popCount requires an integer value")),
+            }
+        }
     };
 }
 

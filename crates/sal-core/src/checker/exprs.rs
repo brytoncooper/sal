@@ -304,7 +304,7 @@ impl<'a> FnChecker<'a> {
             // @sace-calls check_branch_expr
             Expr::If { .. } | Expr::Match { .. } => check_branch_expr(self, expr, expected),
             // @sace-calls check_array_lit
-            Expr::ArrayLit { elements, span } => check_array_lit(self, elements, *span, expected),
+            Expr::ArrayLit { elements, span, repeat } => check_array_lit(self, elements, *span, *repeat, expected),
             // @sace-calls check_closure
             Expr::Closure { params, ret_type, effects, body, span } => {
                 self.check_closure(params, ret_type, effects, body, *span)

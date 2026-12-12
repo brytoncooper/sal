@@ -38,6 +38,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
     // @sace-calls unary
     // @sace-calls binary
     // @sace-calls rotate
+    // @sace-calls jit_pop_count
     // @sace-calls cast
     // @sace-calls array_elem_ptr
     // @sace-calls own_scalar
@@ -71,6 +72,7 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
             MirExprKind::Unary { op, operand } => self.unary(*op, operand),
             MirExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs),
             MirExprKind::Rotate { left, value, count } => self.rotate(*left, value, count),
+            MirExprKind::PopCount(value) => self.jit_pop_count(value),
             MirExprKind::ArrayGet { array, index } => {
                 let addr = self.array_elem_ptr(array, index)?;
                 Ok(self.load(&e.ty, addr))
@@ -265,11 +267,15 @@ impl<M: ClifModule> FnLowerer<'_, '_, '_, M> {
         if self.env.mode == ClifTargetMode::Jit || (is_extern && trapping) {
             self.check_rt_error()?;
         }
+        // Foreign code may hand back any non-zero word for `true`: canonicalize to 0 / 1 like an
+        // exported `Bool` parameter (`load` already canonicalizes an `edit Bool` writeback).
+        // @sace-calls jit_canonical_bool
         for (var, addr, ty) in writebacks {
             let v = self.load(&ty, addr);
             self.b.def_var(var, v);
         }
         Ok(match result {
+            Some(v) if is_extern && *ret == MirType::Bool => self.jit_canonical_bool(v),
             Some(v) => v,
             None => self.b.ins().iconst(types::I64, 0),
         })

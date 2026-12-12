@@ -1,4 +1,4 @@
-//! Integer-only bitwise operators, shifts, and the `rotateLeft` / `rotateRight` builtins.
+//! Integer-only bitwise operators, shifts, and the `rotateLeft` / `rotateRight` / `popCount` builtins.
 
 use super::FnChecker;
 use super::binary::check_binary_operands;
@@ -151,4 +151,31 @@ pub(super) fn check_rotate_builtin_call(
     }
     check_const_count(checker, &args[1].expr, &value_ty, "rotate");
     Some(Some(value_ty))
+}
+
+/// Type-check `popCount(value)`: the set bits of an integer value as `Int` (never traps).
+/// Returns `None` if `callee` is not `popCount`.
+pub(super) fn check_popcount_builtin_call(
+    checker: &mut FnChecker<'_>,
+    callee: &str,
+    args: &[CallArg],
+    span: Span,
+) -> Option<Option<TypeExpr>> {
+    // @sace-calls integer_width
+    if callee != "popCount" {
+        return None;
+    }
+    let [arg] = args else {
+        checker.push(span, format!("`popCount` expects 1 argument(s), got {}", args.len()), None);
+        return Some(None);
+    };
+    if arg.mode != ParamMode::Read {
+        checker.push(arg.span, "`popCount` arguments are passed by `read`".to_string(), None);
+    }
+    let Some(value_ty) = checker.check_expr(&arg.expr) else { return Some(None) };
+    if integer_width(&value_ty).is_none() {
+        checker.push(arg.span, format!("`popCount` requires an integer value, got `{value_ty}`"), None);
+        return Some(None);
+    }
+    Some(Some(TypeExpr::named("Int")))
 }

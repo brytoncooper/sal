@@ -5,7 +5,7 @@
 //! `||` whose right side calls anything becomes an explicit branch (Naga would otherwise hoist
 //! that call above the operator).
 
-use super::wgsl_call::{wgsl_array_get, wgsl_emit_call, wgsl_emit_record, wgsl_rotate};
+use super::wgsl_call::{wgsl_array_get, wgsl_emit_call, wgsl_emit_record, wgsl_pop_count, wgsl_rotate};
 use super::wgsl_check::{WgslNode, wgsl_described, wgsl_walk_body, wgsl_type_of};
 use super::wgsl_edit::{WgslWrappers, wgsl_ident};
 use super::wgsl_rt::{WgslHelper, WgslScalar, wgsl_bin_helper, wgsl_cast_helper, wgsl_helper_faults, wgsl_helper_name, wgsl_scalar};
@@ -333,6 +333,7 @@ fn wgsl_cast(f: &mut WgslFn<'_, '_>, inner: &MirExpr, dst: &MirType) -> Result<S
 // @sace-calls wgsl_emit_operands
 // @sace-calls wgsl_array_get
 // @sace-calls wgsl_rotate
+// @sace-calls wgsl_pop_count
 pub(super) fn wgsl_emit_expr(f: &mut WgslFn<'_, '_>, e: &MirExpr) -> Result<String, EmitError> {
     match &e.kind {
         MirExprKind::Int(n) => wgsl_int_lit(*n, &e.ty),
@@ -353,6 +354,7 @@ pub(super) fn wgsl_emit_expr(f: &mut WgslFn<'_, '_>, e: &MirExpr) -> Result<Stri
         }
         MirExprKind::ArrayGet { array, index } => wgsl_array_get(f, array, index),
         MirExprKind::Rotate { left, value, count } => wgsl_rotate(f, *left, value, count),
+        MirExprKind::PopCount(value) if e.ty != MirType::Int(IntWidth::Int64) => wgsl_pop_count(f, value),
         _ => Err(unsupported(TARGET, format!("expression of {} outside the WGSL subset", wgsl_described(&e.ty)))),
     }
 }

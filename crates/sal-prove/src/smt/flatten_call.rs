@@ -215,7 +215,7 @@ impl Encoder<'_> {
             | FirPrim::RotL(w)
             | FirPrim::RotR(w) => FirType::Int(w),
             FirPrim::Cast { to, .. } => FirType::Int(to),
-            FirPrim::SliceLen => FirType::Int(IntWidth::Int64),
+            FirPrim::SliceLen | FirPrim::PopCount(_) => FirType::Int(IntWidth::Int64),
             FirPrim::ArrayGet | FirPrim::ArraySet | FirPrim::AsSlice | FirPrim::SliceGet | FirPrim::SubSlice => return None,
             _ => FirType::Bool,
         })

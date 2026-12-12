@@ -70,6 +70,7 @@ pub fn interp_prim(op: FirPrim, args: &[FirVal]) -> Result<FirVal, Stop> {
         (FirPrim::Shr(w), Some((a, c)), _) => int(if (0..i128::from(w.bit_width())).contains(&c) { a >> c } else { 0 }, w),
         (FirPrim::RotL(w), Some((a, c)), _) => int(interp_rotl(a, c, w), w),
         (FirPrim::RotR(w), Some((a, c)), _) => int(interp_rotl(a, i128::from(w.bit_width()) - c.rem_euclid(i128::from(w.bit_width())), w), w),
+        (FirPrim::PopCount(w), _, Some(a)) => int(i128::from((a.cast_unsigned() & ((1u128 << w.bit_width()) - 1)).count_ones()), IntWidth::Int64),
         (FirPrim::Cast { to, .. }, _, Some(a)) => int(a, to),
         (FirPrim::Cmp(c, Some(_)), Some((a, b)), _) => pred(interp_cmp(c, a, b)),
         (FirPrim::Cmp(c, None), _, _) => match args {

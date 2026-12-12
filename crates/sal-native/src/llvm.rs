@@ -28,6 +28,7 @@ mod control;
 pub mod elide;
 mod expr;
 mod func;
+mod inline;
 mod own;
 mod range;
 mod range_loop;
@@ -37,10 +38,10 @@ mod view;
 
 pub use compile::{compile_mir_llvm_object, find_clang};
 
-use sal_mir::mir::{EntryExports, MirError, MirExpr, MirExprKind, MirModule, MirParam, MirStmt, MirType, ScalarRepr, extern_symbol, lower_module_to_mir, mangle_symbol};
+use sal_mir::mir::{EntryExports, MirError, MirModule, MirParam, MirType, ScalarRepr, extern_symbol, lower_module_to_mir, mangle_symbol};
 use sal_core::ast::{Module, ParamMode};
 use sal_core::numeric::IntWidth;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use thiserror::Error;
 
@@ -137,6 +138,9 @@ pub(crate) struct ModState {
     pub(super) unroll_fast_loops: bool,
     /// Number of unrolled fast loops; loop `k` (1-based) owns metadata nodes `!(2k-1)` / `!(2k)`.
     pub(super) fast_loops: u32,
+    /// Some function slices a `List` (see [`sal_mir::mir::module_slices_lists`]); otherwise
+    /// `sliceGet` never calls into the runtime.
+    pub(super) list_slices: bool,
 }
 
 impl ModState {
@@ -289,60 +293,6 @@ pub(crate) fn param_list(mir: &MirModule, params: &[MirParam], ret: &MirType, na
     parts.join(", ")
 }
 
-/// `true` if `stmts` contain a `for` or `while` loop at any depth.
-fn ll_has_loop(stmts: &[MirStmt]) -> bool {
-    stmts.iter().any(|s| match s {
-        MirStmt::ForRange { .. } | MirStmt::While { .. } => true,
-        MirStmt::If { then_body, else_body, .. } => ll_has_loop(then_body) || ll_has_loop(else_body),
-        MirStmt::Match { arms, .. } => arms.iter().any(|a| ll_has_loop(&a.body)),
-        _ => false,
-    })
-}
-
-// @sace-calls range_visit_stmts
-// @sace-calls ll_has_loop
-/// `internal` loop-carrying functions with exactly one call site in `mir` that cannot reach
-/// themselves through calls. At `-O3` they are `alwaysinline`: inlined into their only caller
-/// before either side is simplified on its own (like GCC's `-finline-functions-called-once`),
-/// so the loop is specialized to the caller's arguments (constant trip counts unroll, invariant
-/// folds hoist). LLVM would grant such a helper its single-call-site bonus anyway, but when
-/// `range_loop` versioning emits the caller's loop body twice the call has two sites, and a
-/// simplified loop is too costly to inline at either. Loop-free helpers stay under LLVM's own
-/// cost model, which inlines small ones regardless. Inlining never changes behaviour.
-fn ll_inline_once(mir: &MirModule, is_internal: &dyn Fn(&str) -> bool) -> BTreeSet<String> {
-    let mut sites: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for f in &mir.functions {
-        range::range_visit_stmts(&f.body, &mut |t| {
-            if let range::Touch::Read(MirExpr { kind: MirExprKind::Call { callee, .. }, .. }) = t {
-                *sites.entry(callee.as_str()).or_default() += 1;
-                edges.entry(f.name.as_str()).or_default().insert(callee.as_str());
-            }
-        });
-    }
-    let reaches_itself = |root: &str| {
-        let (mut seen, mut stack) = (BTreeSet::new(), vec![root]);
-        while let Some(at) = stack.pop() {
-            for &next in edges.get(at).into_iter().flatten() {
-                if next == root {
-                    return true;
-                }
-                if seen.insert(next) {
-                    stack.push(next);
-                }
-            }
-        }
-        false
-    };
-    mir.functions
-        .iter()
-        .filter(|f| is_internal(&f.name) && sites.get(f.name.as_str()) == Some(&1) && ll_has_loop(&f.body))
-        .map(|f| f.name.as_str())
-        .filter(|n| !reaches_itself(n))
-        .map(str::to_string)
-        .collect()
-}
-
 // @sace-calls emit_mir_llvm_ir_for_entries
 /// Emit a complete LLVM IR module for `mir`; `opt = Oz` adds `optsize minsize` to every function.
 pub fn emit_mir_llvm_ir(mir: &MirModule, opt: LlvmOptLevel) -> Result<String, LlvmError> {
@@ -356,10 +306,11 @@ pub fn emit_mir_llvm_ir(mir: &MirModule, opt: LlvmOptLevel) -> Result<String, Ll
 // @sace-calls ret_sig_llvm
 // @sace-calls module_fn_ranges
 // @sace-calls small_agg_ret
-// @sace-calls ll_inline_once
+// @sace-calls ll_force_inline
+// @sace-calls module_slices_lists
 /// Emit a complete LLVM IR module for `mir`, marking non-entry helpers `internal` when `entries`
-/// is `Some` (small plain aggregates returned by `internal` helpers travel as SSA values, and at
-/// `-O3` loop-carrying helpers called exactly once are `alwaysinline`).
+/// is `Some` (small plain aggregates returned by `internal` helpers travel as SSA values, and
+/// [`inline::ll_force_inline`] picks the `alwaysinline` helpers for `opt`).
 pub fn emit_mir_llvm_ir_for_entries(
     mir: &MirModule,
     opt: LlvmOptLevel,
@@ -367,7 +318,8 @@ pub fn emit_mir_llvm_ir_for_entries(
 ) -> Result<String, LlvmError> {
     let exported = entries.map(|roots| EntryExports::from_entries(roots, mir.functions.iter().map(|f| f.name.as_str())));
     let fn_ranges = range::module_fn_ranges(mir);
-    let mut st = ModState { unroll_fast_loops: opt == LlvmOptLevel::O3, ..ModState::default() };
+    let list_slices = sal_mir::mir::module_slices_lists(mir);
+    let mut st = ModState { unroll_fast_loops: opt == LlvmOptLevel::O3, list_slices, ..ModState::default() };
     for ext in &mir.externs {
         let rsig = ret_sig_llvm(&ext.ret, true);
         st.declare(&callable_symbol(&ext.name, true), &rsig, &param_list(mir, &ext.params, &ext.ret, false, false));
@@ -378,7 +330,7 @@ pub fn emit_mir_llvm_ir_for_entries(
             st.small_ret.insert(f.name.clone(), shape);
         }
     }
-    let inline_once = if opt == LlvmOptLevel::O3 { ll_inline_once(mir, &is_internal) } else { BTreeSet::new() };
+    let inline_once = inline::ll_force_inline(mir, opt, &is_internal);
     let mut bodies = String::new();
     for f in &mir.functions {
         let attrs = func::LlFnAttrs { internal: is_internal(&f.name), inline_once: inline_once.contains(&f.name) };

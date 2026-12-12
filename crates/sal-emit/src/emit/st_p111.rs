@@ -84,6 +84,22 @@ fn st_shift_helper(op: &str, w: IntWidth, cw: IntWidth) -> (String, String) {
     (name, text)
 }
 
+/// Source of `SAL_POPCNT_<T>(a)`: the set bits of `a`'s ANY_BIT twin as a `LINT`.
+// @sace-calls st_p111_function
+// @sace-calls st_to_bits
+// @sace-calls st_bits_of
+// @sace-calls st_int_width
+fn st_popcount_helper(w: IntWidth) -> (String, String) {
+    let (ty, bits) = (st_int_width(w), st_bits_of(w));
+    let name = format!("SAL_POPCNT_{ty}");
+    let mut body = format!("    {name} := 0;\n");
+    for k in 0..w.bit_width() {
+        let _ = writeln!(body, "    IF (SHR({}, {k}) AND {bits}#1) <> {bits}#0 THEN {name} := {name} + 1; END_IF;", st_to_bits(w, "a"));
+    }
+    let text = st_p111_function(&name, "LINT", &[("a", ty)], &body);
+    (name, text)
+}
+
 /// Source of `SAL_IDX_<T>(i, n)`: `i` as a `DINT` slot, faulting (code 5) outside `0..n`.
 // @sace-calls st_p111_function
 // @sace-calls st_p111_fail
@@ -166,6 +182,17 @@ impl StFn<'_> {
         let values = self.operands(out, ind, &[value, count])?;
         let helper = st_shift_helper(if left { "ROL" } else { "ROR" }, w, cw);
         Ok(self.st_p111_call(out, ind, helper, &values.join(", "), st_int_width(w)))
+    }
+
+    /// `popCount` through `SAL_POPCNT_<T>` (one bit test per bit of the width; never faults).
+    // @sace-calls st_require_int
+    // @sace-calls st_popcount_helper
+    // @sace-calls st_p111_call
+    // @sace-calls operands
+    pub fn st_pop_count(&mut self, out: &mut String, ind: usize, value: &MirExpr) -> Result<String, EmitError> {
+        let w = st_require_int(&value.ty, "popCount")?;
+        let values = self.operands(out, ind, &[value])?;
+        Ok(self.st_p111_call(out, ind, st_popcount_helper(w), &values.join(", "), "LINT"))
     }
 
     /// The `DINT` slot for `index` into an array of `size`: a constant in-range literal stays

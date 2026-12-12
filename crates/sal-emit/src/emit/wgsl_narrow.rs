@@ -76,6 +76,9 @@ fn wgsl_narrow_expr(e: &mut MirExpr, temps: &BTreeMap<String, MirType>) -> bool 
                 _ => None,
             }
         }
+        // A 64-bit operand keeps its `Int64` result (rejected later): narrowing would drop the
+        // sign-extension bits `popCount` counts.
+        MirExprKind::PopCount(x) => (!wgsl_is_wide(&x.ty) && { wgsl_narrow_expr(x, temps); wide }).then_some(MirType::Int(IntWidth::Int32)),
         MirExprKind::Field { base: x, .. } | MirExprKind::Cast(x) => {
             wgsl_narrow_expr(x, temps);
             None
